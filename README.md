@@ -4,27 +4,40 @@
 
 Connect to your Linux desktop from any RDP client (Windows, macOS, Linux, iOS, Android). Built in Rust on [IronRDP](https://github.com/Devolutions/IronRDP) with native Wayland support via XDG Desktop Portal and PipeWire.
 
-**[Product Page](https://www.lamco.ai/products/lamco-rdp-server/)** &nbsp;|&nbsp; **[Download](https://www.lamco.ai/download/)** &nbsp;|&nbsp; **[Open Source Crates](https://www.lamco.ai/open-source/)**
+**[Product Page](https://lamco.ai/products/lamco-rdp-server/)** &nbsp;|&nbsp; **[Download](https://lamco.ai/download/)** &nbsp;|&nbsp; **[Open Source Crates](https://lamco.ai/open-source/)**
 
 ---
 
 ## Highlights
 
-- **Wayland-first** -- XDG Desktop Portal for screen capture and input, no X11 required
-- **H.264 via EGFX** -- AVC420 and AVC444 for crystal-clear text at full chroma resolution
-- **Hardware encoding** -- VA-API (Intel/AMD) and NVENC (NVIDIA) support
-- **Adaptive streaming** -- SIMD-optimized damage detection, 5-60 FPS based on activity
-- **Clipboard sync** -- bidirectional clipboard via Portal, Klipper, or wl-data-control (direction depends on deployment)
-- **Session health monitoring** -- real-time PipeWire/Portal/EIS health with D-Bus signals
-- **View-only mode** -- ScreenCast-only strategy for monitoring without input injection
-- **Graceful shutdown** -- SIGTERM/SIGINT handling with explicit PipeWire cleanup
-- **OpenH264 dynamic loading** -- patent-compliant runtime codec loading with dual ABI support
-- **GUI configuration** -- graphical settings tool built with iced
-- **415 tests passing** -- comprehensive test coverage across all modules
+- **Sign-in on by default** -- A native install checks the desktop user's own system password
+  (PAM), and a client without saved credentials gets a login screen the server draws itself. The
+  Flatpak and the Snap sign in with NLA. Failed sign-ins are rate limited for each address and
+  each account.
+- **Safe to leave running** -- The server listens as soon as it starts and tells a client what
+  it's waiting for, reopens a lost desktop session with the client still connected, and keeps
+  remote access through a GNOME screen lock.
+- **Wayland-native on every major desktop** -- GNOME, KDE Plasma, COSMIC and the wlroots
+  compositors (Sway, Hyprland, niri, labwc, Wayfire), each through its own route, with no X11
+  anywhere.
+- **H.264 over EGFX** -- AVC420 and AVC444, with hardware encoding on by default: VA-API, NVENC
+  and Vulkan Video, built into every package. Adaptive bitrate is on by default too.
+- **RemoteFX Progressive** -- Clients that can't decode H.264, such as Android's RD Client and web
+  clients built on IronRDP, get a compressed picture instead of raw pixels.
+- **UDP transport** -- With Windows Remote Desktop, the picture can move to RDP's UDP side channel.
+- **Clipboard in both directions, now in the Flatpak and the Snap too** -- Text, HTML, rich text,
+  images and files.
+- **Sound and microphone** -- Desktop audio plays on the client, and a client's microphone is
+  heard on the desktop.
+- **Monitors and resizing** -- Several monitors, and the desktop follows the client's window size
+  where the compositor allows it.
+- **Configuration GUI** -- A graphical settings tool for every option.
+- **Every major package format** -- Flatpak, Snap, deb with an APT repository, RPM through RPM
+  Fusion and the openSUSE Build Service, AUR, a Nix flake and a Gentoo overlay.
 
 ## Downloads
 
-Pre-built packages are available from [GitHub Releases](https://github.com/lamco-admin/lamco-rdp-server/releases) and [lamco.ai/download](https://www.lamco.ai/download/).
+Pre-built packages are available from [GitHub Releases](https://github.com/lamco-admin/lamco-rdp-server/releases) and [lamco.ai/download](https://lamco.ai/download/).
 
 ### Community Edition (free to use)
 
@@ -33,7 +46,15 @@ Pre-built packages are available from [GitHub Releases](https://github.com/lamco
 | **Flatpak** | Any Linux | `flatpak install --user lamco-rdp-server-*.flatpak`, or Lamco's repository: `flatpak install --user https://flatpak.lamco.ai/io.lamco.rdp-server.flatpakref` |
 | **Snap** | Any Linux | `sudo snap install lamco-rdp-server` |
 
-The Community Edition runs sandboxed. It signs clients in with NLA, and carries the clipboard both ways on GNOME and KDE Plasma. See [Clipboard](#clipboard-flatpak-vs-native) below, and the [release notes](release-notes/) for what each package does on each desktop.
+The Community Edition runs sandboxed and signs clients in with NLA.
+
+**New in 1.4.6: The clipboard works in both directions in the Flatpak and the Snap.** Through
+1.4.5 it went only from the client to Linux, and the other direction needed a native install. Text,
+HTML, rich text, images and files now cross both ways: in the Flatpak on GNOME 45 and later and on
+KDE Plasma, and in the Snap on GNOME and on Sway. Files pasted from the client reach the desktop
+too. The Flatpak has keyboard and mouse on GNOME, KDE Plasma and COSMIC, and the Snap on every
+supported desktop. See [Clipboard](#clipboard-flatpak-vs-native) below, and the
+[release notes](release-notes/1.4.6.md) for what each package does on each desktop.
 
 **Before the first start, set the NLA password.** The sandbox can't check the system password, so a client signs in with the desktop user's name and a password you set in the NLA section of the GUI's Security tab, and the server doesn't start without one. The password is kept in the desktop's secret store, so that has to be set up first, with a password of its own: On KDE Plasma, KDE Wallet asks how to encrypt the wallet (choose Blowfish unless you have a GPG key for it) and for a wallet password; on GNOME, a new keyring asks for a password. In the client, sign in with that username and password, not a Windows or Microsoft account. The release notes walk through the first start step by step.
 
@@ -46,6 +67,7 @@ The Community Edition runs sandboxed. It signs clients in with NLA, and carries 
 | **DEB** | Debian 13, Ubuntu (amd64, arm64) | `sudo apt install ./lamco-rdp-server_*_amd64.deb`, or Lamco's APT repository, [apt.lamco.ai](https://apt.lamco.ai) |
 | **RPM** | Fedora | `sudo dnf install lamco-rdp-server` from RPM Fusion nonfree, or the [openSUSE Build Service](https://download.opensuse.org/repositories/home:/lamco-development/) repository |
 | **RPM** | openSUSE Tumbleweed, Leap 16.0 | the [openSUSE Build Service](https://download.opensuse.org/repositories/home:/lamco-development/) repository, then `sudo zypper install lamco-rdp-server` |
+| **RPM** | AlmaLinux 10 (RHEL 10 family) | the [openSUSE Build Service](https://download.opensuse.org/repositories/home:/lamco-development/AlmaLinux_10/) repository, then `sudo dnf install lamco-rdp-server` |
 | **AUR** | Arch Linux | `yay -S lamco-rdp-server` |
 | **Nix flake** | NixOS | `lamco-rdp-server-nix-*.tar.gz` as a flake input; see [packaging/nix](packaging/nix/README.md) |
 | **Overlay** | Gentoo | `lamco-rdp-server-gentoo-overlay-*.tar.gz`; see [packaging/gentoo](packaging/gentoo/README.md) |
@@ -53,7 +75,7 @@ The Community Edition runs sandboxed. It signs clients in with NLA, and carries 
 
 The release notes give each repository's commands.
 
-Native installs sign clients in with the system password (PAM), carry the clipboard on every supported desktop, and reach every desktop directly. Free for single-server use and non-profits; commercial license required for multi-server deployments.
+Native installs sign clients in with the system password (PAM), carry the clipboard on every supported desktop, and reach every desktop directly. They're free for a single server instance, for non-profits, and for non-commercial education or research; other production use needs a license from lamco.ai.
 
 The source tarball on the Releases page includes vendored dependencies for offline builds.
 
@@ -76,22 +98,23 @@ The source tarball on the Releases page includes vendored dependencies for offli
 - The two Hyprland rows depend on which portal is installed. Hyprland's own portal (xdg-desktop-portal-hyprland) shares the screen but has no RemoteDesktop, so the server drives Hyprland directly over its Wayland protocols for capture, input and clipboard; that's the setup we test. The community hypr-remote portal adds RemoteDesktop, so the server can go through the portal for everything, the Flatpak included.
 - COSMIC has had a RemoteDesktop portal since epoch 1.7, and the server uses it for capture, keyboard and pointer. Its portal has no clipboard, so the clipboard goes through the compositor's data-control protocol, which the Flatpak's sandbox can't reach. `prefer_no_dialog = true` in `[server]` takes the older route, which never asks for permission: keyboard injection plus a `/dev/uinput` pointer, which needs a native install.
 
-For the full compatibility matrix with portal versions, session persistence, and deployment recommendations, see the [product page](https://www.lamco.ai/products/lamco-rdp-server/).
+For the full compatibility matrix with portal versions, session persistence, and deployment recommendations, see the [product page](https://lamco.ai/products/lamco-rdp-server/).
 
 ## Quick Start
 
 ```bash
-# Generate TLS certificates
-./scripts/generate-certs.sh
+# Start the server (native install). On the first start it makes a self-signed TLS certificate
+# if none exists, in the configured location or, if that isn't writable, in your config folder.
+lamco-rdp-server -vv
 
-# Start the server
-lamco-rdp-server -c config.toml -vv
-
-# Or use the GUI
+# Or use the GUI, which can also start the server at login
 lamco-rdp-server-gui
 ```
 
-Then connect from any RDP client (Windows Remote Desktop, FreeRDP, Remmina, etc.) to port 3389.
+Then connect from any RDP client (Windows Remote Desktop, FreeRDP, Remmina, etc.) to port 3389 and
+sign in with the desktop user's password. For the Flatpak and the Snap, set the NLA password first
+(see [Community Edition](#community-edition-free-to-use)). `scripts/generate-certs.sh` makes a
+certificate by hand, for a name or a validity you choose.
 
 ## Starting with Nobody at the Screen
 
@@ -217,9 +240,9 @@ lamco-rdp-server is built on a set of published Rust crates available on [crates
 | [lamco-rdp-input](https://crates.io/crates/lamco-rdp-input) | Input event translation (200+ key mappings) |
 | [lamco-wayland](https://crates.io/crates/lamco-wayland) | Wayland protocol bindings |
 
-These crates are MIT/Apache-2.0 licensed. See [lamco.ai/open-source](https://www.lamco.ai/open-source/) for documentation and details.
+These crates are MIT/Apache-2.0 licensed. See [lamco.ai/open-source](https://lamco.ai/open-source/) for documentation and details.
 
-The server also depends on a [fork of IronRDP](https://github.com/lamco-admin/IronRDP) that carries my own IronRDP work before it is published upstream, and the `ironrdp-egfx` crate that Devolutions does not yet publish to crates.io. As of 1.4.5 the fork is pinned to upstream master with no local commits; contributions to upstream IronRDP are ongoing.
+The server also depends on a [fork of IronRDP](https://github.com/lamco-admin/IronRDP) that carries my own IronRDP work before it is published upstream, and the `ironrdp-egfx` crate that Devolutions does not yet publish to crates.io. 1.4.6 builds on upstream master as of 2026-11-20 plus five of my pull requests still in review there: [#2452](https://github.com/Devolutions/IronRDP/pull/2452), [#2465](https://github.com/Devolutions/IronRDP/pull/2465), [#2466](https://github.com/Devolutions/IronRDP/pull/2466), [#2470](https://github.com/Devolutions/IronRDP/pull/2470) and [#2553](https://github.com/Devolutions/IronRDP/pull/2553). Contributions to upstream IronRDP are ongoing.
 
 ## Troubleshooting
 
@@ -257,7 +280,7 @@ A file pasted from the client is kept for 24 hours whatever the client does, in 
 
 **Community Edition** (Flatpak, Snap): **Free to use** -- no license purchase required.
 
-**Native / distribution packages:** Free for single-server use and non-profit organizations.
+**Native / distribution packages:** Free for a single server instance, for non-profit organizations, and for non-commercial education or research. A competing product or service isn't covered by any of these.
 
 | Plan | Price | Servers | Applies To |
 |------|-------|---------|-----------|
@@ -272,7 +295,7 @@ A file pasted from the client is kept for 24 hours whatever the client does, in 
 
 **Converts** to Apache License 2.0: Version 1.4.6 on 2029-12-01. Each release has its own date, about three years after it was published.
 
-See [lamco.ai](https://www.lamco.ai) for full pricing and licensing details.
+See [lamco.ai](https://lamco.ai) for full pricing and licensing details.
 
 ## Contributing
 
