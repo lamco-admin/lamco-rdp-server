@@ -1,0 +1,36 @@
+# Lamco RDP Server - Systemd User Socket
+#
+# Starts the server when a client connects, instead of at login. systemd holds
+# the port; the server starts on the first connection and stays running after
+# it. Enable it in place of app-io.lamco.rdp-server.service:
+#   systemctl --user enable --now app-io.lamco.rdp-server.socket
+# Where the service is enabled too (the Debian and Ubuntu packages enable it for every user), the
+# service started at login takes this socket's port and behaves the same way, waiting for a
+# sign-in before asking the desktop.
+#
+# A server started this way asks the desktop for its session only once a client
+# has signed in (as with server.desktop_session = "on-connect"), so a connection
+# that never signs in raises no permission dialog. It needs a sign-in for that:
+# With auth_method = "none" and no NLA password it refuses to start unless
+# ListenStream= is a loopback address. ListenStream= sets the address; the
+# config's server.listen_addr applies only when the server opens the port
+# itself. Change it with a drop-in (systemctl --user edit), for example:
+#   [Socket]
+#   ListenStream=
+#   ListenStream=127.0.0.1:3390
+
+[Unit]
+Description=Lamco RDP Server (started when a client connects)
+Documentation=https://github.com/lamco-admin/lamco-rdp-server
+# The server needs the desktop session; listen only while there is one, so a
+# connection never starts it before the session's environment is in place.
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Socket]
+ListenStream=3389
+# The server takes the socket named tcp.
+FileDescriptorName=tcp
+
+[Install]
+WantedBy=graphical-session.target

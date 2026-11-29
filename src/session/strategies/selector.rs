@@ -53,6 +53,15 @@ pub struct SessionStrategySelector {
     /// Whether a headless GNOME virtual monitor is marked as part of the platform,
     /// from `config.capture.gnome_virtual_is_platform`.
     virtual_is_platform: bool,
+    /// Whether touch input is on, from `config.input.enable_touch`. The EIS
+    /// strategies bind the seat's touchscreen only then.
+    touch: bool,
+    /// Take a route that raises no permission dialog over one that does, where the desktop
+    /// offers both (COSMIC: the generic portal ahead of its RemoteDesktop portal), from
+    /// `config.server.prefer_no_dialog`.
+    prefer_no_dialog: bool,
+    /// How the capture carries the pointer, from `video.cursor_mode` and `cursor.mode`.
+    capture_cursor: crate::session::strategy::CursorMode,
 }
 
 impl SessionStrategySelector {
@@ -65,6 +74,9 @@ impl SessionStrategySelector {
             capture_pacing_fps: None,
             record_mode: crate::mutter::session_manager::RecordMode::default(),
             virtual_is_platform: false,
+            touch: false,
+            prefer_no_dialog: false,
+            capture_cursor: crate::session::strategy::CursorMode::Metadata,
         }
     }
 
@@ -81,6 +93,9 @@ impl SessionStrategySelector {
             capture_pacing_fps: None,
             record_mode: crate::mutter::session_manager::RecordMode::default(),
             virtual_is_platform: false,
+            touch: false,
+            prefer_no_dialog: false,
+            capture_cursor: crate::session::strategy::CursorMode::Metadata,
         }
     }
 
@@ -108,9 +123,77 @@ impl SessionStrategySelector {
         self
     }
 
+    /// Prefer a route with no permission dialog where the desktop offers one
+    /// (`server.prefer_no_dialog`).
+    pub fn with_prefer_no_dialog(mut self, prefer: bool) -> Self {
+        self.prefer_no_dialog = prefer;
+        self
+    }
+
+    /// Bind the EIS seat's touchscreen, for touch input (`input.enable_touch`).
+    #[must_use]
+    pub fn with_touch(mut self, touch: bool) -> Self {
+        self.touch = touch;
+        self
+    }
+
+    /// How the capture carries the pointer (`CursorMode::from_settings`).
+    #[must_use]
+    pub fn with_capture_cursor(mut self, mode: crate::session::strategy::CursorMode) -> Self {
+        self.capture_cursor = mode;
+        self
+    }
+
+    /// portal-generic captures with the pointer drawn in or left out; it has no metadata.
+    #[cfg_attr(
+        not(feature = "portal-generic"),
+        expect(
+            dead_code,
+            reason = "only the portal-generic strategy paints the pointer in"
+        )
+    )]
+    fn paint_cursor(&self) -> bool {
+        self.capture_cursor != crate::session::strategy::CursorMode::Hidden
+    }
+
     pub fn with_capture_pacing_fps(mut self, fps: u32) -> Self {
         self.capture_pacing_fps = Some(fps);
         self
+    }
+
+    /// The portal-generic strategy for a sandboxed server, where the sandbox is shown the
+    /// compositor's own capture or input protocols. A Snap sees every global; a compositor that
+    /// honours Flatpak's security context hides the privileged ones from it.
+    #[cfg(feature = "portal-generic")]
+    async fn own_protocols_in_a_sandbox(
+        &self,
+        caps: &crate::compositor::CompositorCapabilities,
+        sandbox: crate::session::DeploymentContext,
+    ) -> Option<Box<dyn SessionStrategy>> {
+        use super::portal_generic::PortalGenericStrategy;
+
+        let has_direct_input = self
+            .service_registry
+            .service_level(ServiceId::WlrDirectInput)
+            >= ServiceLevel::BestEffort;
+        let has_direct_capture = caps.has_ext_image_copy_capture() || caps.has_wlr_screencopy();
+        if !has_direct_input && !has_direct_capture {
+            return None;
+        }
+        if PortalGenericStrategy::is_available().await {
+            info!("The {sandbox} can use the compositor's own protocols");
+            info!("Selected: portal-generic embedded strategy");
+            info!("   Compositor: {}", caps.compositor);
+            return Some(Box::new(
+                PortalGenericStrategy::new(self.capture_pacing_fps)
+                    .with_paint_cursor(self.paint_cursor()),
+            ));
+        }
+        info!(
+            "The compositor's capture or input protocols aren't usable from the {sandbox} (a \
+             compositor may hide them from sandboxed clients)"
+        );
+        None
     }
 
     /// Select the best available session strategy
@@ -142,12 +225,20 @@ impl SessionStrategySelector {
         use crate::session::DeploymentContext;
 
         match caps.deployment {
-            DeploymentContext::Flatpak => {
-                // Flatpak: sandbox blocks direct compositor APIs.
-                // Try Portal RemoteDesktop first (full input+clipboard).
-                // If RemoteDesktop is unavailable (wlroots without portal-wlr),
-                // fall back to ScreenCast-only for view-only sessions.
-                info!("Flatpak deployment: checking Portal RemoteDesktop availability");
+            DeploymentContext::Flatpak | DeploymentContext::Snap => {
+                // The sandbox blocks direct compositor D-Bus APIs (a Snap's
+                // AppArmor profile denies Mutter's private RemoteDesktop API,
+                // which left the Snap view-only on GNOME after Mutter Direct
+                // failed). Try Portal RemoteDesktop first (full input and
+                // clipboard). Without it (wlroots, whose portal has no
+                // RemoteDesktop), use the compositor's own Wayland protocols
+                // where the sandbox can see them: those go over the Wayland
+                // socket, not D-Bus, and a Snap sees every global, while a
+                // compositor that honours Flatpak's security context hides the
+                // privileged ones from it. Only then fall back to ScreenCast-only
+                // for a view-only session.
+                let sandbox = caps.deployment;
+                info!("{sandbox} deployment: checking Portal RemoteDesktop availability");
 
                 use ashpd::desktop::remote_desktop::RemoteDesktop;
                 let has_remote_desktop = match RemoteDesktop::new().await {
@@ -155,35 +246,56 @@ impl SessionStrategySelector {
                     Err(_) => false,
                 };
 
+                // niri offers the portal's RemoteDesktop interface with no session behind it,
+                // so where the sandbox is shown niri's own protocols (a Snap) they come first.
+                #[cfg(feature = "portal-generic")]
+                if matches!(
+                    caps.compositor,
+                    crate::compositor::CompositorType::Niri { .. }
+                ) && let Some(strategy) = self.own_protocols_in_a_sandbox(caps, sandbox).await
+                {
+                    return Ok(strategy);
+                }
+
                 if has_remote_desktop {
                     info!("Portal RemoteDesktop available, using Portal + Token strategy");
 
                     if !self.service_registry.supports_session_persistence() {
-                        warn!("Portal version < 4, tokens not supported in Flatpak");
+                        warn!("Portal version < 4, tokens not supported in a {sandbox}");
                         warn!("Permission dialog will appear on every server start");
                     }
 
-                    return Ok(Box::new(PortalTokenStrategy::new(
-                        self.service_registry.clone(),
-                        self.token_manager.clone(),
-                    )));
+                    return Ok(Box::new(
+                        PortalTokenStrategy::new(
+                            self.service_registry.clone(),
+                            self.token_manager.clone(),
+                        )
+                        .with_capture_cursor(self.capture_cursor),
+                    ));
+                }
+
+                #[cfg(feature = "portal-generic")]
+                if let Some(strategy) = self.own_protocols_in_a_sandbox(caps, sandbox).await {
+                    return Ok(strategy);
                 }
 
                 // RemoteDesktop unavailable: try ScreenCast-only (view-only mode)
                 use super::screencast_only::ScreenCastOnlyStrategy;
 
                 if ScreenCastOnlyStrategy::is_available().await {
-                    warn!("Portal RemoteDesktop unavailable in Flatpak sandbox");
+                    warn!("Portal RemoteDesktop unavailable in the {sandbox} sandbox");
                     warn!("Falling back to ScreenCast-only mode (view-only)");
                     warn!("Session will have video but no input injection or clipboard");
                     let cursor_modes = caps.portal.available_cursor_modes.clone();
-                    return Ok(Box::new(ScreenCastOnlyStrategy::with_cursor_modes(
-                        cursor_modes,
-                    )));
+                    return Ok(Box::new(
+                        ScreenCastOnlyStrategy::with_cursor_modes(cursor_modes)
+                            .with_capture_cursor(self.capture_cursor)
+                            .with_tokens(Arc::clone(&self.token_manager)),
+                    ));
                 }
 
                 return Err(anyhow::anyhow!(
-                    "No portal strategy available in Flatpak: \
+                    "No portal strategy available in the {sandbox}: \
                      RemoteDesktop and ScreenCast both unavailable"
                 ));
             }
@@ -193,10 +305,13 @@ impl SessionStrategySelector {
                 warn!("System service deployment: Limited to Portal strategy");
                 warn!("Recommend using systemd user service instead for better compatibility");
 
-                return Ok(Box::new(PortalTokenStrategy::new(
-                    self.service_registry.clone(),
-                    self.token_manager.clone(),
-                )));
+                return Ok(Box::new(
+                    PortalTokenStrategy::new(
+                        self.service_registry.clone(),
+                        self.token_manager.clone(),
+                    )
+                    .with_capture_cursor(self.capture_cursor),
+                ));
             }
 
             _ => {
@@ -226,7 +341,9 @@ impl SessionStrategySelector {
                 return Ok(Box::new(
                     MutterDirectStrategy::new(monitor_connector)
                         .with_record_mode(self.record_mode)
-                        .with_virtual_is_platform(self.virtual_is_platform),
+                        .with_virtual_is_platform(self.virtual_is_platform)
+                        .with_touch(self.touch)
+                        .with_capture_cursor(self.capture_cursor),
                 ));
             } else {
                 warn!("Service Registry reports Mutter API available, but connection failed");
@@ -247,13 +364,19 @@ impl SessionStrategySelector {
         // The `!supports_remote_desktop` guard scopes condition 2 to compositors whose
         // portal cannot drive a full session. KDE/GNOME advertise Portal RemoteDesktop
         // and keep their existing (tested) Portal path — they are never rerouted here.
+        // COSMIC has had a RemoteDesktop portal since epoch 1.7, which asks for permission;
+        // with `prefer_no_dialog` it keeps the generic route, which never asks.
         #[cfg(feature = "portal-generic")]
         let has_wlr_direct_input = self
             .service_registry
             .service_level(ServiceId::WlrDirectInput)
             >= ServiceLevel::BestEffort;
         #[cfg(feature = "portal-generic")]
-        let has_direct_capture_without_portal = !caps.portal.supports_remote_desktop
+        let no_dialog_wanted = self.prefer_no_dialog
+            && matches!(caps.compositor, crate::compositor::CompositorType::Cosmic);
+        #[cfg(feature = "portal-generic")]
+        let has_direct_capture_without_portal = (!caps.portal.supports_remote_desktop
+            || no_dialog_wanted)
             && (caps.has_ext_image_copy_capture() || caps.has_wlr_screencopy());
         #[cfg(feature = "portal-generic")]
         if has_wlr_direct_input || has_direct_capture_without_portal {
@@ -265,9 +388,10 @@ impl SessionStrategySelector {
                 info!("   Compositor: {}", caps.compositor);
                 info!("   Video + Input + Clipboard (no external portal daemon)");
 
-                return Ok(Box::new(PortalGenericStrategy::new(
-                    self.capture_pacing_fps,
-                )));
+                return Ok(Box::new(
+                    PortalGenericStrategy::new(self.capture_pacing_fps)
+                        .with_paint_cursor(self.paint_cursor()),
+                ));
             } else {
                 warn!(
                     "portal-generic: protocol check failed (missing screencopy or virtual input)"
@@ -319,10 +443,11 @@ impl SessionStrategySelector {
                 info!("   Flatpak-compatible: Yes");
                 info!("   Note: Input only (video via Portal ScreenCast)");
 
-                return Ok(Box::new(LibeiStrategy::new(
-                    None,
-                    Some(self.token_manager.clone()),
-                )));
+                return Ok(Box::new(
+                    LibeiStrategy::new(None, Some(self.token_manager.clone()))
+                        .with_touch(self.touch)
+                        .with_capture_cursor(self.capture_cursor),
+                ));
             } else {
                 warn!("Service Registry reports libei available, but Portal ConnectToEIS failed");
                 warn!("Portal backend may not support ConnectToEIS method");
@@ -358,10 +483,10 @@ impl SessionStrategySelector {
             info!("Selected: Portal + Token strategy");
             info!("   One-time permission dialog, then unattended operation");
 
-            return Ok(Box::new(PortalTokenStrategy::new(
-                self.service_registry.clone(),
-                self.token_manager.clone(),
-            )));
+            return Ok(Box::new(
+                PortalTokenStrategy::new(self.service_registry.clone(), self.token_manager.clone())
+                    .with_capture_cursor(self.capture_cursor),
+            ));
         }
 
         // FALLBACK: Portal without tokens (portal v3 or below)
@@ -371,10 +496,10 @@ impl SessionStrategySelector {
             warn!("   Falling back to Portal + Token strategy");
             warn!("   Permission dialog will appear on every server start");
 
-            return Ok(Box::new(PortalTokenStrategy::new(
-                self.service_registry.clone(),
-                self.token_manager.clone(),
-            )));
+            return Ok(Box::new(
+                PortalTokenStrategy::new(self.service_registry.clone(), self.token_manager.clone())
+                    .with_capture_cursor(self.capture_cursor),
+            ));
         }
 
         // LAST RESORT: ScreenCast-only (view-only) when no input strategy works
@@ -385,9 +510,11 @@ impl SessionStrategySelector {
             warn!("   Falling back to ScreenCast-only mode (view-only)");
             warn!("   Session will have video but no input injection or clipboard");
             let cursor_modes = caps.portal.available_cursor_modes.clone();
-            return Ok(Box::new(ScreenCastOnlyStrategy::with_cursor_modes(
-                cursor_modes,
-            )));
+            return Ok(Box::new(
+                ScreenCastOnlyStrategy::with_cursor_modes(cursor_modes)
+                    .with_capture_cursor(self.capture_cursor)
+                    .with_tokens(Arc::clone(&self.token_manager)),
+            ));
         }
 
         Err(anyhow::anyhow!(
@@ -398,10 +525,11 @@ impl SessionStrategySelector {
     async fn detect_primary_monitor(&self) -> Option<String> {
         match Self::enumerate_drm_connectors().await {
             Ok(connectors) if !connectors.is_empty() => {
-                let primary = &connectors[0];
+                let count = connectors.len();
+                let primary = monitor_to_record(Self::mutter_primary().await, connectors)?;
                 info!("Detected primary monitor: {}", primary);
-                info!("  {} total monitor(s) detected", connectors.len());
-                Some(primary.clone())
+                info!("  {} total monitor(s) detected", count);
+                Some(primary)
             }
             Ok(_) => {
                 info!("No physical monitors detected, using virtual monitor");
@@ -415,6 +543,18 @@ impl SessionStrategySelector {
                 None
             }
         }
+    }
+
+    async fn mutter_primary() -> Option<String> {
+        let connection = zbus::Connection::session()
+            .await
+            .inspect_err(|e| debug!("No session bus to ask for the primary monitor: {e}"))
+            .ok()?;
+        crate::mutter::primary_monitor_connector(&connection)
+            .await
+            .inspect_err(|e| debug!("Mutter didn't name a primary monitor: {e}"))
+            .ok()
+            .flatten()
     }
 
     async fn enumerate_drm_connectors() -> anyhow::Result<Vec<String>> {
@@ -445,7 +585,7 @@ impl SessionStrategySelector {
                     // Extract connector name (e.g., "HDMI-A-1" from "card0-HDMI-A-1")
                     let parts: Vec<&str> = name.split('-').collect();
                     if parts.len() >= 2 {
-                        let connector = parts[1..].join("-");
+                        let connector = mutter_connector_name(&parts[1..].join("-"));
                         if !connector.is_empty() {
                             debug!("Found connected monitor: {} (from {})", connector, name);
                             connectors.push(connector);
@@ -463,9 +603,76 @@ impl SessionStrategySelector {
     }
 }
 
+/// The kernel's connector name as Mutter spells it. Mutter names a connector by
+/// its own type name and the kernel's type index (meta-connector.c,
+/// meta_connector_type_get_name), which differs from sysfs for HDMI type A:
+/// sysfs `HDMI-A-1` is Mutter's `HDMI-1`. `RecordMonitor` knows only Mutter's
+/// names (GitHub issue #76). Every other type keeps its name.
+fn mutter_connector_name(sysfs: &str) -> String {
+    match sysfs.strip_prefix("HDMI-A-") {
+        Some(index) => format!("HDMI-{index}"),
+        None => sysfs.to_string(),
+    }
+}
+
+/// The monitor to record when a client gets one: Mutter's primary if it names
+/// one. The kernel's connector list is the fallback, sorted because its order is
+/// the directory's, and its names may not be ones `RecordMonitor` knows.
+fn monitor_to_record(
+    mutter_primary: Option<String>,
+    mut drm_connectors: Vec<String>,
+) -> Option<String> {
+    if mutter_primary.is_some() {
+        return mutter_primary;
+    }
+    drm_connectors.sort();
+    drm_connectors.into_iter().next()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sysfs_connector_names_become_mutters() {
+        assert_eq!(mutter_connector_name("HDMI-A-1"), "HDMI-1");
+        assert_eq!(mutter_connector_name("HDMI-A-2"), "HDMI-2");
+        assert_eq!(mutter_connector_name("HDMI-B-1"), "HDMI-B-1");
+        assert_eq!(mutter_connector_name("DP-2"), "DP-2");
+        assert_eq!(mutter_connector_name("eDP-1"), "eDP-1");
+        assert_eq!(mutter_connector_name("Virtual-1"), "Virtual-1");
+        // The fallback when Mutter names no primary gets Mutter's spelling too.
+        assert_eq!(
+            monitor_to_record(None, vec![mutter_connector_name("HDMI-A-1")]),
+            Some("HDMI-1".to_string())
+        );
+    }
+
+    #[test]
+    fn mutters_primary_is_recorded_whatever_the_kernel_lists_first() {
+        // Found on a two-head VM: Directory order gave Virtual-2, GNOME's primary is Virtual-1.
+        let connectors = vec!["Virtual-2".to_string(), "Virtual-1".to_string()];
+        assert_eq!(
+            monitor_to_record(Some("Virtual-1".to_string()), connectors).as_deref(),
+            Some("Virtual-1")
+        );
+        // Mutter's name, not the kernel's.
+        let connectors = vec!["HDMI-A-1".to_string()];
+        assert_eq!(
+            monitor_to_record(Some("HDMI-1".to_string()), connectors).as_deref(),
+            Some("HDMI-1")
+        );
+    }
+
+    #[test]
+    fn without_mutters_answer_the_choice_does_not_depend_on_directory_order() {
+        let connectors = vec!["Virtual-2".to_string(), "Virtual-1".to_string()];
+        assert_eq!(
+            monitor_to_record(None, connectors).as_deref(),
+            Some("Virtual-1")
+        );
+        assert_eq!(monitor_to_record(None, Vec::new()), None);
+    }
 
     #[tokio::test]
     async fn test_strategy_selector_creation() {

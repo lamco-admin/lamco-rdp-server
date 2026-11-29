@@ -9,6 +9,15 @@ use crate::{
     gui::state::{ValidationError, ValidationResult, ValidationWarning},
 };
 
+/// Keyboard layouts the Input tab offers, by their XKB layout names.
+pub const KEYBOARD_LAYOUTS: &[&str] = &[
+    "auto", "us", "gb", "de", "fr", "es", "it", "pt", "nl", "pl", "ru", "jp", "kr", "cn",
+];
+
+/// Audio sample rates the Audio tab offers. The server offers the chosen rate to the client
+/// beside 44.1 kHz, so these are the common rates rather than a hard limit.
+pub const SAMPLE_RATES: &[u32] = &[8000, 16000, 22050, 24000, 44100, 48000];
+
 /// Validate a complete configuration
 pub fn validate_config(config: &Config) -> ValidationResult {
     let mut errors = Vec::new();
@@ -63,6 +72,15 @@ fn validate_server_config(
         });
     }
 
+    if let Some(addr) = &config.udp_transport.bind_addr
+        && addr.parse::<SocketAddr>().is_err()
+    {
+        errors.push(ValidationError {
+            field: "udp_transport.bind_addr".to_string(),
+            message: format!("Invalid UDP bind address: '{addr}'"),
+        });
+    }
+
     if config.server.max_connections == 0 {
         errors.push(ValidationError {
             field: "server.max_connections".to_string(),
@@ -82,11 +100,13 @@ fn validate_security_config(
     errors: &mut Vec<ValidationError>,
     warnings: &mut Vec<ValidationWarning>,
 ) {
+    // A missing pair isn't an error: the server generates a self-signed one when it starts
+    // (Config::ensure_tls_material), so a first run can save before any certificate exists.
     if !config.security.cert_path.exists() {
-        errors.push(ValidationError {
+        warnings.push(ValidationWarning {
             field: "security.cert_path".to_string(),
             message: format!(
-                "Certificate file not found: {}",
+                "Certificate file not found: {}. The server generates a self-signed one when it starts.",
                 config.security.cert_path.display()
             ),
         });
@@ -98,10 +118,10 @@ fn validate_security_config(
     }
 
     if !config.security.key_path.exists() {
-        errors.push(ValidationError {
+        warnings.push(ValidationWarning {
             field: "security.key_path".to_string(),
             message: format!(
-                "Private key file not found: {}",
+                "Private key file not found: {}. The server generates one with the certificate when it starts.",
                 config.security.key_path.display()
             ),
         });
@@ -143,13 +163,19 @@ fn validate_security_config(
         }
     }
 
+    // The values Config::validate accepts; "none" is the server's other spelling of "rdp".
     match config.security.security_mode.as_str() {
         "tls" | "hybrid" | "auto" => {}
+        "rdp" | "none" => warnings.push(ValidationWarning {
+            field: "security.security_mode".to_string(),
+            message: "Standard RDP has no TLS, so sign-in and the screen travel unprotected."
+                .to_string(),
+        }),
         _ => {
             errors.push(ValidationError {
                 field: "security.security_mode".to_string(),
                 message: format!(
-                    "Invalid security mode: '{}'. Valid options: tls, hybrid, auto",
+                    "Invalid security mode: '{}'. Valid options: auto, tls, hybrid, rdp",
                     config.security.security_mode
                 ),
             });
@@ -160,7 +186,9 @@ fn validate_security_config(
     if config.security.security_mode == "hybrid" && config.security.auth_method == "none" {
         warnings.push(ValidationWarning {
             field: "security.security_mode".to_string(),
-            message: "Hybrid (NLA) requires authentication. Set auth_method to 'pam' or configure credentials.".to_string(),
+            message:
+                "Hybrid (NLA) needs pre-loaded CredSSP credentials; PAM only works in TLS mode."
+                    .to_string(),
         });
     }
 
@@ -208,9 +236,7 @@ fn validate_input_config(
     _errors: &mut [ValidationError],
     warnings: &mut Vec<ValidationWarning>,
 ) {
-    let valid_layouts = [
-        "auto", "us", "gb", "de", "fr", "es", "it", "pt", "nl", "pl", "ru", "jp", "kr", "cn",
-    ];
+    let valid_layouts = KEYBOARD_LAYOUTS;
     if config.input.keyboard_layout != "auto"
         && !valid_layouts.contains(&config.input.keyboard_layout.as_str())
     {
@@ -315,6 +341,55 @@ fn validate_egfx_config(
                 ),
             });
         }
+    }
+
+    if crate::egfx::H264ContentMode::from_config(&config.egfx.h264_content_mode).is_none() {
+        errors.push(ValidationError {
+            field: "egfx.h264_content_mode".to_string(),
+            message: format!(
+                "Invalid content mode: '{}'. Valid options: screen, camera",
+                config.egfx.h264_content_mode
+            ),
+        });
+    }
+
+    if crate::performance::CongestionSignal::from_config(
+        &config.egfx.encoding_adaptation.congestion_signal,
+    )
+    .is_none()
+    {
+        errors.push(ValidationError {
+            field: "egfx.encoding_adaptation.congestion_signal".to_string(),
+            message: format!(
+                "Invalid congestion signal: '{}'. Valid options: {}",
+                config.egfx.encoding_adaptation.congestion_signal,
+                crate::performance::CongestionSignal::CONFIG_VALUES.join(", ")
+            ),
+        });
+    }
+    if let Err(message) = config.egfx.multicodec.validate() {
+        errors.push(ValidationError {
+            field: "egfx.multicodec".to_string(),
+            message,
+        });
+    }
+    if let Err(message) = config.egfx.encoding_adaptation.validate() {
+        errors.push(ValidationError {
+            field: "egfx.encoding_adaptation".to_string(),
+            message,
+        });
+    }
+    if config.egfx.encoding_adaptation.bandwidth_min_samples == 0 {
+        errors.push(ValidationError {
+            field: "egfx.encoding_adaptation.bandwidth_min_samples".to_string(),
+            message: "Bandwidth sample threshold must be at least 1 window".to_string(),
+        });
+    }
+    if config.egfx.encoding_adaptation.congestion_persistence == 0 {
+        errors.push(ValidationError {
+            field: "egfx.encoding_adaptation.congestion_persistence".to_string(),
+            message: "Congestion persistence must be at least 1 evaluation".to_string(),
+        });
     }
 
     match config.egfx.zgfx_compression.as_str() {
@@ -452,7 +527,10 @@ fn validate_hardware_encoding_config(
         }
     }
 
-    if config.hardware_encoding.enabled && !config.hardware_encoding.vaapi_device.exists() {
+    if config.hardware_encoding.enabled
+        && !config.hardware_encoding.vaapi_device_is_auto()
+        && !config.hardware_encoding.vaapi_device.exists()
+    {
         warnings.push(ValidationWarning {
             field: "hardware_encoding.vaapi_device".to_string(),
             message: format!(
@@ -511,7 +589,18 @@ fn validate_logging_config(
     }
 
     if let Some(ref log_dir) = config.logging.log_dir {
-        if !log_dir.exists() {
+        // The GUI can write here, through the document portal, so the write
+        // test below would pass; the server is another process and can't.
+        if is_document_portal_path(log_dir) {
+            errors.push(ValidationError {
+                field: "logging.log_dir".to_string(),
+                message: format!(
+                    "{} is a file-picker path the server can't write to; use {} or clear it",
+                    log_dir.display(),
+                    sandboxed_log_dir().display()
+                ),
+            });
+        } else if !log_dir.exists() {
             warnings.push(ValidationWarning {
                 field: "logging.log_dir".to_string(),
                 message: format!("Log directory does not exist: {}", log_dir.display()),
@@ -555,6 +644,13 @@ fn validate_cross_section(
     _errors: &mut Vec<ValidationError>,
     warnings: &mut Vec<ValidationWarning>,
 ) {
+    if let Some(message) = config.cursor_mode_conflict() {
+        warnings.push(ValidationWarning {
+            field: "video.cursor_mode + cursor.mode".to_string(),
+            message,
+        });
+    }
+
     if config.damage_tracking.enabled
         && config.damage_tracking.method == "diff"
         && config.video.target_fps > 60
@@ -599,12 +695,12 @@ fn validate_audio_config(
     }
 
     match config.audio.sample_rate {
-        8000 | 16000 | 24000 | 44100 | 48000 => {}
+        rate if SAMPLE_RATES.contains(&rate) => {}
         other => {
             warnings.push(ValidationWarning {
                 field: "audio.sample_rate".to_string(),
                 message: format!(
-                    "Non-standard sample rate: {other} Hz. Common values: 8000, 16000, 24000, 44100, 48000."
+                    "Non-standard sample rate: {other} Hz. Common values: 8000, 16000, 22050, 24000, 44100, 48000."
                 ),
             });
         }
@@ -875,9 +971,40 @@ fn validate_pem_file(path: &Path, expected_type: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `path` is a document-portal export, `/run/user/<uid>/doc/<id>/...`,
+/// which a sandboxed GUI's file chooser returns instead of the folder itself.
+/// Only the process the portal granted can use it.
+pub fn is_document_portal_path(path: &Path) -> bool {
+    path.strip_prefix("/run/user")
+        .ok()
+        .and_then(|rest| rest.components().nth(1))
+        .is_some_and(|part| part.as_os_str() == "doc")
+}
+
+/// A log directory a sandboxed server can write: under the app's own data
+/// directory, which Flatpak and Snap both remap into the sandbox.
+pub fn sandboxed_log_dir() -> std::path::PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("lamco-rdp-server")
+        .join("logs")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_portal_paths_are_recognised() {
+        assert!(is_document_portal_path(Path::new(
+            "/run/user/1000/doc/9c2f1a3b/greg"
+        )));
+        assert!(!is_document_portal_path(Path::new(
+            "/run/user/1000/lamco-rdp-server"
+        )));
+        assert!(!is_document_portal_path(Path::new("/home/greg/logs")));
+        assert!(!is_document_portal_path(Path::new("/run/user/doc/1000")));
+    }
 
     #[test]
     fn test_validate_default_config() {
@@ -899,6 +1026,28 @@ mod tests {
                 .errors
                 .iter()
                 .any(|e| e.field == "server.listen_addr")
+        );
+    }
+
+    #[test]
+    fn test_validate_udp_bind_address() {
+        let mut config = Config::default();
+        config.udp_transport.bind_addr = Some("not-an-address".to_string());
+        let result = validate_config(&config);
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| e.field == "udp_transport.bind_addr")
+        );
+
+        config.udp_transport.bind_addr = Some("0.0.0.0:3389".to_string());
+        let result = validate_config(&config);
+        assert!(
+            !result
+                .errors
+                .iter()
+                .any(|e| e.field == "udp_transport.bind_addr")
         );
     }
 

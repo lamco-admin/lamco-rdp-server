@@ -42,6 +42,7 @@
 mod diagnostics;
 mod fallback;
 mod manager;
+pub mod mitigations;
 pub mod probes;
 mod state;
 

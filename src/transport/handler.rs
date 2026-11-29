@@ -45,6 +45,16 @@ pub type OnDisconnectFn =
 /// same decoupling reason as [`OnDisconnectFn`].
 pub type OnConnectFn = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 
+/// The notification that says a client is on this desktop, for one connection.
+struct ConnectNotice {
+    task: tokio::task::JoinHandle<()>,
+    shown: Arc<std::sync::atomic::AtomicBool>,
+    peer: String,
+}
+
+/// One id for both notices, so the disconnect replaces the connect.
+const CONNECT_NOTICE: &str = "client-connection";
+
 /// Per-connection state cached between `on_accept_async` and `on_disconnected_async`.
 struct ClientState {
     client_id: String,
@@ -63,6 +73,13 @@ pub struct LamcoConnectionHandler {
     /// destroys the session (the server can't recover without a restart).
     shutdown_tx: Arc<tokio::sync::broadcast::Sender<()>>,
     current_client: AsyncMutex<Option<ClientState>>,
+    /// Whether to inhibit the desktop's suspend while a client is connected: set for a deployment that
+    /// shares the user's own desktop, where suspending would drop the client with no way back in.
+    inhibit_suspend: bool,
+    suspend_inhibit: Option<crate::session::inhibit::SuspendInhibit>,
+    /// Whether to tell the person at the desktop, by notification, when a client connects and leaves.
+    connect_notices: bool,
+    connect_notice: Option<ConnectNotice>,
 }
 
 impl LamcoConnectionHandler {
@@ -79,7 +96,25 @@ impl LamcoConnectionHandler {
             on_connect: Arc::new(|| Box::pin(async { true })),
             shutdown_tx,
             current_client: AsyncMutex::new(None),
+            inhibit_suspend: false,
+            suspend_inhibit: None,
+            connect_notices: false,
+            connect_notice: None,
         }
+    }
+
+    /// Notify the desktop when a client connects and when it leaves (the Snap and the Flatpak send them).
+    #[must_use]
+    pub fn with_connect_notices(mut self, enabled: bool) -> Self {
+        self.connect_notices = enabled;
+        self
+    }
+
+    /// Inhibit the desktop's suspend while a client is connected.
+    #[must_use]
+    pub fn with_suspend_inhibit(mut self) -> Self {
+        self.inhibit_suspend = true;
+        self
     }
 
     /// Install the session-establishment closure invoked on each client accept.
@@ -94,6 +129,9 @@ impl LamcoConnectionHandler {
     ///
     /// Returns `false` to reject the connection (the stream is dropped).
     pub async fn on_accept_async(&mut self, peer: &PeerAddr) -> bool {
+        // Under PAM a new connection starts behind the login gate.
+        crate::login::gate().connection_started();
+
         let client_id = format!("rdp-{}", Uuid::new_v4());
         let start = Instant::now();
         let start_timestamp = SystemTime::now()
@@ -128,7 +166,40 @@ impl LamcoConnectionHandler {
 
         *self.current_client.lock().await = Some(ClientState { client_id, start });
 
+        if self.inhibit_suspend && self.suspend_inhibit.is_none() {
+            self.suspend_inhibit = crate::session::inhibit::SuspendInhibit::acquire().await;
+        }
+
+        if self.connect_notices {
+            self.connect_notice = Some(Self::start_connect_notice(peer.to_display()));
+        }
+
         true
+    }
+
+    /// Notifies once the connection has lasted 2 s and passed the login gate, so mstsc's sub-second
+    /// probe and a client that never logs in don't put up a notice.
+    fn start_connect_notice(peer: String) -> ConnectNotice {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let shown = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&shown);
+        let who = peer.clone();
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let mut gate = crate::login::gate().subscribe();
+            if gate.wait_for(|open| *open).await.is_err() {
+                return;
+            }
+            flag.store(true, Ordering::SeqCst);
+            crate::notify::send(
+                CONNECT_NOTICE,
+                "Remote desktop client connected",
+                &format!("{who} is connected to this desktop."),
+                false,
+            )
+            .await;
+        });
+        ConnectNotice { task, shown, peer }
     }
 
     /// Called by the `AcceptDispatcher` after `RdpServer::run_connection` returns.
@@ -142,6 +213,31 @@ impl LamcoConnectionHandler {
         duration: Duration,
         error: Option<&ServerError>,
     ) -> PostConnectionAction {
+        crate::login::gate().connection_ended();
+
+        if let Some(inhibit) = self.suspend_inhibit.take() {
+            inhibit.release().await;
+        }
+
+        if let Some(notice) = self.connect_notice.take() {
+            notice.task.abort();
+            if notice.shown.load(std::sync::atomic::Ordering::SeqCst) {
+                let minutes = duration.as_secs() / 60;
+                let stayed = if minutes == 0 {
+                    format!("{} s", duration.as_secs())
+                } else {
+                    format!("{minutes} min")
+                };
+                crate::notify::send(
+                    CONNECT_NOTICE,
+                    "Remote desktop client disconnected",
+                    &format!("{} left this desktop after {stayed}.", notice.peer),
+                    false,
+                )
+                .await;
+            }
+        }
+
         let peer_display = peer.to_display();
         let state = self.current_client.lock().await.take();
 
@@ -210,8 +306,9 @@ impl LamcoConnectionHandler {
                     duration.as_secs_f64() * 1000.0
                 );
             } else if is_reset {
-                error!(
-                    "Connection from {} reset after {:.1}s (active session lost)",
+                // Most clients leave this way when their window is closed.
+                info!(
+                    "Connection from {} was reset after {:.1}s (the client went away without a disconnect)",
                     peer_display,
                     duration.as_secs_f64()
                 );

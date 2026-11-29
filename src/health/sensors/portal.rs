@@ -1,4 +1,7 @@
 //! Portal Sensor — XDG Portal session health with version-gated features
+//!
+//! Not registered yet: docs/analysis/MULTI-PROTOCOL-HEALTH-MONITORING-RESEARCH-2026-03-23.md
+//! (Priority 1, wire the sensor framework) registers it for portal sessions.
 
 use std::collections::HashMap;
 
@@ -117,10 +120,6 @@ impl HealthSensor for PortalSensor {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::float_cmp,
-    reason = "tests assert exact float values converted from integer sensor counters"
-)]
 mod tests {
     use super::*;
 

@@ -8,14 +8,13 @@ after `cargo vendor` and before creating the tarball.
 
 ## Active Patches
 
-| Patch | Target Crate | Reason | Remove When |
-|-------|-------------|--------|-------------|
-| `cros-libva-vp9-default.patch` | cros-libva | VP9 struct fields from newer libva | cros-libva upstream updates |
+None currently.
 
 ## Removed Patches
 
 | Patch | Removed | Reason |
 |-------|---------|--------|
+| `cros-libva-vp9-default.patch` | 2026-09-07 | Upstream `chromeos/cros-libva` merged the real fix (PR #37, 2026-09-01) before we did; `Cargo.toml` now git-pins past that commit instead of crates.io 0.0.13, so `cargo vendor` pulls in already-fixed source. Move back to a crates.io version once upstream cuts a release. |
 | `ironrdp-graphics-cast-signed.patch` | 2026-02-23 | MSRV raised to 1.88; all targets have cast_signed() |
 
 ## Adding a New Patch

@@ -34,7 +34,8 @@ pub use opus::{OpusApplication, OpusEncoder, OpusEncoderConfig};
 
 #[derive(Debug)]
 pub enum AudioEncoder {
-    Opus(OpusEncoder),
+    // Boxed: the pure-Rust (mousiki) encoder state is ~35 KB.
+    Opus(Box<OpusEncoder>),
     Pcm(PcmEncoder),
     Adpcm(AdpcmEncoder),
     G711Mulaw(MulawEncoder),
@@ -43,11 +44,11 @@ pub enum AudioEncoder {
 
 impl AudioEncoder {
     pub fn opus() -> Result<Self> {
-        Ok(Self::Opus(OpusEncoder::new_default()?))
+        Ok(Self::Opus(Box::new(OpusEncoder::new_default()?)))
     }
 
     pub fn opus_with_config(config: OpusEncoderConfig) -> Result<Self> {
-        Ok(Self::Opus(OpusEncoder::new(config)?))
+        Ok(Self::Opus(Box::new(OpusEncoder::new(config)?)))
     }
 
     pub fn pcm(channels: usize, sample_rate: u32, bits_per_sample: u16) -> Self {
@@ -107,7 +108,7 @@ impl AudioEncoder {
         match self {
             Self::Opus(_) => 0x704F,
             Self::Pcm(_) => 0x0001,
-            Self::Adpcm(_) => 0x0002,
+            Self::Adpcm(_) => 0x0011,
             Self::G711Mulaw(_) => 0x0007,
             Self::G711Alaw(_) => 0x0006,
         }

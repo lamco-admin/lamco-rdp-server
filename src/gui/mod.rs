@@ -10,6 +10,7 @@ pub mod certificates;
 pub mod dbus_client;
 pub mod file_ops;
 pub mod hardware;
+pub mod kde_preauth;
 pub mod message;
 pub mod server_connection;
 pub mod server_process;

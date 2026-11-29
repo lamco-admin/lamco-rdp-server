@@ -37,6 +37,8 @@ pub struct DeviceRegion {
     pub y: u32,
     pub width: u32,
     pub height: u32,
+    /// Physical pixels per logical pixel of this region.
+    pub scale: f32,
 }
 
 /// Tracked data for an EIS device (keyboard, pointer, touchscreen, etc.)
@@ -100,6 +102,24 @@ impl EisDevices {
         *self.pointer_absolute.lock().await = None;
         *self.touch.lock().await = None;
         *self.text.lock().await = None;
+    }
+
+    /// Forget one device the server destroyed, including any role it held,
+    /// so injection stops targeting it and a replacement can take the role.
+    pub async fn remove_device(&self, device: &ei::Device) -> Option<DeviceData> {
+        for slot in [
+            &self.keyboard,
+            &self.pointer,
+            &self.pointer_absolute,
+            &self.touch,
+            &self.text,
+        ] {
+            let mut role = slot.lock().await;
+            if role.as_ref() == Some(device) {
+                *role = None;
+            }
+        }
+        self.all.lock().await.remove(device)
     }
 }
 
@@ -284,8 +304,8 @@ pub async fn eis_pointer_motion_absolute(
         }
     };
 
-    let abs_x = x + offset_x;
-    let abs_y = y + offset_y;
+    let (abs_x, abs_y) = clamp_to_regions(devices, x + offset_x, y + offset_y).await;
+    tracing::trace!("[eis] Absolute motion to {abs_x},{abs_y} (from {x},{y})");
 
     with_device_interface::<ei::PointerAbsolute>(
         context,
@@ -297,6 +317,59 @@ pub async fn eis_pointer_motion_absolute(
         },
     )
     .await
+}
+
+/// How many stream pixels make one logical pixel, for a compositor whose streams
+/// carry physical pixels while EIS absolute coordinates are logical (Mutter). Only
+/// a device with one region says: Several monitors share a layout in logical
+/// coordinates, which this conversion doesn't apply to.
+pub async fn stream_scale(role: &Mutex<Option<ei::Device>>, devices: &EisDevices) -> f64 {
+    let Some(device) = role.lock().await.clone() else {
+        return 1.0;
+    };
+    let devs = devices.all.lock().await;
+    devs.get(&device)
+        .map_or(1.0, |data| lone_region_scale(&data.regions))
+}
+
+fn lone_region_scale(regions: &[DeviceRegion]) -> f64 {
+    match regions {
+        [only] if only.scale > 0.0 => f64::from(only.scale),
+        _ => 1.0,
+    }
+}
+
+/// Keep an absolute position inside the absolute device's regions. libeis
+/// silently drops a motion outside every region (the bound is exclusive),
+/// so a pointer on the far edge of the client's desktop would never arrive.
+async fn clamp_to_regions(devices: &EisDevices, x: f64, y: f64) -> (f64, f64) {
+    let Some(device) = devices.pointer_absolute.lock().await.clone() else {
+        return (x, y);
+    };
+    let all = devices.all.lock().await;
+    let Some(data) = all.get(&device) else {
+        return (x, y);
+    };
+    clamp_into_regions(&data.regions, x, y)
+}
+
+/// Nearest point to `(x, y)` inside any of `regions` (last pixel inclusive).
+fn clamp_into_regions(regions: &[DeviceRegion], x: f64, y: f64) -> (f64, f64) {
+    let clamped = |r: &DeviceRegion| {
+        let (left, top) = (f64::from(r.x), f64::from(r.y));
+        let right = left + f64::from(r.width.max(1)) - 1.0;
+        let bottom = top + f64::from(r.height.max(1)) - 1.0;
+        (x.clamp(left, right), y.clamp(top, bottom))
+    };
+    regions
+        .iter()
+        .map(clamped)
+        .min_by(|a, b| {
+            let da = (a.0 - x).powi(2) + (a.1 - y).powi(2);
+            let db = (b.0 - x).powi(2) + (b.1 - y).powi(2);
+            da.total_cmp(&db)
+        })
+        .unwrap_or((x, y))
 }
 
 // === Pointer (relative) ===
@@ -548,4 +621,84 @@ pub async fn assign_device_roles(
     }
 
     true
+}
+
+/// The capabilities to bind on a seat: every one it offers, except the
+/// touchscreen when touch input is off. Mutter shows the pointer only while
+/// the seat has no touchscreen, deciding again as each pointer or touchscreen
+/// device comes and goes (meta-backend.c), so a touchscreen bound unasked hid
+/// the desktop's pointer at every connect until the next pointer motion.
+#[expect(
+    clippy::implicit_hasher,
+    reason = "both EIS strategies keep a seat's capabilities in a std HashMap"
+)]
+pub fn seat_bind_mask(capabilities: &HashMap<String, u64>, touch: bool) -> u64 {
+    capabilities
+        .iter()
+        .filter(|(interface, _)| touch || interface.as_str() != "ei_touchscreen")
+        .fold(0, |mask, (_, bit)| mask | bit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_lone_region_gives_a_scale() {
+        let mut left = region(0, 0, 1280, 800);
+        left.scale = 1.5;
+        assert_eq!(lone_region_scale(std::slice::from_ref(&left)), 1.5);
+        let mut right = region(1280, 0, 960, 540);
+        right.scale = 2.0;
+        assert_eq!(lone_region_scale(&[left, right]), 1.0);
+        assert_eq!(lone_region_scale(&[]), 1.0);
+        let mut unset = region(0, 0, 1280, 800);
+        unset.scale = 0.0;
+        assert_eq!(lone_region_scale(&[unset]), 1.0);
+    }
+
+    #[test]
+    fn the_touchscreen_is_bound_only_with_touch_on() {
+        let capabilities = HashMap::from([
+            ("ei_pointer".to_string(), 64),
+            ("ei_keyboard".to_string(), 1024),
+            ("ei_touchscreen".to_string(), 2048),
+        ]);
+        assert_eq!(seat_bind_mask(&capabilities, false), 64 | 1024);
+        assert_eq!(seat_bind_mask(&capabilities, true), 64 | 1024 | 2048);
+    }
+
+    fn region(x: u32, y: u32, width: u32, height: u32) -> DeviceRegion {
+        DeviceRegion {
+            x,
+            y,
+            width,
+            height,
+            scale: 1.0,
+        }
+    }
+
+    #[test]
+    fn far_edge_is_pulled_inside_the_exclusive_bound() {
+        let regions = [region(0, 0, 1280, 800)];
+        assert_eq!(clamp_into_regions(&regions, 1280.0, 800.0), (1279.0, 799.0));
+        assert_eq!(clamp_into_regions(&regions, -5.0, 10.0), (0.0, 10.0));
+    }
+
+    #[test]
+    fn point_inside_a_region_is_unchanged() {
+        let regions = [region(0, 0, 1280, 800), region(1280, 0, 1920, 1080)];
+        assert_eq!(clamp_into_regions(&regions, 1500.0, 900.0), (1500.0, 900.0));
+    }
+
+    #[test]
+    fn gap_between_regions_goes_to_the_nearest_one() {
+        let regions = [region(0, 0, 1280, 800), region(1280, 0, 1920, 1080)];
+        assert_eq!(clamp_into_regions(&regions, 100.0, 1000.0), (100.0, 799.0));
+    }
+
+    #[test]
+    fn no_regions_leaves_the_point_alone() {
+        assert_eq!(clamp_into_regions(&[], 42.0, 7.0), (42.0, 7.0));
+    }
 }

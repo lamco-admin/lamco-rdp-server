@@ -35,6 +35,9 @@ pub enum CompositorType {
     /// Weston reference compositor
     Weston,
 
+    /// Cinnamon (Muffin, a fork of Mutter)
+    Cinnamon,
+
     /// Cosmic (System76 compositor)
     Cosmic,
 
@@ -64,6 +67,23 @@ pub enum CompositorType {
 }
 
 impl CompositorType {
+    /// Whether this desktop, as it ships, gives the server nothing to capture the screen through:
+    /// no ScreenCast portal backend, no capture protocol and no interface of its own.
+    pub fn has_no_capture_interface(&self) -> bool {
+        matches!(self, Self::Cinnamon | Self::Weston)
+    }
+
+    /// What a user is told on such a desktop, in place of the strategies' own failures.
+    pub fn no_capture_message(&self) -> String {
+        format!(
+            "{} can't be shared: its Wayland session has no ScreenCast or RemoteDesktop portal and \
+             no screen-capture or input protocol for the server to use. lamco-rdp-server needs a \
+             desktop that has one, such as GNOME, KDE Plasma, COSMIC, Sway or another wlroots \
+             compositor",
+            self.name()
+        )
+    }
+
     /// Get a human-readable name for the compositor
     pub fn name(&self) -> &str {
         match self {
@@ -72,6 +92,7 @@ impl CompositorType {
             Self::Sway { .. } => "Sway",
             Self::Hyprland { .. } => "Hyprland",
             Self::Weston => "Weston",
+            Self::Cinnamon => "Cinnamon",
             Self::Cosmic => "Cosmic",
             Self::Niri { .. } => "Niri",
             Self::Smithay { name } => name,
@@ -337,6 +358,23 @@ impl CompositorCapabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktops_without_a_capture_interface_say_so_by_name() {
+        assert!(CompositorType::Cinnamon.has_no_capture_interface());
+        assert!(CompositorType::Weston.has_no_capture_interface());
+        assert!(!CompositorType::Gnome { version: None }.has_no_capture_interface());
+        assert!(
+            !CompositorType::Wlroots {
+                name: "labwc".to_string()
+            }
+            .has_no_capture_interface()
+        );
+        let message = CompositorType::Cinnamon.no_capture_message();
+        assert!(message.starts_with("Cinnamon can't be shared"), "{message}");
+        assert!(!message.contains("Mutter"), "{message}");
+    }
+
     use crate::compositor::{portal_caps::PortalCapabilities, profiles::CompositorProfile};
 
     #[test]

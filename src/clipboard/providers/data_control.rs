@@ -3,10 +3,17 @@
 //! Bridges `xdg_desktop_portal_generic::ClipboardBackend` to the `ClipboardProvider`
 //! trait. All ClipboardBackend methods are synchronous, so they run on
 //! `tokio::task::spawn_blocking`.
+//!
+//! A remote copy is announced as formats only. portal-generic holds a local
+//! paste and reports it through `on_transfer_requested`, which becomes a
+//! `SelectionTransfer`; the RDP client's answer goes back through
+//! `complete_transfer`. UTF-8 text alone is fetched as soon as it is
+//! announced, because clipboard managers read every new text selection at
+//! once.
 
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 use async_trait::async_trait;
@@ -16,7 +23,7 @@ use xdg_desktop_portal_generic::ClipboardBackend;
 
 use crate::clipboard::{
     error::{ClipboardError, Result},
-    provider::{ClipboardProvider, ClipboardProviderEvent},
+    provider::{ClipboardProvider, ClipboardProviderEvent, OwnerChangeOrigin},
 };
 
 /// Data-control clipboard provider.
@@ -27,13 +34,22 @@ use crate::clipboard::{
 pub struct DataControlClipboardProvider {
     /// The underlying clipboard backend from portal-generic
     backend: Arc<Mutex<Box<dyn ClipboardBackend>>>,
-    /// Kept alive so the receiver channel doesn't close if the callback clone is dropped
-    _event_tx: mpsc::UnboundedSender<ClipboardProviderEvent>,
+    /// Sends the up-front text fetch; also keeps the receiver channel open
+    event_tx: mpsc::UnboundedSender<ClipboardProviderEvent>,
     /// Receiver end (taken by subscribe())
     event_rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<ClipboardProviderEvent>>>,
+    /// Serials of up-front text fetches; kept apart from portal-generic's
+    /// transfer serials, which count up from 1.
+    next_prefetch_serial: AtomicU32,
     /// Shutdown signal
     shutdown: Arc<AtomicBool>,
 }
+
+/// First serial of the up-front text fetches.
+const PREFETCH_SERIAL_BASE: u32 = 0x8000_0000;
+
+/// The text format the clipboard manager announces for CF_UNICODETEXT.
+const UTF8_TEXT: &str = "text/plain;charset=utf-8";
 
 impl DataControlClipboardProvider {
     /// Create a new data-control clipboard provider.
@@ -47,12 +63,18 @@ impl DataControlClipboardProvider {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.on_selection_changed(Box::new(move |mime_types| {
-                // Data-control signals are always authoritative: the compositor only fires
-                // the selection event when a DIFFERENT client takes ownership
+                // portal-generic withholds the selection event for our own
+                // source (xdg-desktop-portal-generic 800b078), so every change
+                // reported here is another client's copy.
                 let _ = tx_clone.send(ClipboardProviderEvent::SelectionChanged {
                     mime_types,
-                    force: true,
+                    origin: OwnerChangeOrigin::ConfirmedForeign,
                 });
+            }));
+            let transfer_tx = event_tx.clone();
+            guard.on_transfer_requested(Box::new(move |serial, mime_type| {
+                let _ = transfer_tx
+                    .send(ClipboardProviderEvent::SelectionTransfer { serial, mime_type });
             }));
         }
 
@@ -60,8 +82,9 @@ impl DataControlClipboardProvider {
 
         Self {
             backend,
-            _event_tx: event_tx,
+            event_tx,
             event_rx: std::sync::Mutex::new(Some(event_rx)),
+            next_prefetch_serial: AtomicU32::new(PREFETCH_SERIAL_BASE),
             shutdown: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -78,8 +101,14 @@ impl ClipboardProvider for DataControlClipboardProvider {
         true
     }
 
+    fn wants_every_offered_format(&self) -> bool {
+        // Each transfer is a paste in its own right, not an alternative of one.
+        true
+    }
+
     async fn announce_formats(&self, mime_types: Vec<String>) -> Result<()> {
         let backend = Arc::clone(&self.backend);
+        let fetch_text = mime_types.iter().any(|m| m == UTF8_TEXT);
 
         tokio::task::spawn_blocking(move || {
             let mut guard = backend
@@ -96,31 +125,36 @@ impl ClipboardProvider for DataControlClipboardProvider {
                 .set_clipboard(data)
                 .map_err(|e| ClipboardError::PortalError(format!("set_clipboard failed: {e}")))?;
 
-            Ok(())
+            Ok::<_, ClipboardError>(())
         })
         .await
-        .map_err(|e| ClipboardError::PortalError(format!("announce_formats task panicked: {e}")))?
+        .map_err(|e| {
+            ClipboardError::PortalError(format!("announce_formats task panicked: {e}"))
+        })??;
+
+        if fetch_text {
+            let serial = self.next_prefetch_serial.fetch_add(1, Ordering::Relaxed);
+            let _ = self
+                .event_tx
+                .send(ClipboardProviderEvent::SelectionTransfer {
+                    serial,
+                    mime_type: UTF8_TEXT.to_string(),
+                });
+        }
+        Ok(())
     }
 
     async fn on_remote_gone(&self) -> Result<()> {
-        // Best-effort release: the ClipboardBackend trait exposes no
-        // set_selection(None) lever, so we can only install an empty owned
-        // source. That stops us serving stale remote data but does NOT fully
-        // relinquish the selection — a true release needs a clear primitive on
-        // the upstream trait (tracked follow-up). Non-active path on GNOME.
+        // Nothing but the client can supply formats not fetched yet, so the
+        // selection it owned goes too.
         let backend = Arc::clone(&self.backend);
         tokio::task::spawn_blocking(move || {
             let mut guard = backend
                 .lock()
                 .map_err(|e| ClipboardError::PortalError(format!("Backend lock poisoned: {e}")))?;
-
-            let empty = xdg_desktop_portal_generic::types::ClipboardData {
-                mime_types: Vec::new(),
-                data: std::collections::HashMap::new(),
-            };
-            guard.set_clipboard(empty).map_err(|e| {
-                ClipboardError::PortalError(format!("release set_clipboard failed: {e}"))
-            })?;
+            guard
+                .clear_selection()
+                .map_err(|e| ClipboardError::PortalError(format!("clear_selection failed: {e}")))?;
             Ok(())
         })
         .await
@@ -154,46 +188,33 @@ impl ClipboardProvider for DataControlClipboardProvider {
         .map_err(|e| ClipboardError::PortalError(format!("read_data task panicked: {e}")))?
     }
 
-    async fn provide_data(&self, mime_type: &str, data: Vec<u8>) -> Result<()> {
-        let backend = Arc::clone(&self.backend);
-        let mime_owned = mime_type.to_string();
-
-        tokio::task::spawn_blocking(move || {
-            let mut guard = backend
-                .lock()
-                .map_err(|e| ClipboardError::PortalError(format!("Backend lock poisoned: {e}")))?;
-
-            guard.update_source_data(&mime_owned, data).map_err(|e| {
-                ClipboardError::PortalError(format!("update_source_data failed: {e}"))
-            })?;
-
-            Ok(())
-        })
-        .await
-        .map_err(|e| ClipboardError::PortalError(format!("provide_data task panicked: {e}")))?
-    }
-
-    fn requires_upfront_data(&self) -> bool {
-        true
-    }
-
     async fn complete_transfer(
         &self,
         serial: u32,
-        _mime_type: &str,
-        _data: Vec<u8>,
+        mime_type: &str,
+        data: Vec<u8>,
         success: bool,
     ) -> Result<()> {
         let backend = Arc::clone(&self.backend);
+        let mime_type = mime_type.to_string();
 
         tokio::task::spawn_blocking(move || {
             let mut guard = backend
                 .lock()
                 .map_err(|e| ClipboardError::PortalError(format!("Backend lock poisoned: {e}")))?;
 
-            guard
-                .write_done(serial, success)
-                .map_err(|e| ClipboardError::PortalError(format!("write_done failed: {e}")))?;
+            let result = if serial >= PREFETCH_SERIAL_BASE {
+                if success && !data.is_empty() {
+                    guard.update_source_data(&mime_type, data)
+                } else {
+                    Ok(())
+                }
+            } else {
+                guard.complete_transfer(serial, success.then_some(data))
+            };
+            result.map_err(|e| {
+                ClipboardError::PortalError(format!("complete_transfer failed: {e}"))
+            })?;
 
             Ok(())
         })

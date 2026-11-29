@@ -1,6 +1,6 @@
 name: lamco-rdp-server
 title: Lamco RDP Server
-version: '1.4.5'
+version: '1.4.6'
 summary: Native Wayland RDP server — Community Edition
 description: |
   Lamco RDP Server — Community Edition
@@ -11,18 +11,27 @@ description: |
   Sway, Hyprland, etc.).
 
   Connect to your Linux desktop from any standard RDP client (mstsc.exe,
-  FreeRDP, Remmina). Includes graphical configuration tool, clipboard
-  (Windows to Linux), and audio streaming.
+  FreeRDP, Remmina). Includes a graphical configuration tool, the clipboard
+  in both directions on GNOME and Sway, and audio streaming.
 
-  This is the Community Edition — free to use under the BUSL-1.1 license.
-  For full bidirectional clipboard support, use the native installation.
+  Before the first start, set the NLA password on the GUI's Security tab:
+  Clients sign in with the desktop user's name and that password, and the
+  server doesn't start without one. The password is kept in the desktop's
+  keyring or wallet, which has to be set up first, with a password.
+
+  H.264 video needs a GPU that encodes it (VA-API, NVENC or Vulkan Video),
+  or Cisco's OpenH264 in the Snap's own folder as the release notes describe.
+  Without either, as on most virtual machines, the picture is sent as
+  RemoteFX Progressive, which takes more bandwidth.
+
+  This is the Community Edition, free to use under the BUSL-1.1 license.
 license: BUSL-1.1
 icon: snap/gui/icon.png
 website: https://www.lamco.ai
 source-code: https://github.com/lamco-admin/lamco-rdp-server
 issues: https://github.com/lamco-admin/lamco-rdp-server/issues
 contact: https://github.com/lamco-admin/lamco-rdp-server/issues
-base: core24
+base: core26
 grade: stable
 confinement: strict
 
@@ -48,6 +57,13 @@ platforms:
 apps:
   lamco-rdp-server:
     command: bin/lamco-rdp-server
+    # Started at login when the GUI's "Start the server when I log in" puts this file in
+    # ~/snap/lamco-rdp-server/current/.config/autostart (snapd runs this app with the file's Exec arguments).
+    autostart: lamco-rdp-server-autostart.desktop
+    # The same launcher as the GUI: it links the host's Wayland socket into the per-snap runtime
+    # directory and points libpipewire at the host's.
+    command-chain:
+      - bin/gui-launch
     slots:
       - rdp-server-dbus
     plugs:
@@ -56,9 +72,31 @@ apps:
       - wayland
       - desktop
       - audio-playback
+      # The host PipeWire socket, for desktop audio and the client's microphone. audio-playback grants
+      # PulseAudio's socket only. pipewire doesn't connect automatically: snap connect it, or the Store
+      # grants auto-connection; the server says which command when it can't reach PipeWire.
+      - pipewire
+      # /dev/dri/renderD*, which VA-API encoding needs; only the GUI had it.
+      - opengl
       - screen-inhibit-control
+      # The desktop's login session: whether it's locked or on screen, and unlocking it or switching
+      # back to it when a client signs in (GNOME shares nothing while it's locked or after Switch
+      # user). Neither connects by itself; the server names the snap connect commands.
+      - login-session-observe
+      - login-session-control
     environment:
-      RUST_LOG: info
+      # No RUST_LOG here: it overrides -v, --log-level and the config's logging.level, so a user (or the GUI)
+      # could never raise the Snap's log level. The server's own default is info.
+      # libpipewire's built-in paths are /usr, which inside the Snap is the base snap, where none of its SPA
+      # plugins, client modules or client.conf exist: without these the stream's main loop can't even be created.
+      SPA_PLUGIN_DIR: $SNAP/usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR/spa-0.2
+      PIPEWIRE_MODULE_DIR: $SNAP/usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR/pipewire-0.3
+      PIPEWIRE_CONFIG_DIR: $SNAP/usr/share/pipewire
+      # The Vulkan loader and glvnd look for driver manifests only in the base snap's /usr/share, which has none, so
+      # Vulkan Video found no GPU. snapd mounts the host's NVIDIA manifests under /var/lib/snapd/lib, and Mesa's are
+      # staged in the Snap. NVIDIA's Vulkan driver starts through EGL, so it needs glvnd's vendor list as well.
+      VK_ADD_DRIVER_FILES: /var/lib/snapd/lib/vulkan/icd.d:$SNAP/usr/share/vulkan/icd.d
+      __EGL_VENDOR_LIBRARY_DIRS: /var/lib/snapd/lib/glvnd/egl_vendor.d:$SNAP/usr/share/glvnd/egl_vendor.d
   gui:
     command: bin/lamco-rdp-server-gui
     command-chain:
@@ -73,10 +111,20 @@ apps:
       - desktop-legacy
       - opengl
       - audio-playback
+      - pipewire
       - screen-inhibit-control
+      # The desktop's login session: whether it's locked or on screen, and unlocking it or switching
+      # back to it when a client signs in (GNOME shares nothing while it's locked or after Switch
+      # user). Neither connects by itself; the server names the snap connect commands.
+      - login-session-observe
+      - login-session-control
     environment:
-      RUST_LOG: info
       WINIT_UNIX_BACKEND: wayland
+      # libpipewire's built-in paths are /usr, which inside the Snap is the base snap, where none of its SPA
+      # plugins, client modules or client.conf exist: without these the stream's main loop can't even be created.
+      SPA_PLUGIN_DIR: $SNAP/usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR/spa-0.2
+      PIPEWIRE_MODULE_DIR: $SNAP/usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR/pipewire-0.3
+      PIPEWIRE_CONFIG_DIR: $SNAP/usr/share/pipewire
 
 parts:
   # Minimal desktop-launch wrapper (command-chain) that symlinks the host
@@ -92,15 +140,36 @@ parts:
       craftctl default
       chmod +x $CRAFT_PRIME/bin/gui-launch
 
+  # The PipeWire client side: the modules client.conf loads and client.conf itself (Ubuntu ships it in
+  # pipewire-bin, with the daemon). PipeWire 1.6 folded client-rt.conf into client.conf, which now also
+  # loads module-rt for realtime audio threads. Only those are primed. The SPA plugins come with libpipewire in the part
+  # below. The apps' environment points libpipewire at all three.
+  pipewire-client:
+    plugin: nil
+    stage-packages:
+      - libpipewire-0.3-modules
+      - pipewire-bin
+    prime:
+      - usr/lib/*/pipewire-0.3/libpipewire-module-adapter.so
+      - usr/lib/*/pipewire-0.3/libpipewire-module-client-device.so
+      - usr/lib/*/pipewire-0.3/libpipewire-module-client-node.so
+      - usr/lib/*/pipewire-0.3/libpipewire-module-metadata.so
+      - usr/lib/*/pipewire-0.3/libpipewire-module-protocol-native.so
+      - usr/lib/*/pipewire-0.3/libpipewire-module-rt.so
+      - usr/lib/*/pipewire-0.3/libpipewire-module-session-manager.so
+      - usr/share/pipewire/client.conf
+
   lamco-rdp-server:
     plugin: rust
-    source: https://github.com/lamco-admin/lamco-rdp-server/releases/download/v1.4.5/lamco-rdp-server-1.4.5.tar.xz
+    source: https://github.com/lamco-admin/lamco-rdp-server/releases/download/v1.4.6/lamco-rdp-server-1.4.6.tar.xz
     # Vendored tarball includes .cargo/config.toml + vendor/
     rust-cargo-parameters:
       - --frozen
       - --no-default-features
       - --features
-      - h264,vaapi,opus-libopus,libei,gui
+      # wayland, wl-clipboard and portal-generic: on a wlroots desktop, whose portal has no RemoteDesktop, the
+      # server uses the compositor's own capture, input and clipboard protocols, which the Snap can reach.
+      - h264,vaapi,nvenc,vulkan-video,opus-libopus,libei,gui,wayland,wl-clipboard,portal-generic,metrics-server
     # Thin LTO + more codegen units keep peak memory within the Launchpad
     # remote-build workers (fat LTO over 886 vendored crates peaks 8-10GB).
     # Same override the RPM Fusion / AUR / OBS channels use; it overrides the
@@ -108,6 +177,9 @@ parts:
     build-environment:
       - CARGO_PROFILE_RELEASE_LTO: "thin"
       - CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
+      # This Snap is a Community Edition (COMMUNITY-EDITION.md); the build records it, and the
+      # server shows the notice once it finds "Community Edition" in the snap's description.
+      - LAMCO_EDITION: "community"
     build-packages:
       - build-essential
       - pkg-config
@@ -120,17 +192,19 @@ parts:
       - libdbus-1-dev
       - libssl-dev
       - libva-dev
+      - libgbm-dev          # the encoder engine maps imported GPU buffers through libgbm
     stage-packages:
-      - libpipewire-0.3-0
+      - libpipewire-0.3-0t64
       - libxkbcommon0
-      - libfuse3-3
+      - libfuse3-4
       - libdbus-1-3
-      - libssl3
+      - libssl3t64
       - libgl1
       - libegl1
       - libgles2
       - libvulkan1
       - libwayland-client0
+      - libgbm1
       - libwayland-egl1
       - libfontconfig1
       - xkb-data            # /usr/share/X11/xkb keymap data (fixes XKBNotFound)
@@ -139,9 +213,16 @@ parts:
       - libgl1-mesa-dri     # GL/GLES fallback ICD
       - libva2              # VA-API loader (cros-libva is a hard link-time dep once vaapi is enabled)
       - libva-drm2
-      - mesa-va-drivers                 # AMD (radeonsi) VA-API driver
-      # The Intel drivers exist only on amd64; staging them unconditionally
-      # failed the Launchpad arm64 build (2026-09-03).
+      - vainfo              # the start-up probe and the GUI's hardware page run it to find the GPU's H.264
+                            # encoder; a confined Snap can't run the host's, and without it reported none
+      - mesa-libgallium                 # AMD (radeonsi) VA-API driver; 26.04 merged mesa-va-drivers into it
+      # The Intel driver exists only on amd64; staging it unconditionally
+      # failed the Launchpad arm64 build (2026-09-03). i965-va-driver
+      # (pre-Broadwell Intel iGPUs, 2008-2013) is deliberately not staged
+      # here — none of the deb/RPM Fusion/AUR/OBS recipes recommend it
+      # either, since hardware that old predates any realistic target for
+      # this project's Wayland compositor requirement.
       - on amd64:
-        - i965-va-driver                  # Intel VA-API driver (pre-Broadwell iGPUs)
-        - intel-media-va-driver-non-free  # Intel VA-API driver (Broadwell+, H.264 encode)
+        - intel-media-va-driver-non-free  # Intel VA-API driver (Broadwell+, H.264 encode). core26's
+                                           # archive has 26.1.2, past the 24.4.4 that added Arc
+                                           # Battlemage encode, so core24's Intel PPA is gone.

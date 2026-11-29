@@ -213,6 +213,12 @@ pub struct AdaptiveFpsController {
     /// For ramp smoothing between activity levels
     frames_at_level: usize,
     stats: AdaptiveFpsStats,
+    /// External cap on `current_fps`, independent of damage-ratio activity.
+    /// Set by the caller when session health reports the platform underneath
+    /// (not this controller's own logic) is struggling -- e.g. the desktop
+    /// compositor fell back to software rendering, or a direct-scanout
+    /// freeze is ongoing. `None` means no ceiling (the normal, healthy case).
+    health_ceiling: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -237,8 +243,24 @@ impl AdaptiveFpsController {
             last_frame_time: Instant::now(),
             frames_at_level: 0,
             stats: AdaptiveFpsStats::default(),
+            health_ceiling: None,
             config,
         }
+    }
+
+    /// Set (or clear, with `None`) an external FPS ceiling driven by session
+    /// health rather than damage-ratio activity. Takes effect on the next
+    /// `update()` call. A ceiling below `min_fps` is clamped up to `min_fps`
+    /// -- backing off is never allowed to starve the session completely.
+    pub fn set_health_ceiling(&mut self, ceiling: Option<u32>) {
+        let clamped = ceiling.map(|c| c.max(self.config.min_fps));
+        if clamped != self.health_ceiling {
+            debug!(
+                "Health-driven FPS ceiling changed: {:?} -> {:?}",
+                self.health_ceiling, clamped
+            );
+        }
+        self.health_ceiling = clamped;
     }
 
     /// Call after damage detection for each frame.
@@ -394,12 +416,21 @@ impl AdaptiveFpsController {
     fn calculate_target_fps(&self) -> u32 {
         let multiplier = self.activity_level.fps_multiplier();
 
-        if multiplier == 0.0 {
+        let fps = if multiplier == 0.0 {
             self.config.min_fps
         } else {
             let range = self.config.max_fps - self.config.min_fps;
             let fps = self.config.min_fps + (range as f32 * multiplier) as u32;
             fps.clamp(self.config.min_fps, self.config.max_fps)
+        };
+
+        // A health-driven ceiling overrides what damage-ratio activity alone
+        // would otherwise pick -- the platform underneath is struggling, so
+        // pushing more encode work at it regardless of on-screen activity
+        // only makes that worse.
+        match self.health_ceiling {
+            Some(ceiling) => fps.min(ceiling),
+            None => fps,
         }
     }
 }
@@ -458,6 +489,50 @@ mod tests {
         }
 
         assert_eq!(controller.activity_level(), ActivityLevel::High);
+        assert_eq!(controller.current_fps(), 30);
+    }
+
+    #[test]
+    fn test_health_ceiling_caps_fps_regardless_of_activity() {
+        let config = AdaptiveFpsConfig::default();
+        let mut controller = AdaptiveFpsController::new(config);
+        controller.set_health_ceiling(Some(10));
+
+        // Same high-activity input as test_high_activity_full_fps, which
+        // reaches 30 fps unceilinged -- with the ceiling set, it must not.
+        for _ in 0..10 {
+            controller.update(0.5);
+        }
+
+        assert_eq!(controller.activity_level(), ActivityLevel::High);
+        assert_eq!(controller.current_fps(), 10);
+    }
+
+    #[test]
+    fn test_health_ceiling_never_drops_below_min_fps() {
+        let config = AdaptiveFpsConfig::default(); // min_fps = 5
+        let mut controller = AdaptiveFpsController::new(config);
+        controller.set_health_ceiling(Some(1)); // below min_fps
+
+        for _ in 0..10 {
+            controller.update(0.5);
+        }
+
+        assert_eq!(controller.current_fps(), 5);
+    }
+
+    #[test]
+    fn test_health_ceiling_cleared_restores_normal_range() {
+        let config = AdaptiveFpsConfig::default();
+        let mut controller = AdaptiveFpsController::new(config);
+        controller.set_health_ceiling(Some(10));
+        for _ in 0..10 {
+            controller.update(0.5);
+        }
+        assert_eq!(controller.current_fps(), 10);
+
+        controller.set_health_ceiling(None);
+        controller.update(0.5);
         assert_eq!(controller.current_fps(), 30);
     }
 

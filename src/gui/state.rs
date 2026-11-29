@@ -153,11 +153,15 @@ pub struct EditStrings {
     // Clipboard tab
     pub max_size_mb: String,
     pub rate_limit: String,
+    pub pasted_file_hours: String,
 
     // Audio tab
     pub audio_sample_rate: String,
     pub audio_frame_ms: String,
     pub audio_opus_bitrate: String,
+
+    // Server tab
+    pub udp_bind_addr: String,
 
     // Logging tab
     pub log_dir: String,
@@ -187,6 +191,21 @@ pub struct EditStrings {
     pub periodic_idr: String,
     pub aux_threshold_pct: String,
     pub max_aux_interval: String,
+    pub encoding_adaptation_min_bitrate: String,
+    pub multicodec_h264_enter_ms: String,
+    pub multicodec_h264_leave_ms: String,
+    pub multicodec_large_change_percent: String,
+    pub multicodec_lossless_tile_max_bytes: String,
+    pub multicodec_refresh_kbps: String,
+    pub multicodec_settle_ms: String,
+    pub encoding_adaptation_max_bitrate: String,
+    pub encoding_adaptation_bandwidth_window: String,
+    pub encoding_adaptation_congestion_persistence: String,
+    pub encoding_adaptation_congestion_rtt_floor: String,
+    pub encoding_adaptation_bandwidth_min_samples: String,
+    pub encoding_adaptation_base_qp: String,
+    pub encoding_adaptation_min_qp: String,
+    pub encoding_adaptation_max_qp: String,
 
     // Advanced tab - Damage Tracking
     pub tile_size: String,
@@ -233,14 +252,17 @@ impl EditStrings {
             vaapi_device: config.hardware_encoding.vaapi_device.display().to_string(),
             capture_handshake_timeout: config.capture.handshake_timeout_ms.to_string(),
 
-            // Clipboard (convert bytes to MB for display)
-            max_size_mb: (config.clipboard.max_size / (1024 * 1024)).to_string(),
+            // Clipboard, shown in MB
+            max_size_mb: scaled_text(config.clipboard.max_size as f64, MIB),
             rate_limit: config.clipboard.rate_limit_ms.to_string(),
+            pasted_file_hours: config.clipboard.pasted_file_hours.to_string(),
 
             // Audio
             audio_sample_rate: config.audio.sample_rate.to_string(),
             audio_frame_ms: config.audio.frame_ms.to_string(),
-            audio_opus_bitrate: (config.audio.opus_bitrate / 1000).to_string(), // Display as kbps
+            audio_opus_bitrate: scaled_text(f64::from(config.audio.opus_bitrate), 1000.0), // kbps
+
+            udp_bind_addr: config.udp_transport.bind_addr.clone().unwrap_or_default(),
 
             // Logging
             log_dir: config
@@ -285,8 +307,58 @@ impl EditStrings {
             qp_default: config.egfx.qp_default.to_string(),
             qp_max: config.egfx.qp_max.to_string(),
             periodic_idr: config.egfx.periodic_idr_interval.to_string(),
-            aux_threshold_pct: format!("{:.0}", config.egfx.avc444_aux_change_threshold * 100.0),
+            aux_threshold_pct: scaled_text(
+                f64::from(config.egfx.avc444_aux_change_threshold),
+                0.01,
+            ),
             max_aux_interval: config.egfx.avc444_max_aux_interval.to_string(),
+            multicodec_h264_enter_ms: config.egfx.multicodec.h264_enter_ms.to_string(),
+            multicodec_h264_leave_ms: config.egfx.multicodec.h264_leave_ms.to_string(),
+            multicodec_large_change_percent: config
+                .egfx
+                .multicodec
+                .large_change_percent
+                .to_string(),
+            multicodec_lossless_tile_max_bytes: config
+                .egfx
+                .multicodec
+                .lossless_tile_max_bytes
+                .to_string(),
+            multicodec_refresh_kbps: config.egfx.multicodec.refresh_kbps.to_string(),
+            multicodec_settle_ms: config.egfx.multicodec.settle_ms.to_string(),
+            encoding_adaptation_min_bitrate: config
+                .egfx
+                .encoding_adaptation
+                .min_bitrate_kbps
+                .to_string(),
+            encoding_adaptation_max_bitrate: config
+                .egfx
+                .encoding_adaptation
+                .max_bitrate_kbps
+                .to_string(),
+            encoding_adaptation_bandwidth_window: config
+                .egfx
+                .encoding_adaptation
+                .bandwidth_window_samples
+                .to_string(),
+            encoding_adaptation_congestion_persistence: config
+                .egfx
+                .encoding_adaptation
+                .congestion_persistence
+                .to_string(),
+            encoding_adaptation_congestion_rtt_floor: config
+                .egfx
+                .encoding_adaptation
+                .congestion_rtt_floor_ms
+                .to_string(),
+            encoding_adaptation_bandwidth_min_samples: config
+                .egfx
+                .encoding_adaptation
+                .bandwidth_min_samples
+                .to_string(),
+            encoding_adaptation_base_qp: config.egfx.encoding_adaptation.base_qp.to_string(),
+            encoding_adaptation_min_qp: config.egfx.encoding_adaptation.min_qp.to_string(),
+            encoding_adaptation_max_qp: config.egfx.encoding_adaptation.max_qp.to_string(),
 
             // Advanced - Damage Tracking
             tile_size: config.damage_tracking.tile_size.to_string(),
@@ -321,6 +393,271 @@ impl EditStrings {
         }
     }
 
+    /// The numeric fields, by the setting each edits.
+    fn numeric_fields(&self) -> Vec<(&'static str, &String)> {
+        vec![
+            ("server port", &self.server_port),
+            ("server.max_connections", &self.max_connections),
+            ("server.session_timeout", &self.session_timeout),
+            ("certificate validity (days)", &self.valid_days),
+            (
+                "capture.handshake_timeout_ms",
+                &self.capture_handshake_timeout,
+            ),
+            ("clipboard.max_size (MB)", &self.max_size_mb),
+            ("clipboard.rate_limit_ms", &self.rate_limit),
+            ("audio.sample_rate", &self.audio_sample_rate),
+            ("audio.frame_ms", &self.audio_frame_ms),
+            ("audio.opus_bitrate (kbps)", &self.audio_opus_bitrate),
+            ("performance.buffer_pool_size", &self.buffer_pool_size),
+            ("performance.network_threads", &self.network_threads),
+            ("performance.encoder_threads", &self.encoder_threads),
+            (
+                "performance.latency.quality_max_delay_ms",
+                &self.quality_delay,
+            ),
+            (
+                "performance.latency.balanced_max_delay_ms",
+                &self.balanced_delay,
+            ),
+            (
+                "performance.latency.interactive_max_delay_ms",
+                &self.interactive_delay,
+            ),
+            (
+                "monitoring.snapshot_interval_secs",
+                &self.monitoring_snapshot_interval,
+            ),
+            (
+                "video_pipeline.dispatcher.max_frame_age_ms",
+                &self.max_frame_age,
+            ),
+            ("video_pipeline.dispatcher.channel_size", &self.channel_size),
+            (
+                "video_pipeline.processor.max_queue_depth",
+                &self.max_queue_depth,
+            ),
+            (
+                "video_pipeline.converter.buffer_pool_size",
+                &self.converter_buffer_pool_size,
+            ),
+            ("egfx.frame_ack_timeout", &self.frame_ack_timeout),
+            ("egfx.max_frames_in_flight", &self.max_frames),
+            ("egfx.h264_bitrate", &self.h264_bitrate),
+            ("egfx.qp_min", &self.qp_min),
+            ("egfx.qp_default", &self.qp_default),
+            ("egfx.qp_max", &self.qp_max),
+            ("egfx.periodic_idr_interval", &self.periodic_idr),
+            (
+                "egfx.avc444_aux_change_threshold (%)",
+                &self.aux_threshold_pct,
+            ),
+            ("egfx.avc444_max_aux_interval", &self.max_aux_interval),
+            (
+                "egfx.encoding_adaptation.min_bitrate_kbps",
+                &self.encoding_adaptation_min_bitrate,
+            ),
+            (
+                "egfx.multicodec.h264_enter_ms",
+                &self.multicodec_h264_enter_ms,
+            ),
+            (
+                "egfx.multicodec.h264_leave_ms",
+                &self.multicodec_h264_leave_ms,
+            ),
+            (
+                "egfx.multicodec.large_change_percent",
+                &self.multicodec_large_change_percent,
+            ),
+            (
+                "egfx.multicodec.lossless_tile_max_bytes",
+                &self.multicodec_lossless_tile_max_bytes,
+            ),
+            (
+                "egfx.multicodec.refresh_kbps",
+                &self.multicodec_refresh_kbps,
+            ),
+            ("egfx.multicodec.settle_ms", &self.multicodec_settle_ms),
+            (
+                "egfx.encoding_adaptation.max_bitrate_kbps",
+                &self.encoding_adaptation_max_bitrate,
+            ),
+            (
+                "egfx.encoding_adaptation.bandwidth_window_samples",
+                &self.encoding_adaptation_bandwidth_window,
+            ),
+            (
+                "egfx.encoding_adaptation.congestion_persistence",
+                &self.encoding_adaptation_congestion_persistence,
+            ),
+            (
+                "egfx.encoding_adaptation.congestion_rtt_floor_ms",
+                &self.encoding_adaptation_congestion_rtt_floor,
+            ),
+            (
+                "egfx.encoding_adaptation.bandwidth_min_samples",
+                &self.encoding_adaptation_bandwidth_min_samples,
+            ),
+            (
+                "egfx.encoding_adaptation.base_qp",
+                &self.encoding_adaptation_base_qp,
+            ),
+            (
+                "egfx.encoding_adaptation.min_qp",
+                &self.encoding_adaptation_min_qp,
+            ),
+            (
+                "egfx.encoding_adaptation.max_qp",
+                &self.encoding_adaptation_max_qp,
+            ),
+            ("damage_tracking.tile_size", &self.tile_size),
+            ("damage_tracking.pixel_threshold", &self.pixel_threshold),
+            ("damage_tracking.merge_distance", &self.merge_distance),
+            ("damage_tracking.min_region_area", &self.min_region_area),
+            (
+                "damage_tracking.compositor_hint_distrust_threshold_pp",
+                &self.hint_distrust_threshold_pp,
+            ),
+            (
+                "damage_tracking.compositor_hint_distrust_consecutive_samples",
+                &self.hint_distrust_consecutive_samples,
+            ),
+            ("advanced_video.intra_refresh_interval", &self.intra_refresh),
+            ("cursor.cursor_update_fps", &self.cursor_update_fps),
+            (
+                "cursor.predictive_latency_threshold_ms",
+                &self.predictive_threshold,
+            ),
+            ("cursor.predictor.history_size", &self.history_size),
+            ("cursor.predictor.lookahead_ms", &self.lookahead),
+            (
+                "cursor.predictor.max_prediction_distance",
+                &self.max_pred_dist,
+            ),
+            (
+                "cursor.predictor.min_velocity_threshold",
+                &self.min_velocity,
+            ),
+            ("multimon.max_monitors", &self.max_monitors),
+        ]
+    }
+
+    fn numeric_fields_mut(&mut self) -> Vec<&mut String> {
+        vec![
+            &mut self.server_port,
+            &mut self.max_connections,
+            &mut self.session_timeout,
+            &mut self.valid_days,
+            &mut self.capture_handshake_timeout,
+            &mut self.max_size_mb,
+            &mut self.rate_limit,
+            &mut self.audio_sample_rate,
+            &mut self.audio_frame_ms,
+            &mut self.audio_opus_bitrate,
+            &mut self.buffer_pool_size,
+            &mut self.network_threads,
+            &mut self.encoder_threads,
+            &mut self.quality_delay,
+            &mut self.balanced_delay,
+            &mut self.interactive_delay,
+            &mut self.monitoring_snapshot_interval,
+            &mut self.max_frame_age,
+            &mut self.channel_size,
+            &mut self.max_queue_depth,
+            &mut self.converter_buffer_pool_size,
+            &mut self.frame_ack_timeout,
+            &mut self.max_frames,
+            &mut self.h264_bitrate,
+            &mut self.qp_min,
+            &mut self.qp_default,
+            &mut self.qp_max,
+            &mut self.periodic_idr,
+            &mut self.aux_threshold_pct,
+            &mut self.max_aux_interval,
+            &mut self.encoding_adaptation_min_bitrate,
+            &mut self.multicodec_h264_enter_ms,
+            &mut self.multicodec_h264_leave_ms,
+            &mut self.multicodec_large_change_percent,
+            &mut self.multicodec_lossless_tile_max_bytes,
+            &mut self.multicodec_refresh_kbps,
+            &mut self.multicodec_settle_ms,
+            &mut self.encoding_adaptation_max_bitrate,
+            &mut self.encoding_adaptation_bandwidth_window,
+            &mut self.encoding_adaptation_congestion_persistence,
+            &mut self.encoding_adaptation_congestion_rtt_floor,
+            &mut self.encoding_adaptation_bandwidth_min_samples,
+            &mut self.encoding_adaptation_base_qp,
+            &mut self.encoding_adaptation_min_qp,
+            &mut self.encoding_adaptation_max_qp,
+            &mut self.tile_size,
+            &mut self.pixel_threshold,
+            &mut self.merge_distance,
+            &mut self.min_region_area,
+            &mut self.hint_distrust_threshold_pp,
+            &mut self.hint_distrust_consecutive_samples,
+            &mut self.intra_refresh,
+            &mut self.cursor_update_fps,
+            &mut self.predictive_threshold,
+            &mut self.history_size,
+            &mut self.lookahead,
+            &mut self.max_pred_dist,
+            &mut self.min_velocity,
+            &mut self.max_monitors,
+        ]
+    }
+
+    /// Keeps the fields in step with changes the configuration got from something other than
+    /// typing into them (a preset, a slider, Restore Defaults). `before` and `after` are what the
+    /// fields would show for the configuration before and after the change. A field still showing
+    /// the old value takes the new one; a field the user typed into is left as typed.
+    pub fn follow_config(&mut self, before: &Self, after: &Self) {
+        let before: Vec<String> = before
+            .numeric_fields()
+            .into_iter()
+            .map(|(_, v)| v.clone())
+            .collect();
+        let after: Vec<String> = after
+            .numeric_fields()
+            .into_iter()
+            .map(|(_, v)| v.clone())
+            .collect();
+        for ((mine, old), new) in self.numeric_fields_mut().into_iter().zip(before).zip(after) {
+            if old != new && *mine == old {
+                *mine = new;
+            }
+        }
+    }
+
+    /// The numeric fields whose text isn't the value the configuration holds: text that isn't a
+    /// number, or a number the setting rejected. Those edits haven't reached the configuration, so
+    /// saving would silently keep the old value.
+    ///
+    /// `shown` is what each field would show for the configuration as it is. A field matches when
+    /// both are numbers equal to within the precision `shown` displays them with, so "010" and
+    /// "10", or 12.25 shown as "12.2", aren't flagged.
+    pub fn unapplied_fields(&self, shown: &Self) -> Vec<&'static str> {
+        let mut out: Vec<&'static str> = Vec::new();
+        for ((name, typed), (_, held)) in self
+            .numeric_fields()
+            .into_iter()
+            .zip(shown.numeric_fields())
+        {
+            if typed == held {
+                continue;
+            }
+            let decimals = held.split_once('.').map_or(0, |(_, frac)| frac.len());
+            let tolerance = 0.5 * 10f64.powi(-i32::try_from(decimals).unwrap_or(0)) + 1e-9;
+            let matches = match (typed.trim().parse::<f64>(), held.trim().parse::<f64>()) {
+                (Ok(a), Ok(b)) => (a - b).abs() <= tolerance,
+                _ => false,
+            };
+            if !matches {
+                out.push(name);
+            }
+        }
+        out
+    }
+
     fn parse_listen_addr(addr: &str) -> (String, String) {
         if let Ok(sock_addr) = addr.parse::<std::net::SocketAddr>() {
             match sock_addr {
@@ -331,6 +668,29 @@ impl EditStrings {
             (addr.to_string(), "3389".to_string())
         }
     }
+}
+
+/// Bytes in a mebibyte, the unit the clipboard size is shown in.
+pub(crate) const MIB: f64 = 1024.0 * 1024.0;
+
+/// `value` shown in units of `unit`: a whole number when it is one, otherwise to two decimals, so
+/// a value that isn't a whole number of units isn't shown truncated.
+pub(crate) fn scaled_text(value: f64, unit: f64) -> String {
+    let scaled = value / unit;
+    if (scaled - scaled.round()).abs() < 1e-9 {
+        format!("{}", scaled.round())
+    } else {
+        format!("{scaled:.2}")
+    }
+}
+
+/// The value typed in units of `unit`, converted back; None for text that isn't a positive number.
+pub(crate) fn unscaled(text: &str, unit: f64) -> Option<f64> {
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| (v * unit).round())
 }
 
 /// Compose a `listen_addr` string from separate IP and port fields, bracketing
@@ -349,6 +709,65 @@ pub(crate) fn compose_listen_addr(ip: &str, port: &str) -> String {
         format!("[{bare}]:{port}")
     } else {
         format!("{bare}:{port}")
+    }
+}
+
+/// The text after the server's "failed to start" prefix in one of its log lines, without the
+/// terminal colours its standard output may carry.
+fn start_failure_in(line: &str) -> Option<String> {
+    let (_, reason) = line.split_once(crate::server::START_FAILED)?;
+    let mut plain = String::with_capacity(reason.len());
+    let mut chars = reason.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // A CSI sequence runs to its final byte, '@' through '~'.
+            chars.by_ref().skip(1).find(|c| ('@'..='~').contains(c));
+            continue;
+        }
+        plain.push(c);
+    }
+    let plain = plain.trim();
+    (!plain.is_empty()).then(|| plain.to_string())
+}
+
+#[cfg(test)]
+mod start_failure_tests {
+    use super::start_failure_in;
+
+    const REFUSAL: &str = "Clients sign in with NLA as 'greg', but no NLA password is stored, so \
+                           nobody could sign in. Set the password in the GUI's Security tab, or \
+                           run: flatpak run --command=lamco-rdp-server io.lamco.rdp-server \
+                           --set-nla-password";
+
+    #[test]
+    fn the_reason_is_taken_from_a_plain_line() {
+        let line = format!(
+            "2026-11-29T00:00:30.727331Z ERROR lamco_rdp_server: Server initialization failed: \
+             {REFUSAL}"
+        );
+        assert_eq!(start_failure_in(&line).as_deref(), Some(REFUSAL));
+    }
+
+    #[test]
+    fn terminal_colours_are_left_out() {
+        let line = format!(
+            "\u{1b}[2m2026-11-29T00:00:30Z\u{1b}[0m \u{1b}[31mERROR\u{1b}[0m \
+             \u{1b}[2mlamco_rdp_server\u{1b}[0m\u{1b}[2m:\u{1b}[0m Server initialization failed: \
+             {REFUSAL}\u{1b}[0m"
+        );
+        assert_eq!(start_failure_in(&line).as_deref(), Some(REFUSAL));
+    }
+
+    #[test]
+    fn other_lines_give_no_reason() {
+        assert_eq!(
+            start_failure_in("INFO lamco_rdp_server: Checking that a client could sign in"),
+            None
+        );
+        assert_eq!(
+            start_failure_in("ERROR x: Server initialization failed:   "),
+            None
+        );
     }
 }
 
@@ -390,12 +809,26 @@ pub struct AppState {
     pub config_path: PathBuf,
     pub is_dirty: bool,
     pub last_saved: Option<SystemTime>,
+    /// The file's text as last read or saved, None when there's no file yet. A save writes only
+    /// the values that differ from `baseline` into it.
+    pub file_text: Option<String>,
+    /// What `file_text` means, the configuration as last read or saved.
+    pub baseline: Config,
+    /// Why the file couldn't be read. While set, Save is refused, so the file isn't replaced by
+    /// the defaults the GUI fell back to.
+    pub load_error: Option<String>,
+    /// Saved while a server was running, which keeps the settings it started with until it
+    /// restarts.
+    pub pending_restart: bool,
 
     // Validation state
     pub validation: ValidationState,
 
     // Server state (from IPC)
     pub server_status: ServerStatus,
+    /// The running server disabled sign-in after repeated failures; only a
+    /// restart clears it.
+    pub login_disabled: bool,
 
     // Hardware detection
     pub detected_gpus: Vec<GpuInfo>,
@@ -403,6 +836,9 @@ pub struct AppState {
 
     // Capabilities (from --show-capabilities)
     pub detected_capabilities: Option<DetectedCapabilities>,
+
+    // Live capability degradations (from the running server, over D-Bus)
+    pub capability_degradations: Vec<CapabilityDegradation>,
 
     // UI state
     pub active_preset: Option<String>,
@@ -424,6 +860,15 @@ pub struct AppState {
 
     // Certificate generation dialog state
     pub cert_gen_dialog: Option<CertGenState>,
+
+    /// The NLA password being typed, before it is stored. Never written to the config.
+    pub nla_password_input: String,
+    /// Whether the secret store holds an NLA password: None until checked, Err if it can't
+    /// be read.
+    pub nla_password_stored: Option<Result<bool, String>>,
+    /// Whether KDE starts the server without its Remote Control dialog: None until checked or
+    /// off KDE, Err when the permission store can't be read.
+    pub kde_preauthorized: Option<Result<bool, String>>,
 
     // Log viewer state
     pub log_buffer: Vec<LogLine>,
@@ -449,11 +894,19 @@ pub struct AppState {
     // Close behavior: true = closing GUI stops server, false = GUI closes but server keeps running
     pub close_stops_server: bool,
 
+    // Whether the server starts when the user logs in, as last arranged
+    pub start_at_login: bool,
+
     // Live performance metrics (from D-Bus PerformanceUpdated signal)
     pub live_metrics: Option<LiveMetrics>,
 
     // Session health (from D-Bus ServerStateChanged signals with health prefixes)
     pub session_health: Option<SessionHealth>,
+
+    /// The running server's build, from its D-Bus BuildInfo property.
+    pub server_build: Option<crate::build_info::BuildInfo>,
+    /// Why the running server's build isn't known, when it isn't.
+    pub server_build_note: Option<String>,
 }
 
 /// Session health state from D-Bus signals
@@ -489,15 +942,78 @@ pub struct LiveMetrics {
     pub sensor_count: u32,
     /// Current encoder bitrate in kbps
     pub bitrate_kbps: u32,
+    /// Latest raw NetworkAutoDetect bandwidth sample in kbps, before
+    /// smoothing (0 = no measurement yet)
+    pub bandwidth_kbps_raw: u32,
+    /// Current smoothed bandwidth ceiling in kbps (0 = no sample accepted yet)
+    pub bandwidth_kbps_filtered: u32,
     pub last_updated: std::time::Instant,
 }
 
 impl AppState {
-    /// Create new state with default or loaded config
+    /// State for the config file at its default location.
     pub fn load_or_default() -> Self {
         let config_path = Self::default_config_path();
-        let config = Config::load(config_path.to_str().unwrap_or_default())
-            .unwrap_or_else(|_| Config::default_config().unwrap_or_default());
+        let loaded = crate::gui::file_ops::load_for_editing(&config_path);
+        Self::for_file(config_path, loaded)
+    }
+
+    /// State for the file at `config_path`, as `loaded` read it. When it couldn't be read, the
+    /// defaults are shown and the reason is kept, and Save is refused until the user decides.
+    pub fn for_file(
+        config_path: PathBuf,
+        loaded: Result<crate::gui::file_ops::LoadedFile, String>,
+    ) -> Self {
+        let (config, file_text, load_error) = match loaded {
+            Ok(file) => (file.config, file.text, None),
+            Err(reason) => (
+                Config::default_config().unwrap_or_default(),
+                None,
+                Some(reason),
+            ),
+        };
+        let mut state = Self::with_config(config, config_path);
+        state.file_text = file_text;
+        if let Some(reason) = load_error {
+            state.add_message(
+                MessageLevel::Error,
+                format!(
+                    "{} wasn't loaded, because {reason}. The settings shown are the defaults, and \
+                     Save is off so the file isn't replaced. Fix the file and open it again, or \
+                     choose Start From Defaults.",
+                    state.config_path.display()
+                ),
+            );
+            state.load_error = Some(reason);
+        }
+        state
+    }
+
+    /// Takes the file at `path` as the one being edited, as `loaded` read it.
+    pub fn adopt_file(&mut self, path: PathBuf, loaded: crate::gui::file_ops::LoadedFile) {
+        self.config = loaded.config;
+        self.baseline = self.config.clone();
+        self.file_text = loaded.text;
+        self.config_path = path;
+        self.load_error = None;
+        self.edit_strings = EditStrings::from_config(&self.config);
+        self.is_dirty = false;
+        self.active_preset = None;
+    }
+
+    /// Takes a save that went through as the new state of the file.
+    pub fn adopt_save(&mut self, saved: crate::gui::file_ops::SavedFile) {
+        if self.server_status.is_running() {
+            self.pending_restart = true;
+        }
+        self.config_path = saved.path;
+        self.file_text = Some(saved.text);
+        self.baseline = saved.config;
+        self.load_error = None;
+        self.mark_clean();
+    }
+
+    fn with_config(config: Config, config_path: PathBuf) -> Self {
         let edit_strings = EditStrings::from_config(&config);
 
         // Extract gui_state values before moving config into the struct
@@ -523,20 +1039,27 @@ impl AppState {
             _ => LogLevel::Info,
         };
         let close_stops_server = gui_state.close_stops_server;
+        let start_at_login = gui_state.start_at_login;
         let multimon_expanded = gui_state.multimon_expanded;
         let logging_expanded = gui_state.logging_expanded;
 
         Self {
+            baseline: config.clone(),
             config,
             edit_strings,
             config_path,
             is_dirty: false,
             last_saved: None,
+            file_text: None,
+            load_error: None,
+            pending_restart: false,
             validation: ValidationState::default(),
             server_status: ServerStatus::Unknown,
+            login_disabled: false,
             detected_gpus: Vec::new(),
             detected_vaapi_devices: Vec::new(),
             detected_capabilities: None,
+            capability_degradations: Vec::new(),
             active_preset: None,
             expert_mode,
             video_pipeline_expanded,
@@ -552,6 +1075,9 @@ impl AppState {
             multimon_expanded,
             logging_expanded,
             cert_gen_dialog: None,
+            nla_password_input: String::new(),
+            nla_password_stored: None,
+            kde_preauthorized: None,
             log_buffer: Vec::new(),
             log_auto_scroll,
             log_filter_level,
@@ -564,8 +1090,11 @@ impl AppState {
             first_run_cert_dialog: false,
             first_run_cert_generating: false,
             close_stops_server,
+            start_at_login,
             live_metrics: None,
             session_health: None,
+            server_build: None,
+            server_build_note: None,
         }
     }
 
@@ -608,6 +1137,7 @@ impl AppState {
             LogLevel::Error => "error".to_string(),
         };
         self.config.gui_state.close_stops_server = self.close_stops_server;
+        self.config.gui_state.start_at_login = self.start_at_login;
     }
 
     /// Get default config file path
@@ -651,6 +1181,19 @@ impl AppState {
 
     /// Add a user message
     pub fn add_message(&mut self, level: MessageLevel, text: String) {
+        // The window is not the only place to read it: The log keeps what the GUI told the user, for a report and
+        // for the release test's GUI cell.
+        match level {
+            MessageLevel::Error => {
+                tracing::error!(target: "lamco_rdp_server_gui::message", "{text}");
+            }
+            MessageLevel::Warning => {
+                tracing::warn!(target: "lamco_rdp_server_gui::message", "{text}");
+            }
+            MessageLevel::Info | MessageLevel::Success => {
+                tracing::info!(target: "lamco_rdp_server_gui::message", "{text}");
+            }
+        }
         self.messages.push(UserMessage {
             level,
             text,
@@ -664,6 +1207,14 @@ impl AppState {
         if self.log_buffer.len() > self.max_log_lines {
             self.log_buffer.remove(0);
         }
+    }
+
+    /// The reason the server last gave for not starting, as it logged it.
+    pub fn start_failure_reason(&self) -> Option<String> {
+        self.log_buffer
+            .iter()
+            .rev()
+            .find_map(|line| start_failure_in(&line.message))
     }
 
     /// Get filtered log lines based on current filter level
@@ -854,10 +1405,45 @@ pub struct PlatformQuirk {
     pub impact: String,
 }
 
+/// A live capability degradation, fetched from the running server's
+/// `capabilities::Capabilities` singleton over D-Bus. Distinct from
+/// [`PlatformQuirk`], which comes from a separate, GUI-local detection pass
+/// (`--show-capabilities`) run against the server binary rather than a
+/// running session.
+#[derive(Debug, Clone)]
+pub struct CapabilityDegradation {
+    pub subsystem: String,
+    pub feature: String,
+    pub reason: String,
+    pub fallback: String,
+    pub user_impact: String,
+}
+
+impl From<(String, String, String, String, String)> for CapabilityDegradation {
+    fn from(
+        (subsystem, feature, reason, fallback, user_impact): (
+            String,
+            String,
+            String,
+            String,
+            String,
+        ),
+    ) -> Self {
+        Self {
+            subsystem,
+            feature,
+            reason,
+            fallback,
+            user_impact,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum DeploymentContext {
     Native,
     Flatpak,
+    Snap,
     SystemdUser { linger: bool },
     SystemdSystem,
     InitD,
@@ -869,6 +1455,7 @@ impl std::fmt::Display for DeploymentContext {
         match self {
             DeploymentContext::Native => write!(f, "Native"),
             DeploymentContext::Flatpak => write!(f, "Flatpak"),
+            DeploymentContext::Snap => write!(f, "Snap"),
             DeploymentContext::SystemdUser { linger } => {
                 write!(f, "systemd-user (linger: {linger})")
             }
@@ -1002,4 +1589,167 @@ pub enum PendingAction {
     CloseWindow,
     SwitchTab(Tab),
     LoadConfig(PathBuf),
+}
+
+#[cfg(test)]
+mod file_state_tests {
+    use super::*;
+    use crate::gui::file_ops::LoadedFile;
+
+    /// An unreadable file leaves the defaults on screen, keeps the reason and says so, and nothing
+    /// points at the file's text, so no save can be built from it.
+    #[test]
+    fn an_unreadable_file_is_reported_and_kept() {
+        let state = AppState::for_file(
+            PathBuf::from("/nowhere/config.toml"),
+            Err("it isn't a valid configuration: bad".to_string()),
+        );
+        assert!(state.load_error.is_some());
+        assert!(state.file_text.is_none());
+        assert!(
+            state
+                .messages
+                .iter()
+                .any(|m| matches!(m.level, MessageLevel::Error) && m.text.contains("Save is off"))
+        );
+    }
+
+    /// Opening a file makes it the one being edited: its path, its text and its values.
+    #[test]
+    fn opening_a_file_switches_to_it() {
+        let mut state = AppState::for_file(
+            PathBuf::from("/first/config.toml"),
+            Ok(LoadedFile {
+                config: Config::default_config().unwrap_or_default(),
+                text: None,
+            }),
+        );
+        state.mark_dirty();
+        let mut other = Config::default_config().unwrap_or_default();
+        other.clipboard.rate_limit_ms = 777;
+        state.adopt_file(
+            PathBuf::from("/second/config.toml"),
+            LoadedFile {
+                config: other,
+                text: Some("[clipboard]\nrate_limit_ms = 777\n".to_string()),
+            },
+        );
+        assert_eq!(state.config_path, PathBuf::from("/second/config.toml"));
+        assert_eq!(state.baseline.clipboard.rate_limit_ms, 777);
+        assert_eq!(state.edit_strings.rate_limit, "777");
+        assert!(!state.is_dirty);
+    }
+}
+
+#[cfg(test)]
+mod edit_field_tests {
+    use super::*;
+
+    /// The two field lists name the same fields in the same order, or following the config would
+    /// write one field's value into another.
+    #[test]
+    fn the_field_lists_line_up() {
+        let mut strings = EditStrings::default();
+        let n = strings.numeric_fields().len();
+        for (i, field) in strings.numeric_fields_mut().into_iter().enumerate() {
+            *field = format!("v{i}");
+        }
+        let read: Vec<String> = strings
+            .numeric_fields()
+            .into_iter()
+            .map(|(_, v)| v.clone())
+            .collect();
+        assert_eq!(read.len(), n);
+        for (i, value) in read.iter().enumerate() {
+            assert_eq!(value, &format!("v{i}"));
+        }
+    }
+
+    #[test]
+    fn a_typed_value_that_did_not_apply_is_found() {
+        let config = Config::default_config().unwrap_or_default();
+        let shown = EditStrings::from_config(&config);
+        let mut typed = shown.clone();
+        typed.rate_limit = "fast".to_string();
+        typed.max_connections = format!("0{}", shown.max_connections);
+        assert_eq!(
+            typed.unapplied_fields(&shown),
+            vec!["clipboard.rate_limit_ms"]
+        );
+    }
+
+    /// A preset or slider changes the config: untouched fields follow it, a typed one doesn't.
+    #[test]
+    fn fields_follow_changes_they_did_not_make() {
+        let mut config = Config::default_config().unwrap_or_default();
+        let before = EditStrings::from_config(&config);
+        let mut fields = before.clone();
+        fields.h264_bitrate = "not a number".to_string();
+        config.egfx.qp_max += 1;
+        config.egfx.h264_bitrate += 1000;
+        let after = EditStrings::from_config(&config);
+        fields.follow_config(&before, &after);
+        assert_eq!(fields.qp_max, after.qp_max);
+        assert_eq!(fields.h264_bitrate, "not a number");
+    }
+
+    /// The defaults save on a first run: nothing in them is an error.
+    #[test]
+    fn the_defaults_have_no_validation_errors() {
+        let config = Config::default_config().unwrap_or_default();
+        let result = crate::gui::validation::validate_config(&config);
+        let errors: Vec<String> = result
+            .errors
+            .iter()
+            .map(|e| format!("{}: {}", e.field, e.message))
+            .collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        let shown = EditStrings::from_config(&config);
+        assert!(shown.unapplied_fields(&shown).is_empty());
+    }
+
+    #[test]
+    fn sizes_show_in_their_unit_without_truncating() {
+        assert_eq!(scaled_text(10.0 * MIB, MIB), "10");
+        assert_eq!(scaled_text(1.5 * MIB, MIB), "1.50");
+        assert_eq!(unscaled("5", MIB), Some(5.0 * MIB));
+        assert_eq!(unscaled("-1", MIB), None);
+        assert_eq!(scaled_text(64_000.0, 1000.0), "64");
+    }
+}
+
+#[cfg(test)]
+mod restart_notice_tests {
+    use super::*;
+    use crate::gui::file_ops::{LoadedFile, SavedFile};
+
+    fn saved(config: &Config) -> SavedFile {
+        SavedFile {
+            path: PathBuf::from("/x/config.toml"),
+            text: String::new(),
+            config: config.clone(),
+        }
+    }
+
+    /// A save while the server runs waits on a restart; one while it's stopped doesn't.
+    #[test]
+    fn a_save_while_the_server_runs_waits_on_a_restart() {
+        let config = Config::default_config().unwrap_or_default();
+        let mut state = AppState::for_file(
+            PathBuf::from("/x/config.toml"),
+            Ok(LoadedFile {
+                config: config.clone(),
+                text: None,
+            }),
+        );
+        state.adopt_save(saved(&config));
+        assert!(!state.pending_restart);
+        state.server_status = ServerStatus::Running {
+            connections: 0,
+            uptime: Duration::ZERO,
+            address: String::new(),
+        };
+        state.adopt_save(saved(&config));
+        assert!(state.pending_restart);
+    }
 }

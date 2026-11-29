@@ -1,0 +1,9 @@
+#%PAM-1.0
+# PAM configuration for lamco-rdp-server on Gentoo, installed by newpamd to
+# /etc/pam.d/lamco-rdp-server. Without it PAM applies /etc/pam.d/other, which
+# denies everyone. Remote logins go through sys-auth/pambase's
+# system-remote-login, as sshd does.
+# The server opens no PAM session and changes no passwords, so only the
+# auth and account stacks are used.
+auth      include   system-remote-login
+account   include   system-remote-login

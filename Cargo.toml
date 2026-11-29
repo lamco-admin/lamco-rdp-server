@@ -1,8 +1,8 @@
 [package]
 name = "lamco-rdp-server"
-version = "1.4.5"
+version = "1.4.6"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.95"
 authors = ["Greg Lamberson <greg@lamco.io>"]
 description = "Wayland RDP server - Portal mode for Linux desktop sharing"
 license = "BUSL-1.1"
@@ -10,6 +10,18 @@ repository = "https://github.com/lamco-admin/lamco-rdp-server"
 homepage = "https://www.lamco.ai"
 keywords = ["rdp", "wayland", "remote-desktop", "linux", "screen-sharing"]
 categories = ["network-programming", "multimedia"]
+
+# The encoder engine is a workspace crate of this tree (lamco-admin
+# specification 02, section 2): built and tested with
+# the products, exported with their source, never published on its own.
+[workspace]
+members = ["crates/lamco-encoder-engine"]
+# Bundled crates are separate crates waiting to be published, tested in their own
+# repositories. Unexcluded, a path dependency under this root joins the workspace
+# and `--workspace` builds its examples and tests against this lock.
+exclude = [
+    "third_party/zbus",
+]
 
 [[bin]]
 name = "lamco-rdp-server"
@@ -29,21 +41,24 @@ path = "src/lib.rs"
 # =============================================================================
 
 [dependencies]
+# The encoder engine: H.264 in software and on the GPU, lossless tiles, the
+# mixed-frame router. Its features are forwarded by the ones below.
+lamco-encoder-engine = { path = "crates/lamco-encoder-engine" }
+
 # -----------------------------------------------------------------------------
 # Lamco crates (published to crates.io)
 # -----------------------------------------------------------------------------
 # Clipboard crates use crates.io releases. Their ironrdp-cliprdr/core deps are
-# redirected to the same patched IronRDP git rev as the rest of the binary via
-# [patch.crates-io], and the versions are aligned (lamco-rdp-clipboard 0.4
-# requires ironrdp-cliprdr 0.6, which the patch supplies), so there is no
+# redirected to the same IronRDP git rev as the rest of the binary via
+# [patch.crates-io], and the versions are aligned (lamco-rdp-clipboard 0.7
+# requires ironrdp-cliprdr 0.9, which the patch supplies), so there is no
 # trait-diamond conflict.
-lamco-rdp = "0.8.0"
-lamco-portal = { version = "0.4.5", features = ["dbus-clipboard"] }
-lamco-pipewire = { version = "0.6.13", features = ["audio", "damage"] }
-lamco-video = "0.3.0"
-lamco-rdp-input = "0.2.0"
-lamco-clipboard-core = { version = "0.6.1", features = ["image"] }
-lamco-rdp-clipboard = "0.5.0"
+lamco-portal = { version = "0.5.4", features = ["dbus-clipboard"] }
+lamco-pipewire = { version = "0.10.3", features = ["audio", "damage"] }
+lamco-video = "0.6.1"
+lamco-rdp-input = "0.2.2"
+lamco-clipboard-core = { version = "0.6.3", features = ["image"] }
+lamco-rdp-clipboard = "0.7.0"
 
 # -----------------------------------------------------------------------------
 # Async runtime
@@ -60,6 +75,7 @@ async-trait = "0.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "1.0"
+toml_edit = "0.25"
 clap = { version = "4.4", features = ["derive", "env"] }
 
 # -----------------------------------------------------------------------------
@@ -77,7 +93,7 @@ subtle = "2"  # constant-time comparison for proxy_auth shared secret
 thiserror = "2"
 
 # getsockname() on systemd-passed listening fds (fail-closed exposure guard)
-socket2 = "0.6"
+socket2 = { version = "0.6", features = ["all"] }
 
 # -----------------------------------------------------------------------------
 # Networking and protocols
@@ -92,35 +108,38 @@ x509-parser = "0.18"
 
 # -----------------------------------------------------------------------------
 # RDP protocol (IronRDP)
-# Git deps required: ironrdp-egfx is not published to crates.io yet
-# (publish = false in upstream Cargo.toml)
+# Git deps required: ironrdp-server is still 0.13.0 on crates.io (July), which
+# predates the server changes we use, and the other crates' releases of
+# 2026-10-27 (ironrdp-pdu 0.11, ironrdp-egfx 0.5, ironrdp-cliprdr 0.9 and so on)
+# predate the pointer-update fix below. Once ironrdp-server is published past it,
+# these entries and the [patch.crates-io] block become plain crates.io versions.
 #
-# IronRDP — lamco-admin fork, branch feat/lamco-combined-rebased (rev b6be611c).
-#
-# 2026-08-31: repinned to current upstream master. #1833 and #1834 (the last
-# two fork-local commits) merged upstream on 2026-08-30, so the branch was
-# fast-forwarded straight onto upstream/master (10 further commits: EGFX
-# H264Encoder trait + openh264 reference impl, EGFX capability-ladder default
-# fix, exclusive AVC region bounds, RDPEUSB per-device capability exchange,
-# RDPSND capture-timestamp/wave-confirm plumbing, multitransport-on-message-
-# channel handling, Share Data PDU totalLength fix, RPCH/MSTSGU session engine
-# staging, and a Progressive YCbCr i64 widening). Zero fork-local commits
-# remain — this pin is a pure mirror of Devolutions/IronRDP master, retained
-# under the fork URL per policy rather than tracking upstream directly so a
-# future fork-local patch has a natural home.
+# IronRDP: lamco-admin/IronRDP at 7aa427465 (branch pin/2026-11-28), which is
+# Devolutions/IronRDP master 79e763a04 plus five open PRs, each applied from its
+# own merge base: #2452 (no graphics channel for a client that doesn't set
+# RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL, bug 81), #2465 (an unverifiable
+# auto-reconnect cookie falls back to a normal logon, bug 76), #2466 (bitmap
+# output buffer reuse, design 23), #2470 (DYNVC_GFX_PROTOCOL_SUPPORTED in the
+# negotiation response when a graphics factory is configured) and #2553 (a UDP
+# side channel still being set up survives a reactivation). Master has #2274
+# (HidePointer and DefaultPointer, bug 59), #2293 (the client audio flags) and
+# #2413 (bitmap updates of odd width, bug 73), and since 2026-11-21 #2485 (the
+# server waits for the client before closing) and #2478 (the user logon notice).
 # See: docs/analysis/UNIFIED-ARCHITECTURE-RESEARCH-2026-04-05.md
 # -----------------------------------------------------------------------------
-ironrdp = { git = "https://github.com/lamco-admin/IronRDP", rev = "b6be611ccb8776f1133679ab3193cd578a17e58a", default-features = false, features = ["server"] }
-ironrdp-server = { git = "https://github.com/lamco-admin/IronRDP", rev = "b6be611ccb8776f1133679ab3193cd578a17e58a", features = ["egfx", "helper"] }
-ironrdp-pdu = { git = "https://github.com/lamco-admin/IronRDP", rev = "b6be611ccb8776f1133679ab3193cd578a17e58a" }
-ironrdp-displaycontrol = { git = "https://github.com/lamco-admin/IronRDP", rev = "b6be611ccb8776f1133679ab3193cd578a17e58a" }
-ironrdp-cliprdr = { git = "https://github.com/lamco-admin/IronRDP", rev = "b6be611ccb8776f1133679ab3193cd578a17e58a" }
-ironrdp-core = { git = "https://github.com/lamco-admin/IronRDP", rev = "b6be611ccb8776f1133679ab3193cd578a17e58a" }
-ironrdp-dvc = { git = "https://github.com/lamco-admin/IronRDP", rev = "b6be611ccb8776f1133679ab3193cd578a17e58a" }
-ironrdp-svc = { git = "https://github.com/lamco-admin/IronRDP", rev = "b6be611ccb8776f1133679ab3193cd578a17e58a" }
-ironrdp-egfx = { git = "https://github.com/lamco-admin/IronRDP", rev = "b6be611ccb8776f1133679ab3193cd578a17e58a" }
-ironrdp-graphics = { git = "https://github.com/lamco-admin/IronRDP", rev = "b6be611ccb8776f1133679ab3193cd578a17e58a" }
-ironrdp-rdpsnd = { git = "https://github.com/lamco-admin/IronRDP", rev = "b6be611ccb8776f1133679ab3193cd578a17e58a" }
+ironrdp-server = { git = "https://github.com/lamco-admin/IronRDP", rev = "7aa4274655ab75fd4ae9ea695c546bfdfe4ed259", default-features = false, features = ["egfx", "helper", "rayon"] }
+ironrdp-pdu = { git = "https://github.com/lamco-admin/IronRDP", rev = "7aa4274655ab75fd4ae9ea695c546bfdfe4ed259" }
+ironrdp-displaycontrol = { git = "https://github.com/lamco-admin/IronRDP", rev = "7aa4274655ab75fd4ae9ea695c546bfdfe4ed259" }
+ironrdp-cliprdr = { git = "https://github.com/lamco-admin/IronRDP", rev = "7aa4274655ab75fd4ae9ea695c546bfdfe4ed259" }
+ironrdp-core = { git = "https://github.com/lamco-admin/IronRDP", rev = "7aa4274655ab75fd4ae9ea695c546bfdfe4ed259" }
+ironrdp-acceptor = { git = "https://github.com/lamco-admin/IronRDP", rev = "7aa4274655ab75fd4ae9ea695c546bfdfe4ed259" }
+ironrdp-tokio = { git = "https://github.com/lamco-admin/IronRDP", rev = "7aa4274655ab75fd4ae9ea695c546bfdfe4ed259" }
+ironrdp-dvc = { git = "https://github.com/lamco-admin/IronRDP", rev = "7aa4274655ab75fd4ae9ea695c546bfdfe4ed259" }
+ironrdp-svc = { git = "https://github.com/lamco-admin/IronRDP", rev = "7aa4274655ab75fd4ae9ea695c546bfdfe4ed259" }
+ironrdp-egfx = { git = "https://github.com/lamco-admin/IronRDP", rev = "7aa4274655ab75fd4ae9ea695c546bfdfe4ed259" }
+ironrdp-graphics = { git = "https://github.com/lamco-admin/IronRDP", rev = "7aa4274655ab75fd4ae9ea695c546bfdfe4ed259" }
+ironrdp-rdpsnd = { git = "https://github.com/lamco-admin/IronRDP", rev = "7aa4274655ab75fd4ae9ea695c546bfdfe4ed259" }
+ironrdp-rdpeai = { git = "https://github.com/lamco-admin/IronRDP", rev = "7aa4274655ab75fd4ae9ea695c546bfdfe4ed259" }
 
 # -----------------------------------------------------------------------------
 # Wayland and Portal integration
@@ -129,9 +148,12 @@ wayland-client = { version = "0.31", optional = true }
 wayland-protocols = { version = "0.32", features = ["client", "staging"], optional = true }
 wayland-protocols-misc = { version = "0.3", features = ["client"], optional = true }
 wayland-protocols-wlr = { version = "0.3", features = ["client"], optional = true }
-ashpd = { version = "0.13.7", features = ["remote_desktop", "screencast", "clipboard", "notification", "background", "secret"] }
-zbus = "5"
-enumflags2 = "0.7"
+# Client bindings for KWin output management (src/compositor/protocols/*.xml).
+wayland-scanner = { version = "0.31", optional = true }
+wayland-backend = { version = "0.3", optional = true }
+bitflags = { version = "2", optional = true }
+ashpd = { version = "0.14", features = ["remote_desktop", "screencast", "clipboard", "notification", "background", "secret", "inhibit"] }
+zbus = "6"
 
 # Standalone Wayland clipboard (ext-data-control / wlr-data-control protocol)
 # Composable with any session strategy, not tied to portal-generic
@@ -140,7 +162,7 @@ wl-clipboard-rs = { version = "0.9.3", optional = true }
 # Embedded portal backend for wlroots compositors (screencopy + input + clipboard)
 # Provides video capture, input injection, and clipboard via native Wayland protocols
 # without requiring xdg-desktop-portal-wlr or any external portal daemon
-xdg-desktop-portal-generic = { version = "0.6.1", optional = true }
+xdg-desktop-portal-generic = { version = "2.0.3", optional = true }
 # Kernel pointer injection for COSMIC-class compositors (no wlr-virtual-pointer).
 # Application-owned last-resort path; see session/strategies/uinput_pointer.rs.
 evdev = { version = "0.13", optional = true }
@@ -170,6 +192,10 @@ bytemuck = "1.14"
 # -----------------------------------------------------------------------------
 xkbcommon = "0.9"
 
+# Login screen: the font the GUI uses, rasterized server-side
+ab_glyph = "0.2"
+fontdb = "0.23"
+
 # -----------------------------------------------------------------------------
 # Image processing
 # -----------------------------------------------------------------------------
@@ -181,36 +207,6 @@ hkdf = "0.12"
 # -----------------------------------------------------------------------------
 # H.264 encoding (optional, for EGFX)
 # -----------------------------------------------------------------------------
-# Dynamic loading of Cisco's precompiled OpenH264 binary (patent-covered).
-# NEVER use features = ["source"] in shipped builds — zero patent coverage.
-# See docs/decisions/H264-CODEC-STRATEGY.md
-# Floor is 0.9.8 because that is the version the encode path is written against:
-# `YUVBuffer::from_bgra8_source` routes to the AVX2 conversion added there, and
-# 0.9.8 also carries the padded-source fix in rgb2yuv. Anything older resolves
-# to a slower path nobody here has measured.
-openh264 = { version = "0.9.8", optional = true, default-features = false, features = ["libloading"] }
-openh264-sys2 = { version = "0.9.8", default-features = false, features = ["libloading"], optional = true }
-libloading = { version = "0.9", optional = true }
-
-# -----------------------------------------------------------------------------
-# Hardware-accelerated encoding (optional)
-# -----------------------------------------------------------------------------
-# VA-API: Intel/AMD GPU encoding (ChromeOS bindings)
-# Requires libva-dev 1.20.0+ installed
-cros-libva = { version = "0.0.13", optional = true }
-
-# NVENC: NVIDIA GPU encoding (Video Codec SDK bindings)
-# Requires NVIDIA driver with libnvidia-encode.so AND CUDA toolkit
-# Using lamco-admin fork until upstream merges cudarc 0.19 (PR #28)
-nvidia-video-codec-sdk = { git = "https://github.com/lamco-admin/nvidia-video-codec-sdk", branch = "feat/cudarc-0.19", optional = true }
-# CUDA runtime bindings for NVENC
-cudarc = { version = "0.19", optional = true, default-features = false, features = ["driver", "cuda-version-from-build-system"] }
-
-# Vulkan Video: cross-vendor GPU encoding via VK_KHR_video_encode_h264
-# Works with NVIDIA, Intel, AMD GPUs that support Vulkan Video extensions
-# default-features = false excludes wgpu (can be added via vulkan-video-wgpu feature)
-vk-video = { version = "0.3", optional = true, default-features = false }
-
 # AF_VSOCK transport for Hyper-V Enhanced Session Mode. Linux-only. Gated
 # behind the `vsock` Cargo feature.
 tokio-vsock = { version = "0.7", optional = true }
@@ -218,14 +214,14 @@ tokio-vsock = { version = "0.7", optional = true }
 # WebSocket transport for browser/WASM clients via RDCleanPath. Gated behind
 # the `websocket` Cargo feature.
 tokio-tungstenite = { version = "0.29", optional = true, default-features = false, features = ["handshake"] }
-ironrdp-rdcleanpath = { git = "https://github.com/lamco-admin/IronRDP", rev = "b6be611ccb8776f1133679ab3193cd578a17e58a", optional = true }
+ironrdp-rdcleanpath = { git = "https://github.com/lamco-admin/IronRDP", rev = "7aa4274655ab75fd4ae9ea695c546bfdfe4ed259", optional = true }
 
 # -----------------------------------------------------------------------------
 # System and utilities
 # -----------------------------------------------------------------------------
-nix = { version = "0.31", features = ["signal", "process", "mman", "time", "ioctl"] }
+nix = { version = "0.31", features = ["signal", "process", "mman", "time", "ioctl", "user", "term", "poll", "fs", "socket", "uio", "hostname"] }
 libc = "0.2"
-fuser = "0.17"  # FUSE filesystem for clipboard file transfer
+fuser = "0.18"  # FUSE filesystem for clipboard file transfer
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1.6", features = ["v4", "serde"] }
 sysinfo = { version = "0.38", default-features = false, features = ["system"] }
@@ -241,8 +237,8 @@ aes-gcm = "0.10"
 # Credential Storage Backends
 # -----------------------------------------------------------------------------
 # Secret Service API for GNOME Keyring, KWallet, KeePassXC
-# Using v5.x with tokio async runtime and pure Rust crypto
-secret-service = { version = "5.1", features = ["rt-tokio-crypto-rust"] }
+# 6.0 is the release on zbus 6 (5.x is on zbus 5); tokio runtime and pure Rust crypto.
+secret-service = { version = "6.0.0", default-features = false, features = ["rt-tokio", "crypto-rust"] }
 # zeroize for secure memory handling of tokens
 zeroize = "1.7"
 
@@ -251,7 +247,7 @@ zeroize = "1.7"
 # -----------------------------------------------------------------------------
 memmap2 = "0.9"
 crossbeam-channel = "0.5"
-parking_lot = "0.12"
+parking_lot = "0.13"
 
 # -----------------------------------------------------------------------------
 # Certificate generation
@@ -283,17 +279,19 @@ tiny_http = { version = "0.12", optional = true }
 criterion = { version = "0.8", features = ["html_reports"] }
 tempfile = "3.8"
 proptest = "1.4"
+# Paused time for the health monitor's timing tests
+tokio = { version = "1.35", features = ["test-util"] }
 
 # =============================================================================
 # Features
 # =============================================================================
 
 [features]
-default = ["pam-auth", "h264", "wayland", "wl-clipboard", "portal-generic", "libei", "gui", "opus-libopus"]
+default = ["pam-auth", "h264", "wayland", "wl-clipboard", "portal-generic", "libei", "gui", "opus-libopus", "metrics-server"]
 
 # GUI for configuration (optional, adds ~40MB to binary)
 gui = ["iced", "rfd"]
-wayland = ["dep:wayland-client", "wayland-protocols", "wayland-protocols-misc", "wayland-protocols-wlr"]
+wayland = ["dep:wayland-client", "wayland-protocols", "wayland-protocols-misc", "wayland-protocols-wlr", "dep:wayland-scanner", "dep:wayland-backend", "dep:bitflags"]
 # libei sources its clipboard via Wayland data-control (the second Portal
 # session was retired), so it always needs wl-clipboard compiled in.
 libei = ["reis", "wl-clipboard"]
@@ -301,31 +299,33 @@ portal-generic = ["xdg-desktop-portal-generic", "dep:evdev", "dep:wayland-client
 
 # Standalone Wayland data-control clipboard (ext-data-control / wlr-data-control)
 # Works with any session strategy. Native-only (blocked by security-context-v1 in Flatpak).
-wl-clipboard = ["wl-clipboard-rs"]
+wl-clipboard = ["wl-clipboard-rs", "wayland"]
 pam-auth = ["nonstick"]
 
 # H.264 software encoding via EGFX channel (dynamic loading)
 # Loads Cisco's precompiled OpenH264 binary at runtime for patent compliance.
 # The binary must be installed separately (e.g., libopenh264-7 on Debian).
 # See docs/decisions/H264-CODEC-STRATEGY.md
-h264 = ["openh264", "openh264-sys2", "libloading"]
+h264 = ["lamco-encoder-engine/h264"]
 
 # Development/testing only: compile OpenH264 from source (NO patent coverage).
 # NEVER enable in any shipped binary.
-h264-source = ["openh264", "openh264-sys2", "libloading", "openh264/source", "openh264-sys2/source"]
+h264-source = ["lamco-encoder-engine/h264-source"]
 
 # Hardware-accelerated H.264 encoding (premium feature)
 # VA-API: Intel (iHD/i965) and AMD (radeonsi) GPU encoding
 # Requires libva-dev and GPU drivers
-vaapi = ["cros-libva"]
+vaapi = ["lamco-encoder-engine/vaapi"]
 
 # NVENC: NVIDIA GPU encoding via Video Codec SDK
-# Requires NVIDIA driver with libnvidia-encode.so AND CUDA toolkit
-nvenc = ["nvidia-video-codec-sdk", "cudarc"]
+# Needs the NVIDIA driver at runtime (libnvidia-encode.so and libcuda.so are loaded when used).
+# Nothing NVIDIA is needed to build.
+nvenc = ["lamco-encoder-engine/nvenc"]
 
 # Vulkan Video: cross-vendor GPU encoding (NVIDIA, Intel, AMD)
-# Requires Vulkan driver with VK_KHR_video_encode_h264 support
-vulkan-video = ["vk-video"]
+# Requires Vulkan driver with VK_KHR_video_encode_h264 support at runtime.
+# The packages build with all three: vaapi, nvenc and vulkan-video.
+vulkan-video = ["lamco-encoder-engine/vulkan-video"]
 
 # Convenience: enable all hardware backends
 hardware-encoding = ["vaapi", "nvenc", "vulkan-video"]
@@ -350,8 +350,8 @@ vsock = ["tokio-vsock"]
 
 # WebSocket + RDCleanPath transport listener — eliminates ws-rdp-proxy from
 # production for browser/WASM clients (lamco-rdp-wasm and any other
-# RDCleanPath-aware client). Requires our IronRDP fork at 6fa2bf5f+ for
-# RdpServer::run_connection_pre_authenticated. Vanilla RDP clients (mstsc,
+# RDCleanPath-aware client). Uses RdpServer::run_connection_with and
+# TransportTls::AlreadyDone from upstream IronRDP. Vanilla RDP clients (mstsc,
 # xfreerdp) must continue to use the TCP path. See
 # docs/design/transport/TRANSPORT-PHASE-3B-SDS-2026-05-16.md
 websocket = ["tokio-tungstenite", "ironrdp-rdcleanpath"]
@@ -360,18 +360,15 @@ websocket = ["tokio-tungstenite", "ironrdp-rdcleanpath"]
 # Adds tiny-http for lightweight synchronous HTTP serving.
 metrics-server = ["tiny_http"]
 
-# RDPDR (MS-RDPEFS) server-side drive redirection — NOT YET AVAILABLE.
-# Server-side RDPDR (RdpdrServerBackend / RdpdrServerFactory) exists in neither
-# upstream IronRDP nor our fork; the ironrdp-rdpdr crate is client-side only.
-# The rdpdr feature is design scaffolding written against the planned API
-# (docs/analysis/spec/MS-RDPEFS/, the 2026-03-10 "RDPDR Server Spec v2"). This
-# empty-stub feature only keeps the #[cfg(feature = "rdpdr")] gates valid;
-# nothing enables it. Add the ironrdp-rdpdr server dependency here once the
-# upstream/fork server-side support lands.
+# RDPDR (MS-RDPEFS) server-side drive redirection, not wired up. ironrdp-server
+# has had the server half since #1784 (RdpdrServerBackend, RdpdrServerFactory,
+# with_rdpdr_factory). The code behind these gates is scaffolding written against
+# the API planned before that (docs/analysis/spec/MS-RDPEFS/, the 2026-03-10
+# "RDPDR Server Spec v2"), and this empty feature only keeps its #[cfg(feature =
+# "rdpdr")] gates valid. Nothing enables it, and the code behind it doesn't build
+# against the current API, so a build with it on fails. Kept for lamco-rdp-server
+# backlog design 26, which lists RDPDR as potential work.
 rdpdr = []
-
-# Future features (not yet implemented)
-# multimon = []       # Multi-monitor support
 
 # =============================================================================
 # Profiles
@@ -400,6 +397,7 @@ lto = "thin"
 [[bench]]
 name = "video_encoding"
 harness = false
+required-features = ["h264"]
 
 [[bench]]
 name = "color_conversion"
@@ -413,7 +411,10 @@ harness = false
 # Lints
 # =============================================================================
 
-[lints.rust]
+[lints]
+workspace = true
+
+[workspace.lints.rust]
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 elided_lifetimes_in_paths = "warn"
@@ -423,7 +424,7 @@ unreachable_pub = "warn"
 # references an undeclared feature.
 unexpected_cfgs = "deny"
 
-[lints.clippy]
+[workspace.lints.clippy]
 pedantic = { priority = -1, level = "deny" }
 allow_attributes = "deny"
 
@@ -440,6 +441,13 @@ single_match_else = "allow"
 return_self_not_must_use = "allow"
 unused_self = "allow"
 unused_async = "allow"
+# The trait-impl form of the same lint (clippy 1.98): An impl of a trait's
+# async fn that doesn't await would have to become a hand-written future
+# returning fn to satisfy it.
+unused_async_trait_impl = "allow"
+# clippy 1.99, tests only: Its replacement for asserting that a collection is
+# empty is `assert_eq!(v, [] as [T; 0])`, which reads worse than the assert.
+assert_is_empty = "allow"
 too_many_lines = "allow"
 manual_is_variant_and = "allow"
 bool_to_int_with_if = "allow"
@@ -485,45 +493,41 @@ cast_precision_loss = "allow"
 # Patches - Override transitive dependencies
 # =============================================================================
 #
-# IronRDP upstream. Git deps required because ironrdp-egfx is not
-# published to crates.io (publish = false in upstream Cargo.toml).
-# All lamco contributions merged upstream via PRs #1057, #1063-1066,
-# #1076, #1091-1093, #1096-1100, #1110, #1125.
+# IronRDP upstream. Git deps required until ironrdp-server publishes a
+# release with the changes we use (see the RDP protocol section above).
 #
-# To eliminate this [patch] section:
-# 1. Wait for Devolutions to publish ironrdp-egfx to crates.io
-# 2. Remove this [patch] section
+# To eliminate the IronRDP part of this [patch] section:
+# 1. Wait for Devolutions to publish ironrdp-server past 0.13.0
+# 2. Remove the IronRDP entries below
 # 3. Update ironrdp-* direct deps to crates.io versions
-# 4. Switch clipboard crates from bundled path deps to crates.io versions
 # =============================================================================
 
 [patch.crates-io]
+# zbus 6.5.0 with the xdg-dbus-proxy compatibility zbus 6.0 removed, restored for the Flatpak: without
+# it the Flatpak can't reach the session bus on Ubuntu 22.04 and 24.04, Debian 12 or RHEL 8 to 10.
+# See third_party/README.md.
+zbus = { path = "third_party/zbus" }
 # Local development overrides (uncomment to use in-tree versions)
 # lamco-video = { path = "/home/greg/lamco-workspaces/lamco-wayland/crates/lamco-video" }
 # lamco-portal = { path = "/home/greg/lamco-workspaces/lamco-wayland/crates/lamco-portal" }
 # lamco-wayland = { path = "/home/greg/lamco-workspaces/lamco-wayland" }
 
-# IronRDP lamco-admin fork — used by lamco-rdp-server.
-# Pinned to an IMMUTABLE rev so switching branches in the local IronRDP
-# checkout for upstream-PR work never breaks this build. The rev is
-# feat/lamco-combined-rebased onto upstream/master e72bf942 (2026-08-21) — see
-# the narrative comment on the primary ironrdp-* deps above for what this pulled
-# in. lamco-rdp-clipboard 0.4 (crates.io) requires
-# ironrdp-cliprdr 0.6, which these patches supply from the same rev, so there
-# is no trait-diamond conflict. Drop the whole IronRDP [patch] once Devolutions
-# publishes ironrdp-egfx to crates.io.
+# IronRDP, pinned to an IMMUTABLE rev so a moving branch never changes this
+# build (the RDP protocol section above says what the rev carries). lamco-rdp-clipboard (crates.io) requires the same ironrdp-cliprdr
+# version, which this patch supplies from the same rev, so there is no
+# trait-diamond conflict. Drop the whole IronRDP [patch] once the next release
+# publishes these changes to crates.io.
 #
 # To hack on IronRDP locally against this server, temporarily swap the
 # `git`/`rev` entries below for `path = "/home/greg/IronRDP/crates/<crate>"`
 # (do NOT commit the path form — it couples the build to the working tree).
-ironrdp = { git = "https://github.com/lamco-admin/IronRDP", rev = "b6be611ccb8776f1133679ab3193cd578a17e58a" }
-ironrdp-pdu = { git = "https://github.com/lamco-admin/IronRDP", rev = "b6be611ccb8776f1133679ab3193cd578a17e58a" }
-ironrdp-server = { git = "https://github.com/lamco-admin/IronRDP", rev = "b6be611ccb8776f1133679ab3193cd578a17e58a" }
-ironrdp-graphics = { git = "https://github.com/lamco-admin/IronRDP", rev = "b6be611ccb8776f1133679ab3193cd578a17e58a" }
-ironrdp-cliprdr = { git = "https://github.com/lamco-admin/IronRDP", rev = "b6be611ccb8776f1133679ab3193cd578a17e58a" }
-ironrdp-svc = { git = "https://github.com/lamco-admin/IronRDP", rev = "b6be611ccb8776f1133679ab3193cd578a17e58a" }
-ironrdp-dvc = { git = "https://github.com/lamco-admin/IronRDP", rev = "b6be611ccb8776f1133679ab3193cd578a17e58a" }
-ironrdp-core = { git = "https://github.com/lamco-admin/IronRDP", rev = "b6be611ccb8776f1133679ab3193cd578a17e58a" }
-ironrdp-displaycontrol = { git = "https://github.com/lamco-admin/IronRDP", rev = "b6be611ccb8776f1133679ab3193cd578a17e58a" }
-ironrdp-egfx = { git = "https://github.com/lamco-admin/IronRDP", rev = "b6be611ccb8776f1133679ab3193cd578a17e58a" }
-ironrdp-rdpsnd = { git = "https://github.com/lamco-admin/IronRDP", rev = "b6be611ccb8776f1133679ab3193cd578a17e58a" }
+ironrdp-pdu = { git = "https://github.com/lamco-admin/IronRDP", rev = "7aa4274655ab75fd4ae9ea695c546bfdfe4ed259" }
+ironrdp-server = { git = "https://github.com/lamco-admin/IronRDP", rev = "7aa4274655ab75fd4ae9ea695c546bfdfe4ed259" }
+ironrdp-graphics = { git = "https://github.com/lamco-admin/IronRDP", rev = "7aa4274655ab75fd4ae9ea695c546bfdfe4ed259" }
+ironrdp-cliprdr = { git = "https://github.com/lamco-admin/IronRDP", rev = "7aa4274655ab75fd4ae9ea695c546bfdfe4ed259" }
+ironrdp-svc = { git = "https://github.com/lamco-admin/IronRDP", rev = "7aa4274655ab75fd4ae9ea695c546bfdfe4ed259" }
+ironrdp-dvc = { git = "https://github.com/lamco-admin/IronRDP", rev = "7aa4274655ab75fd4ae9ea695c546bfdfe4ed259" }
+ironrdp-core = { git = "https://github.com/lamco-admin/IronRDP", rev = "7aa4274655ab75fd4ae9ea695c546bfdfe4ed259" }
+ironrdp-displaycontrol = { git = "https://github.com/lamco-admin/IronRDP", rev = "7aa4274655ab75fd4ae9ea695c546bfdfe4ed259" }
+ironrdp-egfx = { git = "https://github.com/lamco-admin/IronRDP", rev = "7aa4274655ab75fd4ae9ea695c546bfdfe4ed259" }
+ironrdp-rdpsnd = { git = "https://github.com/lamco-admin/IronRDP", rev = "7aa4274655ab75fd4ae9ea695c546bfdfe4ed259" }

@@ -36,7 +36,7 @@ pub async fn probe_capabilities() -> Result<CompositorCapabilities> {
     info!("Probing compositor capabilities...");
 
     // Step 1: Identify compositor from environment
-    let compositor = identify_compositor();
+    let mut compositor = identify_compositor();
     info!("Detected compositor: {}", compositor);
 
     // Step 2: Probe Portal capabilities
@@ -69,6 +69,19 @@ pub async fn probe_capabilities() -> Result<CompositorCapabilities> {
             );
             wayland_globals = inferred;
         }
+    }
+
+    // Step 3c: The environment and process checks found nothing. A Flatpak can't see host processes and
+    // relies on XDG_CURRENT_DESKTOP, which a start outside the desktop session (ssh, a bare systemd
+    // environment) lacks; the compositor's own globals still say which it is.
+    if matches!(compositor, CompositorType::Unknown { .. })
+        && let Some(from_globals) = identify_from_globals(&wayland_globals)
+    {
+        info!("Identified the compositor from its Wayland globals: {from_globals}");
+        compositor = from_globals;
+    }
+    if matches!(compositor, CompositorType::Unknown { .. }) {
+        warn!("Could not identify compositor, using fallback");
     }
 
     // Step 4: Create capability structure (includes profile generation and deployment detection)
@@ -115,7 +128,8 @@ pub fn identify_compositor() -> CompositorType {
         let desktop_lower = desktop.to_lowercase();
         debug!("XDG_CURRENT_DESKTOP: {}", desktop);
 
-        if desktop_lower.contains("gnome") {
+        // "Budgie:GNOME" is Budgie; its Wayland desktop runs on a wlroots compositor (below).
+        if desktop_lower.contains("gnome") && !desktop_lower.contains("budgie") {
             return CompositorType::Gnome {
                 version: detect_gnome_version(),
             };
@@ -152,6 +166,10 @@ pub fn identify_compositor() -> CompositorType {
         if desktop_lower.contains("weston") {
             return CompositorType::Weston;
         }
+        // "X-Cinnamon".
+        if desktop_lower.contains("cinnamon") {
+            return CompositorType::Cinnamon;
+        }
     }
 
     // Check DESKTOP_SESSION
@@ -159,6 +177,9 @@ pub fn identify_compositor() -> CompositorType {
         let session_lower = session.to_lowercase();
         debug!("DESKTOP_SESSION: {}", session);
 
+        if session_lower.contains("cinnamon") {
+            return CompositorType::Cinnamon;
+        }
         if session_lower.contains("gnome") || session_lower.contains("ubuntu") {
             return CompositorType::Gnome {
                 version: detect_gnome_version(),
@@ -221,6 +242,11 @@ pub fn identify_compositor() -> CompositorType {
             return CompositorType::Weston;
         }
 
+        // Muffin runs inside the cinnamon process, as Mutter does inside gnome-shell.
+        if is_process_running("cinnamon") {
+            return CompositorType::Cinnamon;
+        }
+
         // Check niri before cosmic-comp: cosmic-greeter runs cosmic-comp
         // as its display manager compositor even when the user session is niri
         if is_process_running("niri") {
@@ -244,13 +270,45 @@ pub fn identify_compositor() -> CompositorType {
         }
     }
 
+    // The wlroots family by the name the session gives itself. After the process scan, which
+    // names the compositor itself, and for a Flatpak, which can't see the host's processes and
+    // may be shown none of the globals that tell wlroots apart: Budgie's Flatpak ran as an
+    // unknown compositor.
+    if let Ok(desktop) = std::env::var("XDG_CURRENT_DESKTOP")
+        && let Some(name) = wlroots_from_desktop_name(&desktop)
+    {
+        return CompositorType::Wlroots { name };
+    }
+
     // Fall back to unknown with whatever info we have
     let session_info = std::env::var("XDG_CURRENT_DESKTOP")
         .or_else(|_| std::env::var("DESKTOP_SESSION"))
         .ok();
 
-    warn!("Could not identify compositor, using fallback");
+    debug!("Neither the environment nor the running processes name the compositor");
     CompositorType::Unknown { session_info }
+}
+
+/// The compositor named by globals only it offers, for when the environment doesn't say.
+fn identify_from_globals(globals: &[WaylandGlobal]) -> Option<CompositorType> {
+    let has = |prefix: &str| globals.iter().any(|g| g.interface.starts_with(prefix));
+    if has("gtk_shell1") {
+        // Mutter's own. Muffin, its fork, offers it too: Cinnamon is named by its session and
+        // its process before the globals are asked, and Cinnamon was taken for GNOME until it was.
+        Some(CompositorType::Gnome { version: None })
+    } else if has("org_kde_plasma_shell") || has("kde_output_device_v2") {
+        Some(CompositorType::Kde { version: None })
+    } else if has("hyprland_") {
+        Some(CompositorType::Hyprland { version: None })
+    } else if has("zcosmic_") || has("cosmic_") {
+        Some(CompositorType::Cosmic)
+    } else if has("zwlr_layer_shell_v1") && has("zwlr_screencopy_manager_v1") {
+        Some(CompositorType::Wlroots {
+            name: "wlroots".to_string(),
+        })
+    } else {
+        None
+    }
 }
 
 /// Detect GNOME Shell version
@@ -384,12 +442,26 @@ fn detect_smithay_compositor() -> Option<String> {
     None
 }
 
+/// wlroots-based compositors with no type of their own, by process name, which is also the name
+/// they give in XDG_CURRENT_DESKTOP.
+const WLROOTS_COMPOSITORS: &[&str] =
+    &["labwc", "wayfire", "river", "dwl", "cage", "hikari", "phoc"];
+
+/// The wlroots compositor a session's XDG_CURRENT_DESKTOP names, if it names one.
+fn wlroots_from_desktop_name(desktop: &str) -> Option<String> {
+    let lower = desktop.to_lowercase();
+    if let Some(name) = lower
+        .split(':')
+        .find(|part| WLROOTS_COMPOSITORS.contains(part))
+    {
+        return Some(name.to_string());
+    }
+    // Budgie 10.10, the Wayland one, runs on labwc.
+    lower.contains("budgie").then(|| "labwc".to_string())
+}
+
 /// Detect wlroots-based compositor from running processes
 fn detect_wlroots_compositor() -> Option<String> {
-    // Common wlroots-based compositors
-    const WLROOTS_COMPOSITORS: &[&str] =
-        &["labwc", "wayfire", "river", "dwl", "cage", "hikari", "phoc"];
-
     for compositor in WLROOTS_COMPOSITORS {
         if is_process_running(compositor) {
             return Some((*compositor).to_string());
@@ -579,6 +651,20 @@ fn infer_globals_from_compositor(compositor: &CompositorType) -> Vec<WaylandGlob
     globals
 }
 
+/// The Wayland globals this process can see, or none when the display can't be reached.
+///
+/// Inside a Flatpak that is what the compositor lets the sandbox see: a compositor that honours
+/// Flatpak's Wayland security context (Flatpak 1.16 and later) hides its privileged protocols
+/// from it, and an older Flatpak passes no security context, so nothing is hidden. Measured on
+/// 2026-11-20: Hyprland showed the Flatpak 40 of its 73 globals with Flatpak 1.18.4, while Sway
+/// showed it all 47 with Flatpak 1.14.6. Decide from this list, never from the deployment alone.
+pub fn visible_wayland_globals() -> Vec<WaylandGlobal> {
+    enumerate_wayland_globals().unwrap_or_else(|e| {
+        debug!("No Wayland globals to check: {e}");
+        Vec::new()
+    })
+}
+
 /// Enumerate Wayland globals by connecting to the compositor
 ///
 /// With the `wayland` feature: connects to the Wayland display and does a
@@ -586,13 +672,9 @@ fn infer_globals_from_compositor(compositor: &CompositorType) -> Vec<WaylandGlob
 /// Without: falls back to binary-detection heuristics.
 #[cfg(feature = "wayland")]
 fn enumerate_wayland_globals() -> Result<Vec<WaylandGlobal>> {
-    // Flatpak sandbox can't reach the host Wayland socket directly;
-    // Portal-based detection handles that path instead.
-    if crate::config::is_flatpak() {
-        debug!("Flatpak: skipping direct Wayland global enumeration");
-        return Ok(Vec::new());
-    }
-
+    // The Flatpak has the compositor's socket (--socket=wayland), so this works there too; a
+    // compositor that honours Flatpak's security context lists fewer globals to it, which is
+    // what the sandboxed server can actually use.
     use wayland_client::{
         Connection, Dispatch, QueueHandle,
         globals::{GlobalListContents, registry_queue_init},
@@ -671,20 +753,19 @@ fn try_wayland_info() -> Option<Vec<WaylandGlobal>> {
     // wayland-info output format: "interface: 'name', version: N, name: M"
     for line in stdout.lines() {
         let line = line.trim();
-        if let Some(rest) = line.strip_prefix("interface: '") {
-            if let Some(iface_end) = rest.find('\'') {
-                let interface = &rest[..iface_end];
-                if let Some(ver_start) = rest.find("version: ") {
-                    let ver_str = &rest[ver_start + 9..];
-                    let ver_end = ver_str.find(',').unwrap_or(ver_str.len());
-                    if let Ok(version) = ver_str[..ver_end].trim().parse::<u32>() {
-                        globals.push(WaylandGlobal {
-                            interface: interface.to_string(),
-                            version,
-                            name: 0,
-                        });
-                    }
-                }
+        if let Some(rest) = line.strip_prefix("interface: '")
+            && let Some(iface_end) = rest.find('\'')
+            && let Some(ver_start) = rest.find("version: ")
+        {
+            let interface = &rest[..iface_end];
+            let ver_str = &rest[ver_start + 9..];
+            let ver_end = ver_str.find(',').unwrap_or(ver_str.len());
+            if let Ok(version) = ver_str[..ver_end].trim().parse::<u32>() {
+                globals.push(WaylandGlobal {
+                    interface: interface.to_string(),
+                    version,
+                    name: 0,
+                });
             }
         }
     }
@@ -710,6 +791,55 @@ mod tests {
     }
 
     #[test]
+    fn the_wlroots_family_is_named_by_the_desktop_variable() {
+        assert_eq!(wlroots_from_desktop_name("Budgie"), Some("labwc".into()));
+        assert_eq!(
+            wlroots_from_desktop_name("Budgie:GNOME"),
+            Some("labwc".into())
+        );
+        assert_eq!(
+            wlroots_from_desktop_name("labwc:wlroots"),
+            Some("labwc".into())
+        );
+        assert_eq!(wlroots_from_desktop_name("Wayfire"), Some("wayfire".into()));
+        assert_eq!(wlroots_from_desktop_name("river"), Some("river".into()));
+        assert_eq!(wlroots_from_desktop_name("GNOME"), None);
+        assert_eq!(wlroots_from_desktop_name("ubuntu:GNOME"), None);
+    }
+
+    #[test]
+    fn test_identify_from_globals() {
+        let globals = |names: &[&str]| -> Vec<WaylandGlobal> {
+            names
+                .iter()
+                .map(|n| WaylandGlobal {
+                    interface: (*n).to_string(),
+                    version: 1,
+                    name: 0,
+                })
+                .collect()
+        };
+        assert_eq!(
+            identify_from_globals(&globals(&["wl_compositor", "gtk_shell1"])),
+            Some(CompositorType::Gnome { version: None })
+        );
+        assert_eq!(
+            identify_from_globals(&globals(&["org_kde_plasma_shell"])),
+            Some(CompositorType::Kde { version: None })
+        );
+        // Sway also offers KDE's server decoration global, which mustn't make it KDE.
+        assert!(matches!(
+            identify_from_globals(&globals(&[
+                "org_kde_kwin_server_decoration_manager",
+                "zwlr_layer_shell_v1",
+                "zwlr_screencopy_manager_v1"
+            ])),
+            Some(CompositorType::Wlroots { .. })
+        ));
+        assert_eq!(identify_from_globals(&globals(&["wl_compositor"])), None);
+    }
+
+    #[test]
     fn test_compositor_type_display() {
         let gnome = CompositorType::Gnome {
             version: Some("46.0".to_string()),
@@ -721,10 +851,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs a running Wayland compositor, so it fails in a build sandbox (GitHub issue #80)"]
     fn test_enumerate_wayland_globals() {
-        // Should not panic, even if tools aren't available
         let globals = enumerate_wayland_globals().unwrap_or_default();
-        // We always add some standard protocols
         assert!(!globals.is_empty());
     }
 }

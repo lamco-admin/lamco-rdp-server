@@ -1,0 +1,13 @@
+#%PAM-1.0
+# PAM configuration for lamco-rdp-server on openSUSE (Tumbleweed, Leap 16)
+#
+# Installed to the PAM vendor directory, /usr/lib/pam.d/lamco-rdp-server;
+# an admin copy in /etc/pam.d takes precedence. openSUSE has no system-auth
+# (the Fedora stack would fail every login); pam-config maintains the
+# common-* stacks, which is what sshd and login include.
+# The server opens no PAM session and changes no passwords, so only the
+# auth and account stacks are used.
+auth      requisite  pam_nologin.so
+auth      include    common-auth
+account   requisite  pam_nologin.so
+account   include    common-account

@@ -39,8 +39,9 @@ fn auth_method_help_text(state: &AppState) -> &'static str {
         if caps.available_auth_methods.contains(&"pam".to_string()) {
             "PAM = system authentication, None = no password required"
         } else {
-            // PAM unavailable (likely Flatpak)
-            "PAM unavailable in this deployment. None = no password required"
+            // PAM unavailable (likely Flatpak); the server refuses to start with it
+            "PAM is unavailable here and the server will not start with it. \
+             None = no password required"
         }
     } else {
         // Capabilities not yet detected
@@ -107,21 +108,15 @@ pub fn view_security_tab(state: &AppState) -> Element<'_, Message> {
             "Security Mode:",
             150.0,
             pick_list(
-                vec!["Auto", "TLS", "Hybrid (NLA)"],
-                Some(match state.config.security.security_mode.as_str() {
-                    "hybrid" => "Hybrid (NLA)",
-                    "tls" => "TLS",
-                    _ => "Auto",
-                }),
-                |s: &str| Message::SecurityModeChanged(match s {
-                    "Hybrid (NLA)" => "hybrid".to_string(),
-                    "TLS" => "tls".to_string(),
-                    _ => "auto".to_string(),
-                }),
+                security_mode_choices(&state.config.security.security_mode),
+                Some(security_mode_label(&state.config.security.security_mode)),
+                |label: String| Message::SecurityModeChanged(security_mode_value(&label)),
             )
-            .width(Length::Fixed(150.0))
+            .width(Length::Fixed(220.0))
             .into(),
-            "Auto: Hybrid when credentials available, TLS otherwise. Hybrid provides NLA/CredSSP.",
+            "Auto: Hybrid when credentials are available, TLS otherwise. Hybrid provides NLA \
+             (CredSSP). Standard RDP has no TLS, so sign-in and the screen travel unprotected. \
+             Hyper-V Enhanced Session needs it, and it's safe only over vsock or loopback.",
         ),
         space().height(16.0),
         // Authentication Method
@@ -145,6 +140,9 @@ pub fn view_security_tab(state: &AppState) -> Element<'_, Message> {
             "Recommended for security, may block older clients",
             Message::SecurityRequireTls13Toggled,
         ),
+        space().height(20.0),
+        view_nla(state),
+        secret_portal_row(state, in_flatpak),
     ]
     .spacing(4)
     .padding(20);
@@ -221,4 +219,168 @@ fn view_cert_gen_dialog(cert_state: &crate::gui::state::CertGenState) -> Element
     .max_width(500.0)
     .style(theme::section_container_style)
     .into()
+}
+
+/// The security modes the server accepts, as the list shows them, by config value.
+const SECURITY_MODES: &[(&str, &str)] = &[
+    ("auto", "Auto"),
+    ("tls", "TLS"),
+    ("hybrid", "Hybrid (NLA)"),
+    ("rdp", "Standard RDP (no TLS)"),
+];
+
+fn security_mode_label(value: &str) -> String {
+    // "none" is the server's other spelling of "rdp".
+    let value = if value == "none" { "rdp" } else { value };
+    SECURITY_MODES
+        .iter()
+        .find(|(v, _)| *v == value)
+        .map_or_else(|| value.to_string(), |(_, label)| (*label).to_string())
+}
+
+/// The list, with a value the GUI doesn't know shown as itself rather than as one it does.
+fn security_mode_choices(current: &str) -> Vec<String> {
+    let mut choices: Vec<String> = SECURITY_MODES
+        .iter()
+        .map(|(_, l)| (*l).to_string())
+        .collect();
+    let shown = security_mode_label(current);
+    if !choices.contains(&shown) {
+        choices.push(shown);
+    }
+    choices
+}
+
+fn security_mode_value(label: &str) -> String {
+    SECURITY_MODES
+        .iter()
+        .find(|(_, l)| *l == label)
+        .map_or_else(|| label.to_string(), |(v, _)| (*v).to_string())
+}
+
+/// NLA sign-in: the account clients sign in with and its password, which goes to the secret
+/// store and never into the config file.
+fn view_nla(state: &AppState) -> Element<'_, Message> {
+    let username = state
+        .config
+        .security
+        .credssp_credentials
+        .as_ref()
+        .map_or("", |c| c.username.as_str());
+    let status = match &state.nla_password_stored {
+        None => "Checking the secret store...".to_string(),
+        Some(Ok(true)) => "A password is stored.".to_string(),
+        Some(Ok(false)) => {
+            "No password is stored: NLA sign-in can't succeed until one is.".to_string()
+        }
+        Some(Err(e)) => format!("The secret store can't be read: {e}"),
+    };
+    column![
+        widgets::subsection_header("NLA Sign-In"),
+        text(
+            "With NLA (Security Mode Hybrid, or Auto with a username) clients sign in with this \
+             account before they see anything. Flatpak and Snap use it by default, since PAM \
+             isn't available there."
+        )
+        .size(12)
+        .style(|_theme| text::Style {
+            color: Some(theme::colors::TEXT_MUTED),
+        }),
+        space().height(8.0),
+        widgets::labeled_row_with_help(
+            "NLA Username:",
+            150.0,
+            text_input("username", username)
+                .on_input(Message::SecurityNlaUsernameChanged)
+                .width(Length::Fixed(220.0))
+                .style(theme::text_input_style)
+                .into(),
+            "Empty turns NLA credentials off",
+        ),
+        space().height(8.0),
+        widgets::labeled_row(
+            "NLA Password:",
+            150.0,
+            row![
+                text_input("new password", &state.nla_password_input)
+                    .secure(true)
+                    .on_input(Message::SecurityNlaPasswordInput)
+                    .on_submit(Message::SecurityNlaPasswordStore)
+                    .width(Length::Fixed(220.0))
+                    .style(theme::text_input_style),
+                button(text("Store"))
+                    .on_press_maybe(
+                        (!state.nla_password_input.is_empty())
+                            .then_some(Message::SecurityNlaPasswordStore)
+                    )
+                    .padding([6, 12])
+                    .style(theme::secondary_button_style),
+                button(text("Clear"))
+                    .on_press(Message::SecurityNlaPasswordClear)
+                    .padding([6, 12])
+                    .style(theme::secondary_button_style),
+            ]
+            .spacing(8)
+            .into(),
+        ),
+        text(status).size(12).style(|_theme| text::Style {
+            color: Some(theme::colors::TEXT_MUTED),
+        }),
+    ]
+    .spacing(4)
+    .into()
+}
+
+const SECRET_PORTAL_MODES: &[&str] = &["auto", "always", "never"];
+
+/// How the Flatpak uses the Secret portal for its restore-token key. Only the Flatpak has it.
+fn secret_portal_row(state: &AppState, in_flatpak: bool) -> Element<'_, Message> {
+    if !in_flatpak {
+        return space().height(0.0).into();
+    }
+    use crate::config::SecretPortalMode;
+    let current = match state.config.security.secret_portal {
+        SecretPortalMode::Auto => "auto",
+        SecretPortalMode::Always => "always",
+        SecretPortalMode::Never => "never",
+    };
+    column![
+        space().height(16.0),
+        widgets::labeled_row_with_help(
+            "Secret Portal:",
+            150.0,
+            pick_list(SECRET_PORTAL_MODES.to_vec(), Some(current), |s| {
+                Message::SecuritySecretPortalChanged(match s {
+                    "always" => SecretPortalMode::Always,
+                    "never" => SecretPortalMode::Never,
+                    _ => SecretPortalMode::Auto,
+                })
+            })
+            .width(Length::Fixed(150.0))
+            .into(),
+            "Where the screen-sharing permission's key comes from. Auto asks the keyring and \
+             waits up to 5 s; always waits for it to be unlocked; never uses a key bound to this \
+             machine and shows no unlock dialog",
+        ),
+    ]
+    .into()
+}
+
+#[cfg(test)]
+mod security_mode_tests {
+    use super::*;
+
+    #[test]
+    fn every_mode_the_server_accepts_has_a_choice_and_round_trips() {
+        for value in ["auto", "tls", "hybrid", "rdp"] {
+            assert_eq!(security_mode_value(&security_mode_label(value)), value);
+        }
+        assert_eq!(security_mode_label("none"), "Standard RDP (no TLS)");
+    }
+
+    #[test]
+    fn an_unknown_mode_is_shown_as_itself() {
+        assert!(security_mode_choices("negotiate").contains(&"negotiate".to_string()));
+        assert_eq!(security_mode_label("negotiate"), "negotiate");
+    }
 }

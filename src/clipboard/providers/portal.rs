@@ -16,7 +16,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::clipboard::{
     error::{ClipboardError, Result},
-    provider::{ClipboardProvider, ClipboardProviderEvent},
+    provider::{ClipboardProvider, ClipboardProviderEvent, OwnerChangeOrigin},
 };
 
 /// Portal clipboard provider.
@@ -47,8 +47,6 @@ pub struct PortalClipboardProvider {
     task_handles: tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Recently written content hashes (loop suppression for D-Bus bridge)
     recently_written_hashes: Arc<RwLock<std::collections::HashMap<String, std::time::Instant>>>,
-    /// Rate limit interval for D-Bus bridge events
-    rate_limit_ms: u64,
 }
 
 impl PortalClipboardProvider {
@@ -57,14 +55,12 @@ impl PortalClipboardProvider {
     /// `portal`: Portal clipboard manager (may be None if Portal v1 without clipboard)
     /// `session`: Portal RemoteDesktop session
     /// `session_valid`: Shared validity flag from the Portal session handle
-    /// `rate_limit_ms`: Minimum interval between forwarded D-Bus events
     pub async fn new(
         portal: Arc<crate::portal::PortalClipboardManager>,
         session: Arc<
             RwLock<ashpd::desktop::Session<ashpd::desktop::remote_desktop::RemoteDesktop>>,
         >,
         session_valid: Arc<AtomicBool>,
-        rate_limit_ms: u64,
     ) -> Self {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (shutdown_broadcast, _) = tokio::sync::broadcast::channel(16);
@@ -79,7 +75,6 @@ impl PortalClipboardProvider {
             shutdown_broadcast,
             task_handles: tokio::sync::Mutex::new(Vec::new()),
             recently_written_hashes: Arc::new(RwLock::new(std::collections::HashMap::new())),
-            rate_limit_ms,
         };
 
         provider.start_listeners().await;
@@ -107,14 +102,17 @@ impl PortalClipboardProvider {
                 let mut shutdown_rx = self.shutdown_broadcast.subscribe();
 
                 let handle = tokio::spawn(async move {
-                    // Track last forwarded time per MIME type to suppress compositor
-                    // retries. The compositor sends SelectionTransfer every ~500ms with
-                    // incrementing serials for the same MIME when a paste is held open.
-                    // A 2s cooldown per MIME prevents flooding the RDP client with
-                    // redundant requests while still allowing new MIME types through.
-                    let mut last_forwarded: std::collections::HashMap<String, std::time::Instant> =
-                        std::collections::HashMap::new();
-
+                    // Every SelectionTransfer is forwarded: each serial is a reader waiting
+                    // for an answer, and one never answered gets nothing. Repeats for the
+                    // same MIME don't reach the RDP client again: the orchestrator serves
+                    // them from its transfer cache (cleared on each new client format list)
+                    // or defers them behind the request already in flight.
+                    //
+                    // This used to drop a repeat for the same MIME within 2 s. On GNOME,
+                    // Mutter's clipboard manager reads the text, HTML and image formats the
+                    // moment the server takes ownership, so the user's real paste, a moment
+                    // later, was the repeat and was dropped unanswered: client to Linux
+                    // pastes came out empty (bug 87).
                     loop {
                         let transfer_event = tokio::select! {
                             Some(event) = transfer_rx.recv() => event,
@@ -123,21 +121,6 @@ impl PortalClipboardProvider {
                                 break;
                             }
                         };
-
-                        let now = std::time::Instant::now();
-
-                        if let Some(last) = last_forwarded.get(&transfer_event.mime_type)
-                            && now.duration_since(*last).as_millis() < 2000
-                        {
-                            debug!(
-                                "Suppressing repeat SelectionTransfer for {} (serial {}, {}ms since last)",
-                                transfer_event.mime_type,
-                                transfer_event.serial,
-                                now.duration_since(*last).as_millis(),
-                            );
-                            continue;
-                        }
-                        last_forwarded.insert(transfer_event.mime_type.clone(), now);
 
                         info!(
                             "SelectionTransfer: {} (serial {})",
@@ -185,14 +168,18 @@ impl PortalClipboardProvider {
                             }
                         };
 
-                        // Portal already filtered echoes (session_is_owner=true)
-                        // so these are always external clipboard changes
+                        // lamco-portal drops every change the portal marks
+                        // session_is_owner, our own SetSelection coming back, so these are
+                        // always someone else's copy. ConfirmedForeign lets them through the
+                        // echo window, as Mutter's provider does on the same signal. As
+                        // Authoritative they were blocked for 2 s after each remote copy, so a
+                        // local copy made then never reached the client (bug 87).
                         debug!("SelectionOwnerChanged: {} MIME types", mime_types.len());
 
                         if event_tx
                             .send(ClipboardProviderEvent::SelectionChanged {
                                 mime_types,
-                                force: true,
+                                origin: OwnerChangeOrigin::ConfirmedForeign,
                             })
                             .is_err()
                         {
@@ -229,7 +216,6 @@ impl PortalClipboardProvider {
         let mut dbus_rx = bridge.subscribe();
         let event_tx = self.event_tx.clone();
         let recently_written_hashes = Arc::clone(&self.recently_written_hashes);
-        let rate_limit_ms = self.rate_limit_ms;
         let mut shutdown_rx = self.shutdown_broadcast.subscribe();
 
         // Hash cleanup task
@@ -267,17 +253,12 @@ impl PortalClipboardProvider {
         // Keep the bridge alive by moving it into the task
         let forwarder_handle = tokio::spawn(async move {
             let _bridge = bridge; // prevent drop
-            let mut last_forward_time: Option<std::time::Instant> = None;
 
             loop {
                 tokio::select! {
                     Ok(dbus_event) = dbus_rx.recv() => {
-                        // Rate limiting
-                        if rate_limit_ms > 0
-                            && let Some(last_time) = last_forward_time
-                                && last_time.elapsed().as_millis() < rate_limit_ms as u128 {
-                                    continue;
-                                }
+                        // clipboard.rate_limit_ms is applied to every provider's changes in
+                        // the orchestrator, which coalesces rather than drops them.
 
                         // Loop suppression: skip events matching data we recently wrote
                         {
@@ -291,13 +272,11 @@ impl PortalClipboardProvider {
                             }
                         }
 
-                        last_forward_time = Some(std::time::Instant::now());
-
                         // D-Bus extension signals are authoritative
                         if event_tx
                             .send(ClipboardProviderEvent::SelectionChanged {
                                 mime_types: dbus_event.mime_types,
-                                force: true,
+                                origin: OwnerChangeOrigin::Authoritative,
                             })
                             .is_err()
                         {

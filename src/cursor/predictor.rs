@@ -341,7 +341,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(clippy::float_cmp, reason = "comparing against known default literal")]
     fn test_default_config() {
         let config = PredictorConfig::default();
         assert_eq!(config.history_size, 8);

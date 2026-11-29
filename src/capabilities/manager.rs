@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 use chrono::Utc;
 use thiserror::Error;
 use tokio::sync::RwLock;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::capabilities::{
     probes::{DisplayProbe, EncodingProbe, InputProbe, NetworkProbe, RenderingProbe, StorageProbe},
@@ -112,6 +112,7 @@ impl Capabilities {
             Self::collect_degradations(&display, &encoding, &input, &storage, &rendering);
         let blocking_issues =
             Self::collect_blocking_issues(&display, &encoding, &input, &rendering);
+        Self::log_degradations(&degradations);
 
         let state = SystemCapabilities {
             probed_at: Utc::now(),
@@ -166,6 +167,7 @@ impl Capabilities {
             &self.state.storage,
             &self.state.rendering,
         );
+        Self::log_degradations(&self.state.degradations);
         self.state.blocking_issues = Self::collect_blocking_issues(
             &self.state.display,
             &self.state.encoding,
@@ -187,6 +189,41 @@ impl Capabilities {
             can_serve_rdp: display.service_level.is_operational()
                 && encoding.service_level.is_operational(),
             can_render_gui: rendering.service_level.is_operational(),
+        }
+    }
+
+    /// Log each degradation's own detail (subsystem, reason, fallback), not just
+    /// the aggregate count the startup banner shows.
+    ///
+    /// `Degradation` carries everything needed to explain and act on a reduced
+    /// capability, but nothing previously logged that detail anywhere -- a
+    /// degradation could be computed correctly and still be invisible outside
+    /// an on-demand D-Bus `GetCapabilities` call. That gap cost a full manual
+    /// investigation to even notice an already-correct GPU-mismatch check was
+    /// firing on real hardware; this is the fix, not a new detection mechanism.
+    fn log_degradations(degradations: &[Degradation]) {
+        for d in degradations {
+            match d.user_impact {
+                // A machine without a GPU, or a VM, is a normal place to run on
+                // software encoding: it is worth saying, but it is not a fault.
+                // Only a loss the user can't work around is a warning.
+                UserImpact::Major => warn!(
+                    subsystem = %d.subsystem,
+                    feature = %d.feature,
+                    reason = %d.reason,
+                    fallback = %d.fallback,
+                    impact = ?d.user_impact,
+                    "Capability degraded"
+                ),
+                UserImpact::Moderate | UserImpact::Minor | UserImpact::Minimal => info!(
+                    subsystem = %d.subsystem,
+                    feature = %d.feature,
+                    reason = %d.reason,
+                    fallback = %d.fallback,
+                    impact = ?d.user_impact,
+                    "Capability degraded"
+                ),
+            }
         }
     }
 
@@ -213,9 +250,37 @@ impl Capabilities {
             degradations.push(Degradation {
                 subsystem: Subsystem::Encoding,
                 feature: "Video encoding".into(),
-                reason: "No hardware encoder available".into(),
-                fallback: "Using software encoding (OpenH264)".into(),
+                reason: "No hardware encoder found at start".into(),
+                fallback: "A GPU encoder is still tried when a client connects; software encoding \
+                           (OpenH264) otherwise"
+                    .into(),
                 user_impact: UserImpact::Moderate,
+            });
+        }
+
+        if let Some(backend) = &encoding.selected
+            && let crate::capabilities::probes::EncoderBackendType::VaApi { .. } =
+                &backend.backend_type
+            && let Some(device) = &backend.device
+            && let Some((encoding_gpu, display_gpu)) =
+                crate::capabilities::probes::rendering::encoding_gpu_differs_from_display(device)
+        {
+            degradations.push(Degradation {
+                subsystem: Subsystem::Encoding,
+                feature: "Hardware encoding GPU".into(),
+                reason: format!(
+                    "Hardware encoding is using a different GPU ({}) than the one driving this \
+                     desktop ({})",
+                    encoding_gpu.display(),
+                    display_gpu.display()
+                ),
+                fallback: "Encoding itself is unaffected by this -- VA-API talks to the device \
+                           directly, not through the desktop's graphics stack. But if desktop \
+                           apps become unstable after enabling hardware encoding, this mismatch \
+                           is the likely cause (uneven driver support between video and 3D on \
+                           the encoding GPU), not a lamco-rdp-server defect."
+                    .into(),
+                user_impact: UserImpact::Minor,
             });
         }
 
@@ -247,6 +312,29 @@ impl Capabilities {
                 reason: rendering.fallback_reason.clone().unwrap_or_default(),
                 fallback: "Using software rendering".into(),
                 user_impact: UserImpact::Minor,
+            });
+        }
+
+        // Distinct from the GUI-rendering check above: this is about the
+        // *desktop compositor's own* rendering (Mutter/etc, whatever the RDP
+        // session actually captures), not this server process's GUI. Neither
+        // `glxinfo` nor the GUI-rendering probe says anything about it --
+        // it's a separate process with its own EGL context. A software-
+        // composited desktop stays "healthy" by every existing liveness
+        // check (frames keep flowing, just far more slowly), so without this
+        // it is invisible.
+        if let Some(reason) =
+            crate::capabilities::probes::rendering::compositor_uses_software_rendering()
+        {
+            degradations.push(Degradation {
+                subsystem: Subsystem::Rendering,
+                feature: "Compositor rendering".into(),
+                reason,
+                fallback: "None -- the whole session (not just RDP encoding) runs on \
+                           CPU-bound software compositing until the display gets real \
+                           GPU acceleration"
+                    .into(),
+                user_impact: UserImpact::Moderate,
             });
         }
 

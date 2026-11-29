@@ -32,7 +32,7 @@ const SD_LISTEN_FDS_START: i32 = 3;
 ///
 /// `OwnedFd` enforces single-consumer transfer: once a name is taken via
 /// `take()`, it cannot be taken again.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct ActivatedFds {
     fds: HashMap<String, OwnedFd>,
 }
@@ -244,6 +244,30 @@ impl ActivatedFds {
     pub fn provides_tcp_listener(&self) -> bool {
         self.fds.contains_key("tcp") || self.fds.keys().any(|k| k.starts_with("unknown."))
     }
+
+    /// The address of the fd that becomes the TCP listener (see `provides_tcp_listener`),
+    /// read without consuming it.
+    pub fn tcp_listener_addr(&self) -> Option<std::net::SocketAddr> {
+        let fd = self.fds.get("tcp").or_else(|| {
+            self.fds
+                .iter()
+                .find(|(k, _)| k.starts_with("unknown."))
+                .map(|(_, fd)| fd)
+        })?;
+        socket2::SockRef::from(fd).local_addr().ok()?.as_socket()
+    }
+}
+
+static STARTED_BY_SOCKET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Record that systemd started this process for a client on a socket it holds.
+pub fn note_started_by_socket() {
+    STARTED_BY_SOCKET.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether systemd started this process for a client on a socket it holds.
+pub fn started_by_socket() -> bool {
+    STARTED_BY_SOCKET.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Clear the LISTEN_* env vars so they don't leak into child processes or

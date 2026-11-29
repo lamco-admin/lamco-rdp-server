@@ -16,7 +16,7 @@ use crate::gui::{
 };
 
 const LATENCY_MODES: &[&str] = &["interactive", "balanced", "quality"];
-const DAMAGE_METHODS: &[&str] = &["diff", "pipewire", "hybrid"];
+const DAMAGE_METHODS: &[&str] = &["hybrid", "pipewire", "diff"];
 
 pub fn view_performance_tab(state: &AppState) -> Element<'_, Message> {
     let mut content = column![
@@ -102,7 +102,7 @@ pub fn view_performance_tab(state: &AppState) -> Element<'_, Message> {
                 "0 = Auto-detect CPU cores, or specify 1-16",
             ),
             space().height(12.0),
-            widgets::labeled_row_pending_with_note(
+            widgets::not_used_row(
                 "Network Threads:",
                 150.0,
                 widgets::number_input(
@@ -111,10 +111,10 @@ pub fn view_performance_tab(state: &AppState) -> Element<'_, Message> {
                     80.0,
                     Message::PerformanceNetworkThreadsChanged,
                 ),
-                "Tokio runtime uses default multi-threaded executor",
+                widgets::NOT_USED,
             ),
             space().height(12.0),
-            widgets::labeled_row_pending_with_note(
+            widgets::not_used_row(
                 "Buffer Pool Size:",
                 150.0,
                 widgets::number_input(
@@ -123,14 +123,15 @@ pub fn view_performance_tab(state: &AppState) -> Element<'_, Message> {
                     80.0,
                     Message::PerformanceBufferPoolSizeChanged,
                 ),
-                "Frame buffer pool not yet implemented",
+                widgets::NOT_USED,
             ),
             space().height(12.0),
-            widgets::toggle_pending_with_note(
+            widgets::toggle_with_help(
                 "Enable Zero-Copy Operations",
                 state.config.performance.zero_copy,
+                "Capture takes DMA-BUF buffers where the GPU supports them. Turn it off to force \
+                 memory buffers, for a GPU or driver whose DMA-BUF gives no or broken frames.",
                 Message::PerformanceZeroCopyToggled,
-                "Auto-detected from compositor DMA-BUF support; manual override not yet wired",
             ),
             space().height(20.0),
             // Damage Tracking section
@@ -196,6 +197,14 @@ pub fn view_performance_tab(state: &AppState) -> Element<'_, Message> {
                 "How often to publish performance snapshots",
             ),
             space().height(8.0),
+            widgets::toggle_with_help(
+                "Metrics Endpoint",
+                state.config.monitoring.metrics_endpoint,
+                "Serve Prometheus /metrics and a JSON /health over HTTP. Anyone who can reach the \
+                 address can read them.",
+                Message::MonitoringMetricsEndpointToggled,
+            ),
+            space().height(8.0),
             widgets::labeled_row_with_help(
                 "Metrics Bind Address:",
                 150.0,
@@ -205,7 +214,7 @@ pub fn view_performance_tab(state: &AppState) -> Element<'_, Message> {
                     150.0,
                     Message::MonitoringMetricsBindChanged,
                 ),
-                "Prometheus + /health HTTP endpoint; only active with the metrics-server feature",
+                "Keep it on loopback unless a scraper on another machine needs it",
             ),
         ]
         .spacing(4),
@@ -237,7 +246,7 @@ fn view_damage_tracking_config(state: &AppState) -> Element<'_, Message> {
             .into(),
         ),
         space().height(4.0),
-        text("Diff: CPU pixel comparison | PipeWire: Compositor hints | Hybrid: Both")
+        text("Hybrid: compositor hints, checked against pixel diff | PipeWire: trust hints | Diff: pixel diff only")
             .size(12)
             .style(|_theme| text::Style {
                 color: Some(theme::colors::TEXT_MUTED),
@@ -390,6 +399,13 @@ fn view_adaptive_fps_config(state: &AppState) -> Element<'_, Message> {
             "Dynamically adjust FPS based on screen activity",
             Message::AdaptiveFpsEnabledToggled,
         ),
+        space().height(8.0),
+        widgets::toggle_with_help(
+            "Back Off When Unhealthy",
+            state.config.performance.health_aware_backoff,
+            "Hold the frame rate at Min FPS while the session shows a scanout freeze or frame-ack stall",
+            Message::PerformanceHealthAwareBackoffToggled,
+        ),
         space().height(12.0),
         widgets::labeled_row(
             "Min FPS:",
@@ -522,7 +538,7 @@ fn view_latency_config(state: &AppState) -> Element<'_, Message> {
         // Advanced tuning (optional, could be hidden in expert mode)
         text("Advanced Tuning:").size(13),
         space().height(8.0),
-        widgets::labeled_row(
+        widgets::not_used_row(
             "Interactive Max Delay:",
             170.0,
             row![
@@ -536,9 +552,10 @@ fn view_latency_config(state: &AppState) -> Element<'_, Message> {
             ]
             .align_y(Alignment::Center)
             .into(),
+            widgets::NOT_USED,
         ),
         space().height(4.0),
-        widgets::labeled_row(
+        widgets::not_used_row(
             "Balanced Max Delay:",
             170.0,
             row![
@@ -552,9 +569,10 @@ fn view_latency_config(state: &AppState) -> Element<'_, Message> {
             ]
             .align_y(Alignment::Center)
             .into(),
+            widgets::NOT_USED,
         ),
         space().height(4.0),
-        widgets::labeled_row(
+        widgets::not_used_row(
             "Quality Max Delay:",
             170.0,
             row![
@@ -568,24 +586,27 @@ fn view_latency_config(state: &AppState) -> Element<'_, Message> {
             ]
             .align_y(Alignment::Center)
             .into(),
+            widgets::NOT_USED,
         ),
         space().height(8.0),
-        widgets::labeled_row(
+        widgets::not_used_row(
             "Balanced Threshold:",
             170.0,
             widgets::float_slider(
                 latency_config.balanced_damage_threshold,
                 Message::LatencyBalancedThresholdChanged,
             ),
+            widgets::NOT_USED,
         ),
         space().height(4.0),
-        widgets::labeled_row(
+        widgets::not_used_row(
             "Quality Threshold:",
             170.0,
             widgets::float_slider(
                 latency_config.quality_damage_threshold,
                 Message::LatencyQualityThresholdChanged,
             ),
+            widgets::NOT_USED,
         ),
     ]
     .padding([0, 16])

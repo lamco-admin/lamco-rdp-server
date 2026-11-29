@@ -9,6 +9,21 @@ use tokio::sync::mpsc;
 
 use crate::clipboard::error::Result;
 
+/// How much a clipboard owner change can be trusted to come from someone else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerChangeOrigin {
+    /// May be the compositor echoing our own selection back (portal
+    /// SelectionOwnerChanged); blocked while the remote owns the clipboard.
+    MaybeEcho,
+    /// A direct signal from the clipboard itself (D-Bus extension,
+    /// data-control). Still subject to the echo window.
+    Authoritative,
+    /// The provider has already ruled out our own selection (Mutter reports
+    /// session-is-owner on its echoes; portal-generic's data-control withholds
+    /// them), so this is a real local copy even inside the echo window.
+    ConfirmedForeign,
+}
+
 /// Events from a clipboard provider backend.
 ///
 /// All providers translate their native signals into this common event type
@@ -18,11 +33,9 @@ pub enum ClipboardProviderEvent {
     /// System clipboard ownership changed.
     ///
     /// `mime_types`: MIME types available from the new owner.
-    /// `force`: true = authoritative source (D-Bus extension, data-control signal),
-    ///          false = potentially echoed (Portal SelectionOwnerChanged)
     SelectionChanged {
         mime_types: Vec<String>,
-        force: bool,
+        origin: OwnerChangeOrigin,
     },
 
     /// System requests data for a MIME type (delayed rendering / SelectionTransfer).
@@ -81,16 +94,6 @@ pub trait ClipboardProvider: Send + Sync {
         success: bool,
     ) -> Result<()>;
 
-    /// Provide data for a previously announced MIME type.
-    ///
-    /// Updates the clipboard backend's source data cache so the compositor
-    /// can serve it on the next paste. Used by backends where the Wayland
-    /// `send` event requires data synchronously (data-control). Portal
-    /// backends use delayed rendering and ignore this.
-    async fn provide_data(&self, _mime_type: &str, _data: Vec<u8>) -> Result<()> {
-        Ok(()) // Default: no-op (Portal uses SelectionTransfer)
-    }
-
     /// A remote RDP client reached the Ready state (sent its first Format List).
     ///
     /// Most backends need nothing here: presenting the current local selection
@@ -109,12 +112,15 @@ pub trait ClipboardProvider: Send + Sync {
         Ok(())
     }
 
-    /// Whether this provider needs data before the compositor requests it.
+    /// Whether each transfer request this provider emits is needed in its own
+    /// right.
     ///
-    /// Returns `true` for data-control (Wayland `send` is synchronous),
-    /// `false` for Portal D-Bus (supports delayed rendering via
-    /// `SelectionTransfer`).
-    fn requires_upfront_data(&self) -> bool {
+    /// A Portal paste asks for several MIME types as alternatives, so once one
+    /// is answered the rest are cancelled. A data-control source gets one
+    /// request per paste (Klipper reading the text, an app pasting the HTML),
+    /// so it returns `true` and delivering one format leaves the others
+    /// outstanding.
+    fn wants_every_offered_format(&self) -> bool {
         false
     }
 
@@ -139,7 +145,7 @@ mod tests {
     fn test_provider_event_debug() {
         let event = ClipboardProviderEvent::SelectionChanged {
             mime_types: vec!["text/plain".to_string()],
-            force: true,
+            origin: OwnerChangeOrigin::Authoritative,
         };
         assert!(format!("{event:?}").contains("SelectionChanged"));
 

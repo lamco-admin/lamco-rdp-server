@@ -9,7 +9,7 @@ use std::{collections::HashMap, sync::Arc};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
-use zbus::zvariant::{OwnedObjectPath, Value};
+use zbus::{OwnedObjectPath, Variant};
 
 /// How to record a monitor on GNOME.
 ///
@@ -17,15 +17,17 @@ use zbus::zvariant::{OwnedObjectPath, Value};
 /// entirely when a fullscreen surface takes the display plane
 /// (GNOME/mutter#3903). Its area source re-paints the stage into its own
 /// framebuffer and is unaffected. The cost of an area stream is that its
-/// rectangle and scale are fixed at creation.
+/// rectangle and scale are fixed at creation. Mutter 50.5 and 51 fix the
+/// monitor source (mutter!5276).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RecordMode {
-    /// Prefer an area stream while the compositor still has the bug.
+    /// Record the monitor where Mutter has the fix and an area where it does
+    /// not; see [`RecordMode::resolve`].
     #[default]
     Auto,
     /// Always record an area.
     Area,
-    /// Always record the monitor, accepting the freeze.
+    /// Always record the monitor, accepting the freeze on an unfixed Mutter.
     Monitor,
 }
 
@@ -41,21 +43,52 @@ impl RecordMode {
         }
     }
 
+    /// Settle `Auto` against the running GNOME Shell version.
+    ///
+    /// mutter!5276 fixes GNOME/mutter#3903 in the monitor source, and a monitor
+    /// stream follows resolution and layout changes without the rebuild an area
+    /// needs, so `Auto` records the monitor where Mutter carries the fix and an
+    /// area elsewhere. The version is a floor, not proof: a distro can carry
+    /// the backport under an older number, which `monitor` covers explicitly.
+    #[must_use]
+    pub fn resolve(self, gnome_version: Option<&str>) -> Self {
+        match self {
+            Self::Auto if gnome_version.is_some_and(has_scanout_fix) => Self::Monitor,
+            Self::Auto => Self::Area,
+            explicit => explicit,
+        }
+    }
+
     /// Whether this mode should resolve a stage area and record that.
     ///
-    /// `Auto` prefers an area, because every released Mutter still carries
-    /// GNOME/mutter#3903 and a monitor stream freezes for the length of any
-    /// fullscreen video. The caller narrows this further: an area stands in
-    /// for a single monitor, so the multi-monitor case falls back on its own,
-    /// as does a compositor that will not tell us the rectangle.
-    ///
-    /// When mutter!5276 ships, `Auto` should consult the compositor version
-    /// and prefer the monitor stream again on versions that carry it, since a
-    /// monitor stream follows resolution and layout changes without the
-    /// rebuild an area needs.
+    /// The caller narrows this further: an area stands in for a single
+    /// monitor, so the multi-monitor case falls back on its own, as does a
+    /// compositor that will not tell us the rectangle. An unresolved `Auto`
+    /// errs toward the area, which cannot freeze.
     #[must_use]
     pub fn prefers_area(self) -> bool {
         matches!(self, Self::Auto | Self::Area)
+    }
+}
+
+/// Whether this GNOME Shell (and so Mutter) version carries mutter!5276.
+///
+/// Checked against each release's NEWS and `before_stage_painted`: the fix is
+/// in 49.8, 50.5, 51.rc and 51.0, and absent from 49.7, 50.4, 51.alpha and
+/// 51.beta. Anything unrecognised gets the area, which is the safe answer.
+fn has_scanout_fix(version: &str) -> bool {
+    let mut parts = version.trim().split('.');
+    let Some(Ok(major)) = parts.next().map(str::parse::<u32>) else {
+        return false;
+    };
+    let minor = parts.next().unwrap_or("");
+    match (major, minor.parse::<u32>().ok()) {
+        (52.., _) => true,
+        (51, Some(_)) => true,
+        (51, None) => minor == "rc",
+        (50, Some(minor)) => minor >= 5,
+        (49, Some(minor)) => minor >= 8,
+        _ => false,
     }
 }
 
@@ -186,6 +219,19 @@ impl MutterSession {
         Ok(Self { connection })
     }
 
+    /// A manager on a connection the caller already holds, for the session that replaces an
+    /// earlier one.
+    ///
+    /// Mutter ties a session to the connection that created it. Only that connection may stop
+    /// it, and since Mutter 51 only that connection is sent its clipboard signals
+    /// (`SelectionOwnerChanged`, `SelectionTransfer`), which earlier versions broadcast. The
+    /// clipboard listeners live on the connection the first session was made on, so every later
+    /// session has to be made on it too: on a connection of its own, a session's clipboard
+    /// calls still succeed while none of its signals arrive (GNOME 51, 2026-11-26).
+    pub(crate) fn on_connection(connection: zbus::Connection) -> Self {
+        Self { connection }
+    }
+
     /// Create a complete Mutter session (ScreenCast + RemoteDesktop)
     ///
     /// Session linkage order is critical: RemoteDesktop must be created first,
@@ -204,6 +250,7 @@ impl MutterSession {
         monitor_connector: Option<&str>,
         record_mode: RecordMode,
         virtual_is_platform: bool,
+        cursor_mode: crate::session::strategy::CursorMode,
     ) -> Result<MutterSessionHandle> {
         info!("Creating Mutter session (RemoteDesktop first, then linked ScreenCast)");
 
@@ -237,7 +284,7 @@ impl MutterSession {
         let mut sc_properties = HashMap::new();
         sc_properties.insert(
             "remote-desktop-session-id".to_string(),
-            Value::new(rd_session_id),
+            Variant::new(rd_session_id),
         );
 
         let screencast_session_path = screencast_proxy
@@ -261,9 +308,12 @@ impl MutterSession {
         // re-established session has to recreate the same thing.
         let mut capture_source = CaptureSource::Virtual;
         let stream_path = if let Some(connector) = monitor_connector {
-            // Cursor mode: 2 = metadata (separate from video)
+            // Cursor mode as the settings ask: 0 hidden, 1 embedded, 2 metadata
             let mut properties = HashMap::new();
-            properties.insert("cursor-mode".to_string(), Value::new(2u32));
+            properties.insert(
+                "cursor-mode".to_string(),
+                Variant::new(cursor_mode.mutter_cursor_mode()),
+            );
 
             // An area stream keeps producing frames while a fullscreen surface
             // is in direct scanout, where a monitor stream stops dead
@@ -337,7 +387,10 @@ impl MutterSession {
             info!("Recording virtual monitor (headless mode)");
 
             let mut properties = HashMap::new();
-            properties.insert("cursor-mode".to_string(), Value::new(2u32));
+            properties.insert(
+                "cursor-mode".to_string(),
+                Variant::new(cursor_mode.mutter_cursor_mode()),
+            );
 
             // Mutter documents is-platform as meaning the output is not treated
             // as a shared screen but "as if it was a real monitor", which is
@@ -347,7 +400,7 @@ impl MutterSession {
             // build predating the property ignores it rather than failing.
             if virtual_is_platform {
                 info!("Marking the virtual monitor as part of the platform (is-platform)");
-                properties.insert("is-platform".to_string(), Value::new(true));
+                properties.insert("is-platform".to_string(), Variant::new(true));
             }
 
             session_proxy
@@ -411,10 +464,26 @@ impl MutterSession {
             .area()
             .map_or((1920, 1080), |area| (area.width, area.height));
 
+        // Mutter reports a monitor's size and an area in logical pixels, and streams
+        // physical ones. Everything downstream of here means the stream's pixels:
+        // the desktop the client is told of and the bounds input is clamped to, which
+        // otherwise leave the far part of a scaled screen out of the pointer's reach.
+        let scale = match capture_source.connector() {
+            Some(connector) => crate::mutter::lone_monitor_scale(&self.connection, connector)
+                .await
+                .unwrap_or_else(|e| {
+                    warn!("Could not read the monitor's scale ({e:#}); assuming 1");
+                    None
+                })
+                .unwrap_or(1.0),
+            None => 1.0,
+        };
+        let to_pixels = |logical: i32| (f64::from(logical) * scale).round() as u32;
+
         let stream_info = MutterStreamInfo {
             node_id,
-            width: reported(params.width).unwrap_or(fallback_w) as u32,
-            height: reported(params.height).unwrap_or(fallback_h) as u32,
+            width: to_pixels(reported(params.width).unwrap_or(fallback_w)),
+            height: to_pixels(reported(params.height).unwrap_or(fallback_h)),
             position_x: params
                 .position_x
                 .unwrap_or_else(|| capture_source.area().map_or(0, |area| area.x)),
@@ -533,6 +602,38 @@ impl Drop for MutterSessionHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_records_the_monitor_only_where_mutter_has_the_scanout_fix() {
+        for fixed in [
+            "49.8", "49.9", "50.5", "50.6", "51.rc", "51.0", "51.2", "52.alpha", "53.1",
+        ] {
+            assert_eq!(
+                RecordMode::Auto.resolve(Some(fixed)),
+                RecordMode::Monitor,
+                "{fixed}"
+            );
+        }
+        for unfixed in [
+            "50.4", "50.0", "49.7", "49.3", "46.0", "51.alpha", "51.beta", "50", "garbage", "",
+        ] {
+            assert_eq!(
+                RecordMode::Auto.resolve(Some(unfixed)),
+                RecordMode::Area,
+                "{unfixed}"
+            );
+        }
+        assert_eq!(RecordMode::Auto.resolve(None), RecordMode::Area);
+    }
+
+    #[test]
+    fn explicit_record_modes_ignore_the_version() {
+        assert_eq!(RecordMode::Area.resolve(Some("51.0")), RecordMode::Area);
+        assert_eq!(
+            RecordMode::Monitor.resolve(Some("46.0")),
+            RecordMode::Monitor
+        );
+    }
 
     #[tokio::test]
     #[ignore = "Requires GNOME with Mutter running"]

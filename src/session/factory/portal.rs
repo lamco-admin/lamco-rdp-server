@@ -44,9 +44,16 @@ pub struct PortalSessionFactory {
         reason = "configurable retry limit for portal session creation"
     )]
     max_retries: u32,
+
+    /// How the capture carries the pointer.
+    capture_cursor: crate::session::strategy::CursorMode,
 }
 
 impl PortalSessionFactory {
+    /// How the capture carries the pointer (`CursorMode::from_settings`).
+    pub fn set_capture_cursor(&mut self, mode: crate::session::strategy::CursorMode) {
+        self.capture_cursor = mode;
+    }
     pub fn new(registry: Arc<ServiceRegistry>, token_manager: Arc<Tokens>) -> Self {
         let caps = registry.compositor_capabilities();
         let quirks = InitQuirkRegistry::quirks_for(
@@ -69,11 +76,35 @@ impl PortalSessionFactory {
             token_manager,
             quirks,
             max_retries: 2,
+            capture_cursor: crate::session::strategy::CursorMode::Metadata,
         }
     }
 
     fn expects_persistence_rejection(&self) -> bool {
         false // Persistence rejection is handled gracefully in error recovery
+    }
+
+    /// Asks again whenever the dialog goes unanswered. The retry without
+    /// persistence needs this as much as the first attempt: GNOME refuses
+    /// persistence for remote desktop, so a Snap or Flatpak there always ends
+    /// up in the retry, and an unanswered retry failed the server's start.
+    async fn attempt_until_answered(
+        &self,
+        with_persistence: bool,
+    ) -> Result<(
+        lamco_portal::PortalSessionHandle,
+        Option<String>,
+        Arc<PortalManager>,
+        Option<Arc<lamco_portal::ClipboardManager>>,
+    )> {
+        loop {
+            match Box::pin(self.attempt_session(with_persistence)).await {
+                Err(e) if e.is::<crate::session::strategies::libei::UnansweredStart>() => {
+                    warn!("{e}; asking again");
+                }
+                result => return result,
+            }
+        }
     }
 
     /// Attempt to create a session with the given configuration
@@ -103,10 +134,16 @@ impl PortalSessionFactory {
         );
 
         let restore_token = if with_persistence {
-            self.token_manager
-                .load_token("default")
-                .await
-                .context("Failed to load restore token")?
+            // A token that can't be read costs a permission prompt, never the session.
+            match self.token_manager.load_token("default").await {
+                Ok(token) => token,
+                Err(e) => {
+                    warn!(
+                        "Couldn't load the stored restore token ({e:#}); asking for permission again"
+                    );
+                    None
+                }
+            }
         } else {
             None
         };
@@ -124,6 +161,8 @@ impl PortalSessionFactory {
             } else {
                 ashpd::desktop::PersistMode::DoNot
             },
+            // The portal takes the mode as asked; every desktop portal offers all three.
+            cursor_mode: self.capture_cursor.to_portal(),
             ..lamco_portal::PortalConfig::default()
         };
 
@@ -143,9 +182,9 @@ impl PortalSessionFactory {
 
         // CRITICAL: Check service registry FIRST to enforce clipboard availability decisions
         //
-        // The service registry translates compositor quirks (like KdePortalClipboardUnstable)
-        // into service levels. If clipboard is marked Unavailable, we MUST NOT create a
-        // ClipboardManager - doing so would bypass the quirk system entirely.
+        // The service registry sets the clipboard's service level from the portal's
+        // support and the compositor's quirks. If clipboard is marked Unavailable, we
+        // MUST NOT create a ClipboardManager - doing so would bypass that decision.
         let clipboard_enabled = self
             .registry
             .service_level(ServiceId::Clipboard)
@@ -155,38 +194,28 @@ impl PortalSessionFactory {
             info!("Clipboard disabled by service registry - skipping ClipboardManager creation");
         }
 
-        // CRITICAL: Only create ClipboardManager on the retry path (with_persistence=false)
+        // Every attempt gets its own ClipboardManager, unless the service registry
+        // has ruled clipboard out (e.g. KDE portal instability).
         //
-        // Historical analysis: creating a ClipboardManager on the first attempt
-        // leaves orphaned D-Bus proxy state when that attempt fails. When we
-        // then create a second ClipboardManager for the retry, GNOME Shell's Portal backend
-        // returns "Invalid state" because it still has state from the first proxy.
-        //
-        // The working pattern:
-        // - First attempt: Pass None for clipboard (don't create ClipboardManager)
-        // - Retry attempt: Create ClipboardManager and pass it (only one ever exists)
-        // - BUT: If service registry says clipboard is unavailable, NEVER create it
-        let clipboard_mgr = if !clipboard_enabled {
-            // Service registry says clipboard is unavailable (e.g., KDE portal instability)
-            // Respect this decision - do NOT create ClipboardManager
-            None
-        } else if with_persistence {
-            // First attempt - don't create clipboard, it will fail anyway due to persistence rejection
+        // This used to skip the first attempt: lamco-portal before 0.5.1 also asked
+        // for persistence on ScreenCast.SelectSources, which the portal refuses for a
+        // remote desktop session, so the first attempt always failed, and a manager
+        // made for it left proxy state GNOME answered the retry's manager with
+        // "Invalid state". Since 0.5.1 the first attempt succeeds, and skipping it
+        // meant no Portal + Token session had a clipboard at all (bug 84's fix,
+        // found by the Snap leg on 2026-11-18). A retry now happens only when a
+        // portal refuses persistence on SelectDevices too, and if GNOME then turns
+        // the second manager away, lamco-portal logs it and the session goes on
+        // without clipboard.
+        let clipboard_mgr = if clipboard_enabled {
             debug!(
-                attempt = "first",
-                "Skipping clipboard creation (persistence attempt - will fail on GNOME)"
-            );
-            None
-        } else {
-            // Retry attempt - create clipboard manager now
-            debug!(
-                attempt = "retry",
+                attempt = attempt_type,
                 "Creating ClipboardManager for this attempt"
             );
             match lamco_portal::ClipboardManager::new().await {
                 Ok(mgr) => {
                     info!(
-                        attempt = "retry",
+                        attempt = attempt_type,
                         "ClipboardManager created - will request clipboard access"
                     );
                     Some(Arc::new(mgr))
@@ -199,6 +228,8 @@ impl PortalSessionFactory {
                     None
                 }
             }
+        } else {
+            None
         };
 
         let session_id = format!("lamco-rdp-{}", uuid::Uuid::new_v4());
@@ -208,12 +239,42 @@ impl PortalSessionFactory {
             "Calling portal_manager.create_session()"
         );
 
-        let result = portal_manager
-            .create_session(
+        // The portal's Start blocks on a permission dialog, also when it discards
+        // a stored token, and the listener isn't bound meanwhile. Say why once the
+        // wait outlasts an unattended start.
+        const DIALOG_HINT_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+        let result = {
+            let create = portal_manager.create_session(
                 session_id.clone(),
                 clipboard_mgr.as_ref().map(std::convert::AsRef::as_ref),
-            )
-            .await?;
+            );
+            tokio::pin!(create);
+            tokio::select! {
+                r = &mut create => r,
+                () = tokio::time::sleep(DIALOG_HINT_AFTER) => {
+                    warn!(
+                        "The portal hasn't started the session after {} s: a permission dialog \
+                         is probably open on the desktop. Clients that sign in see a waiting screen \
+                         until it's answered.",
+                        DIALOG_HINT_AFTER.as_secs()
+                    );
+                    crate::startup_notice::waiting_for_permission().await;
+                    // Dropping the call drops this attempt's PortalManager and
+                    // its session with it; the caller asks again.
+                    let limit = crate::session::strategies::libei::PORTAL_START_LIMIT
+                        .saturating_sub(DIALOG_HINT_AFTER);
+                    let answer = tokio::time::timeout(limit, &mut create).await;
+                    crate::startup_notice::permission_answered();
+                    let Ok(answer) = answer else {
+                        crate::session::strategies::libei::close_pending_portal_requests().await;
+                        return Err(anyhow::Error::new(
+                            crate::session::strategies::libei::UnansweredStart,
+                        ));
+                    };
+                    answer
+                }
+            }
+        }?;
 
         info!(
             session_id = %session_id,
@@ -257,7 +318,7 @@ impl SessionFactory for PortalSessionFactory {
         // Two-attempt flow: try with persistence first, retry without on rejection.
         // Persistence rejection is handled gracefully in error recovery.
         // Clipboard is created inside attempt_session, in the same D-Bus context
-        let first_result = self.attempt_session(true).await;
+        let first_result = self.attempt_until_answered(true).await;
 
         let (portal_handle, new_token, active_manager, clipboard_mgr) = match first_result {
             Ok(result) => result,
@@ -289,7 +350,7 @@ impl SessionFactory for PortalSessionFactory {
                 // Both in the same D-Bus context - this is the key fix
                 trace!("Starting retry attempt with fresh D-Bus state");
 
-                self.attempt_session(false)
+                self.attempt_until_answered(false)
                     .await
                     .context("Session creation failed (retry without persistence)")?
             }
@@ -314,8 +375,40 @@ impl SessionFactory for PortalSessionFactory {
                 height: s.size.1,
                 position_x: s.position.0,
                 position_y: s.position.1,
+                pipewire_serial: s.pipewire_serial,
             })
             .collect();
+
+        // The Clipboard portal refuses every call on a session started without clipboard
+        // access ("Clipboard not enabled"), so don't wire it: say why once instead of
+        // failing on every copy. A restored grant keeps what it was made with, so one made
+        // without the clipboard (the user turned it off, or an older build didn't ask)
+        // stays that way until it's cleared and the dialog asked again.
+        let clipboard_mgr = if clipboard_mgr.is_some() && !portal_handle.clipboard_enabled() {
+            warn!(
+                "The screen-sharing permission doesn't include the clipboard, so the clipboard \
+                 is off for this session. To share it, run lamco-rdp-server --clear-tokens and \
+                 allow the clipboard when the permission dialog appears at the next start."
+            );
+            None
+        } else {
+            clipboard_mgr
+        };
+
+        // The same holds for input: A permission without an input device has every key and
+        // pointer event refused ("Session is not allowed to call NotifyPointer methods"), and it
+        // is restored that way at every start until it's cleared.
+        let input_granted = portal_handle
+            .granted_devices()
+            .map(|devices| !devices.is_empty());
+        if input_granted == Some(false) {
+            warn!(
+                "The screen-sharing permission doesn't include the keyboard and pointer, so this \
+                 session can be watched but not controlled. To control the desktop, run \
+                 lamco-rdp-server --clear-tokens and leave remote interaction on when the \
+                 permission dialog appears at the next start."
+            );
+        }
 
         let session = portal_handle.session;
 
@@ -329,6 +422,9 @@ impl SessionFactory for PortalSessionFactory {
             session_valid: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             stream_active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             health_reporter: Arc::new(std::sync::OnceLock::new()),
+            capture_cursor_mode: Some(self.capture_cursor),
+            input_granted,
+            closed_listener: parking_lot::Mutex::new(None),
         };
 
         // Start listening for Portal Closed signal (proactive session death detection)
@@ -342,8 +438,8 @@ impl SessionFactory for PortalSessionFactory {
         let caps = self.registry.compositor_capabilities();
 
         // CRITICAL: Use service registry for clipboard, NOT raw portal capabilities
-        // The service registry translates quirks (like KdePortalClipboardUnstable) into
-        // service levels. Raw caps.portal.supports_clipboard ignores these quirks.
+        // The service registry folds compositor quirks (ClipboardExtraHandshake, for one)
+        // into service levels. Raw caps.portal.supports_clipboard ignores these quirks.
         let clipboard_usable = self
             .registry
             .service_level(ServiceId::Clipboard)
@@ -397,6 +493,9 @@ impl PortalSessionHandleImpl {
             session_valid: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             stream_active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             health_reporter: Arc::new(std::sync::OnceLock::new()),
+            capture_cursor_mode: None,
+            input_granted: None,
+            closed_listener: parking_lot::Mutex::new(None),
         }
     }
 }

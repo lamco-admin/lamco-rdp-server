@@ -11,25 +11,28 @@ use tokio::sync::RwLock;
 use tracing::{debug, error, info, warn};
 
 use super::{
-    ClipboardOrchestrator, ServerEventSender, SharedClipboardProvider, lookup_format_id_for_mime,
+    ClipboardOrchestrator, LocalOffer, ServerEventSender, SharedClipboardProvider,
+    lookup_format_id_for_mime,
 };
-use crate::clipboard::{FormatConverterExt, error::Result, sync::SyncManager};
+use crate::clipboard::{
+    FormatConverterExt, error::Result, provider::OwnerChangeOrigin, sync::SyncManager,
+};
 
 impl ClipboardOrchestrator {
     /// Handle Portal format announcement (Linux → Windows)
     ///
-    /// `force=true` from D-Bus extension overrides RDP ownership; `force=false` may be blocked.
+    /// `origin` decides whether the change may override the remote's ownership.
     #[expect(
         clippy::too_many_arguments,
         reason = "orchestrator handler with shared state refs"
     )]
     pub(super) async fn handle_portal_formats(
         mime_types: Vec<String>,
-        force: bool,
+        origin: OwnerChangeOrigin,
         converter: &FormatConverter,
         sync_manager: &Arc<RwLock<SyncManager>>,
         server_event_sender: &ServerEventSender,
-        local_advertised_formats: &Arc<RwLock<Vec<ClipboardFormat>>>,
+        local_advertised_formats: &Arc<RwLock<LocalOffer>>,
         current_rdp_formats: &Arc<RwLock<Vec<ClipboardFormat>>>,
         clipboard_provider: &SharedClipboardProvider,
         last_reannounce_time: &Arc<RwLock<Option<std::time::SystemTime>>>,
@@ -39,19 +42,20 @@ impl ClipboardOrchestrator {
         >,
         rdp_ready: &Arc<std::sync::atomic::AtomicBool>,
         remote_owns_selection: &Arc<std::sync::atomic::AtomicBool>,
+        transfer_data_cache: &Arc<RwLock<HashMap<String, Vec<u8>>>>,
     ) -> Result<()> {
         use std::time::{Duration, SystemTime};
 
         info!(
-            "handle_portal_formats called with {} MIME types (force={}): {:?}",
+            "handle_portal_formats called with {} MIME types ({:?}): {:?}",
             mime_types.len(),
-            force,
+            origin,
             mime_types
         );
 
         let sync_decision = {
             let mut mgr = sync_manager.write().await;
-            mgr.handle_portal_formats(mime_types.clone(), force)
+            mgr.handle_portal_formats(mime_types.clone(), origin)
         };
 
         match sync_decision {
@@ -69,6 +73,10 @@ impl ClipboardOrchestrator {
                         "Local application took clipboard ownership; compositor reads re-enabled"
                     );
                 }
+                // The remote's cached copy is no longer the selection. Left in
+                // place, it answers the remote's next paste ahead of the
+                // compositor and hands back the remote's own old content.
+                transfer_data_cache.write().await.clear();
             }
 
             crate::clipboard::sync::PortalSyncDecision::Block => {
@@ -210,16 +218,17 @@ impl ClipboardOrchestrator {
 
         {
             let mut advertised = local_advertised_formats.write().await;
-            advertised.clear();
+            advertised.mime_types.clone_from(&mime_types);
+            advertised.formats.clear();
             for fmt in &ironrdp_formats {
-                advertised.push(ClipboardFormat {
+                advertised.formats.push(ClipboardFormat {
                     id: fmt.id.0,
                     name: fmt.name.as_ref().map(|n| n.value().to_string()),
                 });
             }
             debug!(
                 "Stored {} advertised formats for data request lookup",
-                advertised.len()
+                advertised.formats.len()
             );
         }
 
@@ -255,7 +264,7 @@ impl ClipboardOrchestrator {
                 .as_ref()
                 .is_some_and(|n| n.value() == "FileGroupDescriptorW")
         }) {
-            Self::prepare_outgoing_file_copy(clipboard_provider, file_transfer_backend).await
+            Self::prepare_outgoing_file_copy(clipboard_provider, file_transfer_backend, false).await
         } else {
             None
         };
@@ -273,11 +282,18 @@ impl ClipboardOrchestrator {
                     ClipboardMessage::SendInitiateFileCopy(files)
                 }
                 None => {
+                    // A file format with no file list behind it makes every paste fail on
+                    // the client, so it isn't offered when the files couldn't be resolved.
+                    let formats = Self::without_file_formats(ironrdp_formats);
+                    if formats.is_empty() {
+                        debug!("Nothing left to offer the RDP client after the unresolved files");
+                        return Ok(());
+                    }
                     info!(
                         "Sending ServerEvent::Clipboard(SendInitiateCopy) with {} formats to event loop",
-                        ironrdp_formats.len()
+                        formats.len()
                     );
-                    ClipboardMessage::SendInitiateCopy(ironrdp_formats)
+                    ClipboardMessage::SendInitiateCopy(formats)
                 }
             };
 
@@ -302,15 +318,17 @@ impl ClipboardOrchestrator {
     /// served) and return IronRDP file descriptors for the offer.
     ///
     /// Returns `None` when no resolvable files are present, in which case the caller
-    /// falls back to a plain format copy.
+    /// falls back to a plain format copy. `cached` is a re-announce at connect of an offer
+    /// cached earlier: its file list may be gone by now (KDE keeps listing the file types
+    /// and reads them empty), which is expected there and isn't warned about.
     pub(super) async fn prepare_outgoing_file_copy(
         clipboard_provider: &SharedClipboardProvider,
         file_transfer_backend: &Arc<
             RwLock<Box<dyn crate::clipboard::file_transfer::FileTransferBackend>>,
         >,
+        cached: bool,
     ) -> Option<Vec<ironrdp_cliprdr::pdu::FileDescriptor>> {
         use ironrdp_cliprdr::pdu::{ClipboardFileAttributes, FileDescriptor};
-        use lamco_clipboard_core::sanitize::parse_file_uris;
 
         use crate::clipboard::file_transfer::OutgoingFileInfo;
 
@@ -319,6 +337,9 @@ impl ClipboardOrchestrator {
             let provider = guard.as_ref()?;
             match provider.read_data("text/uri-list").await {
                 Ok(data) if !data.is_empty() => data,
+                // A cached offer read empty is a list that has gone; the GNOME form of it
+                // won't hold more.
+                Ok(_) if cached => Vec::new(),
                 _ => provider
                     .read_data("x-special/gnome-copied-files")
                     .await
@@ -326,10 +347,22 @@ impl ClipboardOrchestrator {
             }
         };
 
-        let mut paths = parse_file_uris(&uri_data);
-        paths.retain(|p| !crate::clipboard::file_transfer::is_stale_foreign_fuse_path(p));
+        let crate::clipboard::file_transfer::ResolvedFileUris { paths, dead_fuse } =
+            crate::clipboard::file_transfer::resolve_file_uris(&uri_data);
         if paths.is_empty() {
-            warn!("File copy announced but no resolvable file URIs on the Linux clipboard");
+            if dead_fuse > 0 {
+                debug!(
+                    "The Linux clipboard's file list only points into this server's earlier \
+                     file transfer, which is gone: not offering it"
+                );
+            } else if cached {
+                debug!(
+                    "The cached Linux clipboard offer names files, but the clipboard holds none \
+                     now: offering the rest"
+                );
+            } else {
+                warn!("File copy announced but no resolvable file URIs on the Linux clipboard");
+            }
             return None;
         }
 
@@ -381,6 +414,25 @@ impl ClipboardOrchestrator {
             descriptors.len()
         );
         Some(descriptors)
+    }
+
+    /// `formats` without the ones that stand for files: the file descriptor list
+    /// and its drop effect. They are only meaningful alongside a file list
+    /// registered through `SendInitiateFileCopy`.
+    pub(super) fn without_file_formats(
+        formats: Vec<ironrdp_cliprdr::pdu::ClipboardFormat>,
+    ) -> Vec<ironrdp_cliprdr::pdu::ClipboardFormat> {
+        formats
+            .into_iter()
+            .filter(|f| {
+                !f.name.as_ref().is_some_and(|n| {
+                    matches!(
+                        n.value(),
+                        "FileGroupDescriptorW" | "FileGroupDescriptor" | "Preferred DropEffect"
+                    )
+                })
+            })
+            .collect()
     }
 
     /// Handle Portal data request (Windows → Linux paste initiation)

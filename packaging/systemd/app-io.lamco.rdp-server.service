@@ -31,6 +31,9 @@ ConditionEnvironment=WAYLAND_DISPLAY
 
 [Service]
 Type=dbus
+# Lets the server set the unit's status line, e.g. while it waits on the
+# screen-sharing permission dialog and refuses clients.
+NotifyAccess=main
 BusName=io.lamco.RdpServer
 
 # Main executable with D-Bus service mode
@@ -39,54 +42,51 @@ ExecStart=/usr/bin/lamco-rdp-server --dbus-service
 # Restart on failure, but not too aggressively
 Restart=on-failure
 RestartSec=5
+# 69: The desktop offers nothing to capture the screen through; no restart changes that
+# 77: The permission dialog was answered with Cancel; don't raise it again
+# 78: The configuration leaves no way to sign in; a restart fails the same way
+RestartPreventExitStatus=69 77 78
 
 # Environment
 Environment=RUST_LOG=info
 
-# Hardening note: NoNewPrivileges= and the ~@privileged/@resources seccomp
-# denies are deliberately absent. PAM verification needs unix_chkpwd (sgid
-# shadow) to elevate, which no_new_privs forbids, and pam_unix's in-process
-# setuid probe plus PipeWire's realtime scheduling were SIGSYS-killed by the
-# denies (no SystemCallErrorNumber= set). The @system-service allowlist,
-# ProtectSystem=, and RestrictRealtime= (RT degrades to EPERM) remain.
-# A user manager still implies no_new_privs while seccomp options are set;
-# the server detects that at startup and falls back from auth_method=pam.
-
-# Filesystem hardening
-ProtectSystem=strict
-PrivateTmp=yes
-ProtectProc=invisible
-ProcSubset=pid
-
-# Allow writes to XDG runtime dir (Wayland socket, PipeWire, D-Bus)
-ReadWritePaths=%t
-# Allow writes to config and state directories
-ReadWritePaths=%h/.config/lamco-rdp-server
-ReadWritePaths=%h/.local/share/lamco-rdp-server
-# Allow writes to Downloads for clipboard file transfer staging
-ReadWritePaths=%h/Downloads
-
-# Kernel and device hardening
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectKernelLogs=yes
-ProtectControlGroups=yes
-ProtectClock=yes
-LockPersonality=yes
-MemoryDenyWriteExecute=yes
-RestrictRealtime=yes
-RestrictSUIDSGID=yes
-
-# Restrict namespace creation
-RestrictNamespaces=yes
-
-# Network: only TCP (RDP listening)
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-
-# Syscall filtering: allow system-service baseline plus mount/umount for FUSE clipboard
-SystemCallFilter=@system-service
-SystemCallFilter=mount umount2
-SystemCallArchitectures=native
+# Hardening. This unit runs the server inside the user's own desktop session, as the user, so
+# the sandboxing a system service takes doesn't fit, for two measured reasons:
+#
+# - Sign-in. With auth_method = "pam" the server checks the user's password through pam_unix,
+#   whose unix_chkpwd helper is set-group-id shadow. In a user manager every seccomp, address-
+#   family, namespace, personality, memory-protection, realtime, SUID/SGID and kernel-tunable
+#   restriction implies no_new_privs (systemd.exec), so unix_chkpwd can't elevate and nobody
+#   could sign in. The server finds no_new_privs at start and refuses PAM (exit 78).
+# - Pasted files. The server mounts its clipboard file system with fusermount3 (set-user-id) at
+#   %t/lamco-clipboard-fuse, where the desktop's applications read pasted files. ProtectSystem=,
+#   ProtectHome=, PrivateTmp=, PrivateDevices=, ProtectControlGroups= and ReadWritePaths= give
+#   the service a mount namespace of its own: fusermount3 is refused there, and a mount made in
+#   it would be invisible to the desktop anyway.
+#
+# Measured 2026-11-22: which directives set no_new_privs, on Ubuntu 26.04 (systemd 259); the unit
+# itself on Debian 13 (systemd 257, GNOME 48), where with those directives PAM was refused and FUSE
+# didn't mount, and without them PAM signed the user in, a wrong password was refused and a
+# client's file pasted through FUSE. gnome-remote-desktop's user units carry no sandboxing either. What remains keeps files
+# the server writes (certificate, key, configuration, pasted files) private to the user, and
+# its memory, which holds the NLA password and the TLS key, out of core dumps.
+#
+#
+# Measured again 2026-11-27, each directive alone through this unit with a real PAM sign-in and
+# a pasted file, on Debian 13 (systemd 257) and Fedora 45 (systemd 262, SELinux enforcing): Of
+# the directives that neither imply no_new_privs nor make a mount namespace, KeyringMode=private
+# is the one a user manager applies. It gives the server a kernel session keyring of its own,
+# not linked to the user's, so keys other programs keep in the user's kernel keyring can't be
+# reached through the server. (GNOME Keyring and KWallet are D-Bus services and aren't
+# affected.) ProtectProc= and ProcSubset= are accepted and do nothing here: The server kept
+# the user's mount namespace and an unrestricted /proc. They're left out so that the unit
+# doesn't claim protection it doesn't give.
+#
+# The system service (lamco-rdp-server-system.service) runs outside a desktop session and keeps
+# the full sandbox.
+UMask=0077
+LimitCORE=0
+KeyringMode=private
 
 [Install]
 WantedBy=graphical-session.target

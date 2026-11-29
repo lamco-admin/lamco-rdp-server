@@ -120,9 +120,12 @@ use tracing::info;
 
 pub mod auth;
 pub mod certificates;
+pub mod nla_password;
 pub mod tls;
 
-pub use auth::{AuthMethod, PamValidator, SessionToken, UserAuthenticator};
+pub use auth::{
+    AuthMethod, LoginOutcome, PamAccess, PamValidator, SessionToken, UserAuthenticator,
+};
 pub use certificates::CertificateGenerator;
 pub use tls::TlsConfig;
 

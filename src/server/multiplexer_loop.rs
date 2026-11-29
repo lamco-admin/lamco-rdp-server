@@ -35,31 +35,30 @@ pub(super) async fn run_multiplexer_drain_loop(
     let mut stats_clipboard = 0u64;
 
     loop {
-        // Small sleep to prevent busy-loop
-        tokio::time::sleep(tokio::time::Duration::from_micros(100)).await;
-
-        // PRIORITY 1: Control events (session management)
-        if let Ok(control) = control_rx.try_recv() {
-            stats_control += 1;
-            match control {
-                ControlEvent::Quit(reason) => {
-                    info!("🛑 Quit event received: {}", reason);
-                    break;
-                }
-                ControlEvent::SetCredentials(creds) => {
-                    info!("🔑 Credentials updated: {}", creds.username);
-                }
-            }
-        }
-
-        // PRIORITY 2: Clipboard events
-        if let Ok(clipboard) = clipboard_rx.try_recv() {
-            stats_clipboard += 1;
-            match clipboard {
-                ClipboardEvent::Message(_msg) => {
-                    debug!("📋 Clipboard event processed via multiplexer");
+        // Await rather than poll; `biased` keeps control ahead of clipboard.
+        tokio::select! {
+            biased;
+            Some(control) = control_rx.recv() => {
+                stats_control += 1;
+                match control {
+                    ControlEvent::Quit(reason) => {
+                        info!("🛑 Quit event received: {}", reason);
+                        break;
+                    }
+                    ControlEvent::SetCredentials(creds) => {
+                        info!("🔑 Credentials updated: {}", creds.username);
+                    }
                 }
             }
+            Some(clipboard) = clipboard_rx.recv() => {
+                stats_clipboard += 1;
+                match clipboard {
+                    ClipboardEvent::Message(_msg) => {
+                        debug!("📋 Clipboard event processed via multiplexer");
+                    }
+                }
+            }
+            else => break,
         }
     }
 

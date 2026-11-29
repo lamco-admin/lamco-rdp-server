@@ -66,8 +66,12 @@
 //! See: docs/architecture/SESSION-PERSISTENCE-ARCHITECTURE.md
 
 pub mod credentials;
+pub mod desktop_lock;
 pub mod factory;
 pub mod flatpak_secret;
+pub mod inhibit;
+pub mod late;
+pub mod portal_identity;
 pub mod secret_service;
 pub mod strategy;
 pub mod token_manager;
@@ -114,11 +118,12 @@ pub use credentials::{
 pub use factory::{
     InitQuirk, InitQuirkRegistry, PortalSessionFactory, SessionCreationError,
     SessionCreationFailure, SessionCreationState, SessionFactory, SessionFactoryCapabilities,
-    SessionStrategyType, select_session_factory,
+    SessionStrategyType,
 };
 pub use flatpak_secret::FlatpakSecrets;
+pub use late::LateSession;
 pub use secret_service::AsyncSecretServiceClient;
 pub use strategies::SessionStrategySelector;
 pub use strategy::{PipeWireAccess, SessionConfig, SessionHandle, SessionStrategy, SessionType};
-pub use token_manager::Tokens;
+pub use token_manager::{RESTORE_TOKEN_NAMES, Tokens};
 pub use tpm_store::AsyncTpmCredentialStore;

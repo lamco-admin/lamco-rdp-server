@@ -164,6 +164,12 @@ pub struct SharedHandlerState {
     /// requirement. Used by the cursor pipeline to skip the normal
     /// bottom-up row flip for this connection.
     pub needs_android_pointer_updates: std::sync::atomic::AtomicBool,
+    /// Whether the client may receive AVC420 beside other codecs in one frame
+    /// (EGFX capability 10.4 or later with AVC420; MS-RDPEGFX 2.2.3.7).
+    pub client_mixes_codecs: std::sync::atomic::AtomicBool,
+    /// Whether the client can decode RemoteFX Progressive (EGFX capability
+    /// 8.1 or later), sent in place of H.264 when H.264 is out.
+    pub client_takes_progressive: std::sync::atomic::AtomicBool,
 }
 
 impl SharedHandlerState {
@@ -183,6 +189,8 @@ impl SharedHandlerState {
                 ),
             ),
             needs_android_pointer_updates: std::sync::atomic::AtomicBool::new(false),
+            client_mixes_codecs: std::sync::atomic::AtomicBool::new(false),
+            client_takes_progressive: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -205,6 +213,10 @@ impl SharedHandlerState {
         self.last_client_queue_depth
             .store(0, std::sync::atomic::Ordering::Release);
         self.needs_android_pointer_updates
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.client_mixes_codecs
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.client_takes_progressive
             .store(false, std::sync::atomic::Ordering::Release);
         if let Ok(mut fc) = self.flow_controller.lock() {
             fc.clear_all_unacked();
@@ -316,7 +328,10 @@ impl Default for SharedHandlerState {
 }
 
 impl GfxServerFactory for LamcoGfxFactory {
-    fn build_gfx_handler(&self) -> Box<dyn GraphicsPipelineHandler> {
+    fn build_gfx_handler(
+        &self,
+        _ctx: ironrdp_server::GfxContext,
+    ) -> Box<dyn GraphicsPipelineHandler> {
         let mut handler =
             LamcoGraphicsHandler::with_quirks(self.width, self.height, self.force_avc420_only);
         if let Some(ref m) = self.metrics {
@@ -331,7 +346,10 @@ impl GfxServerFactory for LamcoGfxFactory {
         Box::new(handler)
     }
 
-    fn build_server_with_handle(&self) -> Option<(GfxDvcBridge, GfxServerHandle)> {
+    fn build_server_with_handle(
+        &self,
+        _ctx: ironrdp_server::GfxContext,
+    ) -> Option<(GfxDvcBridge, GfxServerHandle)> {
         // A new client connection invalidates all previous EGFX negotiation
         // state (codec capabilities, surface IDs, readiness). This factory and
         // its `handler_state` outlive individual connections (they sit on the

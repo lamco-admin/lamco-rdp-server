@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::info;
 
 use super::listener::{Listener, TcpListenerImpl, detect_hyperv};
 
@@ -298,7 +298,7 @@ impl ResolvedTransports {
         }
         #[cfg(not(feature = "vsock"))]
         if self.vsock.is_some() {
-            warn!(
+            tracing::warn!(
                 "vsock transport configured/auto-detected but `vsock` Cargo feature is disabled — ignoring"
             );
         }
@@ -308,7 +308,7 @@ impl ResolvedTransports {
         // WebSocketListenerImpl::bind itself.
         #[cfg(not(feature = "websocket"))]
         if self.websocket.is_some() {
-            warn!(
+            tracing::warn!(
                 "WebSocket transport configured but `websocket` Cargo feature is disabled — ignoring"
             );
         }

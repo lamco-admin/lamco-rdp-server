@@ -152,8 +152,9 @@ impl ClipboardIntegrationMode {
                         info!("  └─────────────────────────────────────────────────");
 
                         if in_flatpak {
-                            // Flatpak: no D-Bus access to Klipper — use Portal only
-                            // Plasma 6.6+ fixes Portal Clipboard (KDE bug 515465)
+                            // Flatpak: Klipper is reached over D-Bus, which the sandbox
+                            // filters, so the Portal; data-control replaces it below when the
+                            // sandbox sees it. Plasma 6.6+ fixes Portal Clipboard (KDE bug 515465)
                             info!("  │ Flatpak: bypassing Klipper, using Portal Clipboard");
                             Self::PortalDirect
                         } else if registry
@@ -161,14 +162,17 @@ impl ClipboardIntegrationMode {
                             .is_usable()
                         {
                             // data-control sees Klipper reclaim immediately, avoids
-                            // Portal clipboard ownership bugs on KDE
+                            // Portal clipboard ownership bugs on KDE. Klipper
+                            // cooperation stays off: its D-Bus API is text only, so its
+                            // FormatList replaced the full one data-control had just
+                            // sent (a VM HTML copy reached the client as plain text).
                             info!("  │ data-control available — using direct Wayland clipboard");
                             info!(
                                 "  │ Benefits: immediate Klipper reclaim visibility, lower latency"
                             );
                             Self::WaylandDataControlMode {
                                 fallback_to_portal: true,
-                                klipper_cooperation: true,
+                                klipper_cooperation: false,
                             }
                         } else {
                             // KDE bug 515465: xdg-desktop-portal-kde crashes on a Qt
@@ -241,10 +245,11 @@ impl ClipboardIntegrationMode {
             }
         };
 
-        // Upgrade Portal modes to data-control when available in native mode.
-        // data-control provides lower latency and direct ownership visibility.
-        if !in_flatpak
-            && matches!(strategy, Self::PortalDirect | Self::PortalWithDetection)
+        // Upgrade Portal modes to data-control when the compositor lets this process see it, the
+        // Flatpak included: data-control is a Wayland protocol, not D-Bus, and a Flatpak sees it
+        // unless the compositor hides it from the sandbox (the registry decides that from the
+        // globals). data-control provides lower latency and direct ownership visibility.
+        if matches!(strategy, Self::PortalDirect | Self::PortalWithDetection)
             && registry
                 .service_level(ServiceId::ClipboardDataControl)
                 .is_usable()

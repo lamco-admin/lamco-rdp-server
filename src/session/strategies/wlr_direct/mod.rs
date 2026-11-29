@@ -450,7 +450,6 @@ impl SessionHandle for WlrSessionHandleImpl {
     async fn build_clipboard(
         &self,
         _portal_fallback: Option<crate::session::strategy::ClipboardComponents>,
-        _rate_limit_ms: u64,
     ) -> Option<std::sync::Arc<dyn crate::clipboard::provider::ClipboardProvider>> {
         // Wayland data-control clipboard (wl-clipboard-rs) — wlroots compositors
         // expose wlr/ext-data-control, so no Portal session is needed.

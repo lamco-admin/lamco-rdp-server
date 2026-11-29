@@ -73,6 +73,14 @@ pub struct LamcoGraphicsHandler {
     /// `SharedHandlerState::needs_android_pointer_updates`).
     needs_android_pointer_updates: AtomicBool,
 
+    /// Whether the client may receive AVC420 beside other codecs in one frame
+    /// (capability 10.4 or later, MS-RDPEGFX 2.2.3.7).
+    mixes_codecs: AtomicBool,
+
+    /// Whether the client can decode RemoteFX Progressive (capability 8.1 or
+    /// later), the codec used when H.264 is out.
+    takes_progressive: AtomicBool,
+
     /// Whether the channel is ready for frames (local fast access)
     ready: AtomicBool,
 
@@ -128,6 +136,8 @@ impl LamcoGraphicsHandler {
             avc420_enabled: AtomicBool::new(false),
             avc444_enabled: AtomicBool::new(false),
             needs_android_pointer_updates: AtomicBool::new(false),
+            mixes_codecs: AtomicBool::new(false),
+            takes_progressive: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             has_surface: AtomicBool::new(false),
             primary_surface_id: AtomicU16::new(0),
@@ -148,6 +158,8 @@ impl LamcoGraphicsHandler {
             avc420_enabled: AtomicBool::new(false),
             avc444_enabled: AtomicBool::new(false),
             needs_android_pointer_updates: AtomicBool::new(false),
+            mixes_codecs: AtomicBool::new(false),
+            takes_progressive: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             has_surface: AtomicBool::new(false),
             primary_surface_id: AtomicU16::new(0),
@@ -168,6 +180,8 @@ impl LamcoGraphicsHandler {
             avc420_enabled: AtomicBool::new(false),
             avc444_enabled: AtomicBool::new(false),
             needs_android_pointer_updates: AtomicBool::new(false),
+            mixes_codecs: AtomicBool::new(false),
+            takes_progressive: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             has_surface: AtomicBool::new(false),
             primary_surface_id: AtomicU16::new(0),
@@ -210,6 +224,8 @@ impl LamcoGraphicsHandler {
             avc420_enabled: AtomicBool::new(false),
             avc444_enabled: AtomicBool::new(false),
             needs_android_pointer_updates: AtomicBool::new(false),
+            mixes_codecs: AtomicBool::new(false),
+            takes_progressive: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             has_surface: AtomicBool::new(false),
             primary_surface_id: AtomicU16::new(0),
@@ -267,6 +283,13 @@ impl LamcoGraphicsHandler {
             );
             shared.needs_android_pointer_updates.store(
                 self.needs_android_pointer_updates.load(Ordering::Acquire),
+                Ordering::Release,
+            );
+            shared
+                .client_mixes_codecs
+                .store(self.mixes_codecs.load(Ordering::Acquire), Ordering::Release);
+            shared.client_takes_progressive.store(
+                self.takes_progressive.load(Ordering::Acquire),
                 Ordering::Release,
             );
         }
@@ -354,6 +377,24 @@ impl GraphicsPipelineHandler for LamcoGraphicsHandler {
             *guard = Some(negotiated.clone());
         }
 
+        // Client-requested AVC disable: V10.1 carries no flags at all (unit
+        // variant) and V8/V8.1 have no AVC_DISABLED concept, so both report
+        // false here. All other V10.x variants use one of four flag types
+        // that each define the same bit (0x20).
+        let avc_disabled = match negotiated {
+            CapabilitySet::V10 { flags } | CapabilitySet::V10_2 { flags } => {
+                flags.contains(CapabilitiesV10Flags::AVC_DISABLED)
+            }
+            CapabilitySet::V10_3 { flags } => flags.contains(CapabilitiesV103Flags::AVC_DISABLED),
+            CapabilitySet::V10_4 { flags }
+            | CapabilitySet::V10_5 { flags }
+            | CapabilitySet::V10_6 { flags }
+            | CapabilitySet::V10_6Err { flags } => {
+                flags.contains(CapabilitiesV104Flags::AVC_DISABLED)
+            }
+            CapabilitySet::V10_7 { flags } => flags.contains(CapabilitiesV107Flags::AVC_DISABLED),
+            _ => false,
+        };
         // Check for AVC420 and AVC444 support based on capability version
         //
         // Per MS-RDPEGFX Section 2.2.3.10 (RDPGFX_CAPSET_VERSION10):
@@ -362,6 +403,9 @@ impl GraphicsPipelineHandler for LamcoGraphicsHandler {
         //
         // AVC444v2 provides superior text/UI rendering through full chroma resolution.
         let (avc420, avc444) = match negotiated {
+            // MS-RDPEGFX: with AVC_DISABLED set the server must not use AVC420
+            // or AVC444; the client cannot decode them.
+            _ if avc_disabled => (false, false),
             CapabilitySet::V8_1 { flags, .. } => {
                 // V8.1: AVC420 only, no AVC444 support
                 let has_avc420 = flags.contains(CapabilitiesV81Flags::AVC420_ENABLED);
@@ -396,28 +440,11 @@ impl GraphicsPipelineHandler for LamcoGraphicsHandler {
             avc444
         };
 
-        // Client-requested AVC disable, independent of the avc420/avc444
-        // codec selection above: V10.1 carries no flags at all (unit
-        // variant) and V8/V8.1 have no AVC_DISABLED concept, so both report
-        // false here. All other V10.x variants use one of four flag types
-        // that each define the same bit (0x20).
-        let needs_android_pointer_updates = match negotiated {
-            CapabilitySet::V10 { flags } | CapabilitySet::V10_2 { flags } => {
-                flags.contains(CapabilitiesV10Flags::AVC_DISABLED)
-            }
-            CapabilitySet::V10_3 { flags } => flags.contains(CapabilitiesV103Flags::AVC_DISABLED),
-            CapabilitySet::V10_4 { flags }
-            | CapabilitySet::V10_5 { flags }
-            | CapabilitySet::V10_6 { flags }
-            | CapabilitySet::V10_6Err { flags } => {
-                flags.contains(CapabilitiesV104Flags::AVC_DISABLED)
-            }
-            CapabilitySet::V10_7 { flags } => flags.contains(CapabilitiesV107Flags::AVC_DISABLED),
-            _ => false,
-        };
+        // AVC_DISABLED is also how the Android RD Client identifies itself.
+        let needs_android_pointer_updates = avc_disabled;
         if needs_android_pointer_updates {
             info!(
-                "EGFX: client negotiated AVC_DISABLED — applying Android RD Client pointer quirks"
+                "EGFX: client negotiated AVC_DISABLED; sending RemoteFX Progressive with the explicit pointer updates the Android RD Client needs (the flag alone does not identify the client)"
             );
         }
 
@@ -426,6 +453,21 @@ impl GraphicsPipelineHandler for LamcoGraphicsHandler {
             .store(effective_avc444, Ordering::Release);
         self.needs_android_pointer_updates
             .store(needs_android_pointer_updates, Ordering::Release);
+        let mixes_codecs = avc420
+            && matches!(
+                negotiated,
+                CapabilitySet::V10_4 { .. }
+                    | CapabilitySet::V10_5 { .. }
+                    | CapabilitySet::V10_6 { .. }
+                    | CapabilitySet::V10_6Err { .. }
+                    | CapabilitySet::V10_7 { .. }
+            );
+        self.mixes_codecs.store(mixes_codecs, Ordering::Release);
+        // Progressive arrived with 8.1; an 8.0 client knows only the codecs
+        // before it.
+        let takes_progressive = !matches!(negotiated, CapabilitySet::V8 { .. });
+        self.takes_progressive
+            .store(takes_progressive, Ordering::Release);
         self.ready.store(true, Ordering::Release);
 
         // Sync to shared state for EgfxFrameSender visibility
@@ -453,39 +495,33 @@ impl GraphicsPipelineHandler for LamcoGraphicsHandler {
             s.negotiated_version = Some(version_str.into());
         }
 
-        // Log codec capabilities
+        // What the client accepts, not what this host can encode: whether an
+        // H.264 encoder exists is settled when the display loop builds one.
         match (avc420, effective_avc444) {
             (true, true) => {
-                info!("EGFX: AVC420 + AVC444v2 encoding enabled (V10+ capabilities)");
+                info!("EGFX: Client accepts AVC420 and AVC444v2 (V10+ capabilities)");
             }
             (true, false) if self.force_avc420_only => {
-                info!("EGFX: AVC420 encoding enabled (AVC444 suppressed by platform quirk)");
+                info!("EGFX: Client accepts AVC420 (AVC444 suppressed by platform quirk)");
             }
             (true, false) => {
-                info!("EGFX: AVC420 (H.264 4:2:0) encoding enabled");
+                info!("EGFX: Client accepts AVC420 (H.264 4:2:0)");
+            }
+            (false, _) if takes_progressive => {
+                info!("EGFX: AVC not available to this client, sending RemoteFX Progressive");
             }
             (false, _) => {
-                info!("EGFX: AVC not supported by client, will use RemoteFX fallback");
+                info!("EGFX: AVC not available to this 8.0 client, sending uncompressed frames");
             }
         }
     }
 
     fn on_frame_ack(&mut self, frame_id: u32, queue_depth: u32, total_frames_decoded: u32) {
-        // Client-reported; clamp to a plausible range so a garbage value can't
-        // skew backpressure/flow-control or the telemetry gauge. Real depths are
-        // single digits (backpressure thresholds are 3/6).
-        const MAX_PLAUSIBLE_QUEUE_DEPTH: u32 = 256;
-        let queue_depth = if queue_depth > MAX_PLAUSIBLE_QUEUE_DEPTH {
-            debug!(
-                "EGFX: clamping implausible client queue_depth {queue_depth} to {MAX_PLAUSIBLE_QUEUE_DEPTH}"
-            );
-            MAX_PLAUSIBLE_QUEUE_DEPTH
-        } else {
-            queue_depth
-        };
-
+        // queueDepth is the client's count of unprocessed buffered bytes
+        // (MS-RDPEGFX 2.2.2.13), not frames; values in the tens of thousands
+        // from mstsc are normal.
         trace!(
-            "EGFX: frame_ack id={}, queue_depth={}",
+            "EGFX: frame_ack id={}, queue_depth_bytes={}",
             frame_id, queue_depth
         );
 
@@ -504,6 +540,9 @@ impl GraphicsPipelineHandler for LamcoGraphicsHandler {
             // Active/LoweringLatency once unacked frames drain.
             if let Ok(mut fc) = shared.flow_controller.lock() {
                 fc.ack_frame(frame_id);
+                if let Some(ref snap) = self.egfx_snapshot {
+                    snap.write().frame_ack_rtt_ms = fc.avg_rtt().as_secs_f32() * 1000.0;
+                }
             }
         }
 
@@ -519,20 +558,23 @@ impl GraphicsPipelineHandler for LamcoGraphicsHandler {
     }
 
     fn on_qoe_metrics(&mut self, qoe: QoeMetrics) {
+        // timeDiffSE and timeDiffEDR are milliseconds (MS-RDPEGFX 2.2.2.21),
+        // whatever the IronRDP field docs say.
+        let decode_render_us = u64::from(qoe.time_diff_dr) * 1000;
         debug!(
-            "EGFX: QoE metrics - frame {}, decode+render: {}μs",
+            "EGFX: QoE metrics - frame {}, decode+render: {}ms",
             qoe.frame_id, qoe.time_diff_dr
         );
 
         if let Some(ref m) = self.metrics {
             m.record_histogram(
                 metric_names::CLIENT_DECODE_RENDER_US,
-                f64::from(qoe.time_diff_dr),
+                decode_render_us as f64,
             );
         }
         if let Some(ref snap) = self.egfx_snapshot {
             let mut s = snap.write();
-            s.client_decode_render_us = Some(u64::from(qoe.time_diff_dr));
+            s.client_decode_render_us = Some(decode_render_us);
         }
     }
 
@@ -594,6 +636,9 @@ impl GraphicsPipelineHandler for LamcoGraphicsHandler {
         if let Some(ref snap) = self.egfx_snapshot {
             let mut s = snap.write();
             s.channel_ready = false;
+            // Nothing is being acknowledged any more; a lingering figure
+            // would read as a live latency with no client connected.
+            s.frame_ack_rtt_ms = 0.0;
         }
 
         if let Some(ref reporter) = self.health_reporter {
@@ -719,6 +764,14 @@ mod tests {
                 handler.needs_android_pointer_updates(),
                 "{negotiated:?} should have set needs_android_pointer_updates"
             );
+            assert!(
+                !handler.client_supports_avc420(),
+                "{negotiated:?} disabled AVC, so AVC must not be used"
+            );
+            assert!(
+                !handler.avc444_enabled.load(Ordering::Acquire),
+                "{negotiated:?} disabled AVC, so AVC444 must not be used"
+            );
         }
     }
 
@@ -744,6 +797,46 @@ mod tests {
                 "{negotiated:?} should NOT have set needs_android_pointer_updates"
             );
         }
+    }
+
+    #[test]
+    fn v10_without_avc_disabled_keeps_avc420_and_avc444() {
+        let mut handler = LamcoGraphicsHandler::new(1920, 1080);
+        handler.on_ready(&CapabilitySet::V10_7 {
+            flags: CapabilitiesV107Flags::SMALL_CACHE,
+        });
+        assert!(handler.client_supports_avc420());
+        assert!(handler.avc444_enabled.load(Ordering::Acquire));
+    }
+
+    /// The GUI's and D-Bus's "latency" is this send-to-ack round trip; it read
+    /// 0 because nothing published it.
+    #[test]
+    fn a_frame_ack_publishes_the_round_trip() {
+        let shared = Arc::new(SharedHandlerState::new());
+        let mut handler = LamcoGraphicsHandler::with_shared_state_and_quirks(
+            1920,
+            1080,
+            Arc::clone(&shared),
+            false,
+        );
+        let snapshot = Arc::new(RwLock::new(EgfxSnapshot::default()));
+        handler.set_egfx_snapshot(Arc::clone(&snapshot));
+
+        shared
+            .flow_controller
+            .lock()
+            .expect("flow controller")
+            .unack_frame(7, 1);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        handler.on_frame_ack(7, 0, 1);
+
+        let rtt_ms = snapshot.read().frame_ack_rtt_ms;
+        assert!(rtt_ms >= 5.0, "round trip {rtt_ms} ms");
+        assert_eq!(snapshot.read().frame_acks, 1);
+
+        handler.on_close();
+        assert!(snapshot.read().frame_ack_rtt_ms.abs() < f32::EPSILON);
     }
 
     #[test]

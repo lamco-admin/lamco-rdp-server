@@ -30,6 +30,16 @@
       standard RDP client.
     </p>
     <p>
+      Before the first start, set the NLA password on the Security tab: Clients
+      sign in with the desktop user's name and that password, and the server
+      doesn't start without one. The password is kept in the desktop's
+      keyring or wallet, which has to be set up first, with a password. H.264
+      video needs a GPU that encodes it (VA-API, NVENC or Vulkan Video), or
+      Cisco's OpenH264 in the Flatpak's own folder as the release notes describe;
+      without either, as on most virtual machines, the picture is sent as
+      RemoteFX Progressive, which takes more bandwidth.
+    </p>
+    <p>
       This is the Community Edition, free to use. Clipboard is supported from
       Windows to Linux; Linux to Windows clipboard requires the native install.
       Converts to Apache-2.0 on December 31, 2028.
@@ -100,6 +110,19 @@
   </supports>
 
   <releases>
+    <release version="1.4.6" date="2026-11-29">
+      <url type="details">https://github.com/lamco-admin/lamco-rdp-server/releases/tag/v1.4.6</url>
+      <description>
+        <p>The server is safe to leave running: Clients sign in by default, the server waits for the desktop's permission while it listens, and a lost desktop session is reopened with the client still connected.</p>
+        <ul>
+          <li>Clients sign in with the desktop user's password; the Flatpak and Snap use an NLA password set in the GUI.</li>
+          <li>Hardware H.264 encoding with VA-API, NVENC or Vulkan Video is on by default and gives a picture every client can decode.</li>
+          <li>Clients that can't decode H.264 get a compressed picture instead of raw pixels.</li>
+          <li>The client's sound catches up with the picture, and the picture moves to the UDP side channel when the client offers it.</li>
+          <li>Remote access survives a screen lock on GNOME, and COSMIC is shared through its RemoteDesktop portal.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.4.5" date="2026-09-02">
       <url type="details">https://github.com/lamco-admin/lamco-rdp-server/releases/tag/v1.4.5</url>
       <description>

@@ -87,7 +87,7 @@ fn wl_shm_format_to_pixel_format(raw: u32) -> Option<lamco_pipewire::PixelFormat
 /// capture sources are normalized here rather than propagated as a label no
 /// consumer reads.
 fn swap_rb_in_place(data: &mut [u8]) {
-    for pixel in data.chunks_exact_mut(4) {
+    for pixel in data.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
 }
@@ -101,11 +101,25 @@ pub struct PortalGenericStrategy {
     /// `WaylandConnection::set_min_frame_interval`. `None` leaves the
     /// portal-generic crate's capture loop unpaced (its default).
     target_fps: Option<u32>,
+    /// Whether the compositor paints the pointer into the frames. This path has no
+    /// cursor metadata, so painting is the only way the client sees a pointer;
+    /// `[cursor] mode = "hidden"` turns it off.
+    paint_cursor: bool,
 }
 
 impl PortalGenericStrategy {
     pub fn new(target_fps: Option<u32>) -> Self {
-        Self { target_fps }
+        Self {
+            target_fps,
+            paint_cursor: true,
+        }
+    }
+
+    /// Paint the pointer into the frames (the default) or leave it out.
+    #[must_use]
+    pub fn with_paint_cursor(mut self, paint: bool) -> Self {
+        self.paint_cursor = paint;
+        self
     }
 
     /// Check if the compositor supports the required protocols.
@@ -212,6 +226,11 @@ impl SessionStrategy for PortalGenericStrategy {
         info!("portal-generic: Creating session with embedded portal backend");
 
         let target_fps = self.target_fps;
+        let cursor_mode = if self.paint_cursor {
+            crate::session::strategy::CursorMode::Embedded
+        } else {
+            crate::session::strategy::CursorMode::Hidden
+        };
 
         // All Wayland and PipeWire setup is synchronous; run on blocking thread
         let (handle, wayland_stop) = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -232,9 +251,12 @@ impl SessionStrategy for PortalGenericStrategy {
                 if protocols.wlr_data_control { "wlr" } else { "-" },
             );
 
-            // Start PipeWire for frame delivery
-            let pipewire_manager = Arc::new(PipeWireManager::start()
-                .context("Failed to start PipeWire manager")?);
+            // Every frame comes through the direct channel below, so the backend needs no
+            // PipeWire connection: a detached manager hands out stream ids and makes no node.
+            // A connected one made an unused Video/Source node per output, and the capture
+            // depended on a PipeWire socket it never used, which the Snap can't reach until
+            // its pipewire interface is connected.
+            let pipewire_manager = Arc::new(PipeWireManager::detached());
 
             // Build capture preferences from compositor profile + quirks
             let capture_prefs = Self::build_capture_preferences();
@@ -283,13 +305,12 @@ impl SessionStrategy for PortalGenericStrategy {
                 wayland_stop,
                 _shared_wayland_state,
                 capture_tx,
-                clipboard_tx,
-                shared_clipboard,
                 _wayland_thread,
             ) = wayland.spawn_event_loop_with_frame_channel(
                 Arc::clone(&pipewire_manager),
                 Some(frame_tx),
             );
+            let repaint_tx = capture_tx.clone();
 
             // Create input backend — prefer wlr virtual input for wlroots compositors.
             // EIS bridge mode has issues on labwc; wlr-virtual-pointer/keyboard work directly.
@@ -330,13 +351,21 @@ impl SessionStrategy for PortalGenericStrategy {
             let capture_sources = capture_backend
                 .get_sources(&[SourceType::Monitor])
                 .map_err(|e| anyhow::anyhow!("Get sources: {e}"))?;
+            let captured_outputs: Vec<u32> = capture_sources.iter().map(|s| s.id).collect();
 
             let stream_infos = if capture_sources.is_empty() {
                 warn!("portal-generic: No capturable sources found");
                 vec![]
             } else {
                 capture_backend
-                    .create_capture_session(&capture_sources, CursorMode::Embedded)
+                    .create_capture_session(
+                        &capture_sources,
+                        if cursor_mode == crate::session::strategy::CursorMode::Embedded {
+                            CursorMode::Embedded
+                        } else {
+                            CursorMode::Hidden
+                        },
+                    )
                     .map_err(|e| anyhow::anyhow!("Create capture session: {e}"))?
             };
 
@@ -349,8 +378,22 @@ impl SessionStrategy for PortalGenericStrategy {
                     height: s.size.1,
                     position_x: s.position.0,
                     position_y: s.position.1,
+                    pipewire_serial: None,
                 })
                 .collect();
+
+            // What the backend needs to keep an output's mapping up to date when
+            // a resize changes its size: the parts the capture side reports once.
+            let mapping_meta: Vec<(u32, Option<String>, i32)> = stream_infos
+                .iter()
+                .map(|s| (s.node_id, s.mapping_id.clone(), s.scale))
+                .collect();
+            // The backend places an absolute pointer position on the output its
+            // stream shows, through this table. The D-Bus portal fills it in when
+            // a session starts; this embedded session has to, or every position
+            // is spread over the whole layout and a click at 70% of the first
+            // output's width lands on the second output of a two-output host.
+            input_backend.set_stream_mappings(output_mappings(&streams, &mapping_meta));
 
             info!(
                 "portal-generic: {} capture stream(s) created",
@@ -366,12 +409,7 @@ impl SessionStrategy for PortalGenericStrategy {
 
             // Create clipboard backend (optional, may not be available)
             let clipboard_prefs = ClipboardPreference::from_env();
-            let mut clipboard_backend = create_clipboard_backend(
-                &protocols,
-                &clipboard_prefs,
-                clipboard_tx,
-                shared_clipboard,
-            );
+            let mut clipboard_backend = create_clipboard_backend(&protocols, &clipboard_prefs);
 
             // Wire health sender to clipboard backend
             if let Some(ref mut cb) = clipboard_backend {
@@ -417,9 +455,13 @@ impl SessionStrategy for PortalGenericStrategy {
                 _capture_backend: Arc::new(Mutex::new(capture_backend)),
                 clipboard_backend: clipboard_backend.map(|cb| Arc::new(Mutex::new(cb))),
                 _pipewire_manager: pipewire_manager,
-                streams,
+                streams: std::sync::RwLock::new(streams),
+                mapping_meta,
                 frame_rx: std::sync::Mutex::new(Some(frame_rx)),
                 health_rx: std::sync::Mutex::new(Some(health_rx)),
+                cursor_mode,
+                repaint_tx,
+                captured_outputs,
             };
 
             Ok((handle, wayland_stop))
@@ -485,10 +527,25 @@ impl SessionHandle for PortalGenericSessionWithStop {
             );
         if let Some(health_rx) = health_rx_opt {
             let reporter_for_bridge = reporter;
+            // Capture node -> the output it shows ("output:<name>" from the backend).
+            let node_outputs: std::collections::HashMap<u32, String> = self
+                .handle
+                .mapping_meta
+                .iter()
+                .filter_map(|(node, mapping, _)| {
+                    let name = mapping.as_deref()?.strip_prefix("output:")?;
+                    Some((*node, name.to_string()))
+                })
+                .collect();
             tokio::spawn(async move {
                 let mut rx: portal_health::HealthReceiver = health_rx;
                 let mut last_eis_serial: Option<u32> = None;
                 let mut consecutive_frame_failures: u32 = 0;
+                // Set once failures reach the threshold: when they began, what
+                // was last reported, and when the output's power was last asked.
+                let mut failing_since: Option<std::time::Instant> = None;
+                let mut failure_verdict: Option<CaptureFailure> = None;
+                let mut power_asked: Option<std::time::Instant> = None;
 
                 while let Some(event) = rx.recv().await {
                     match event {
@@ -498,7 +555,19 @@ impl SessionHandle for PortalGenericSessionWithStop {
                             frame_number,
                             ..
                         } => {
+                            if let Some(since) = failing_since.take() {
+                                tracing::info!(
+                                    failed_frames = consecutive_frame_failures,
+                                    secs = since.elapsed().as_secs(),
+                                    "Screen capture is delivering frames again"
+                                );
+                                reporter_for_bridge.report(HealthEvent::VideoStreamStateChanged {
+                                    state: crate::health::VideoStreamState::Streaming,
+                                });
+                            }
                             consecutive_frame_failures = 0;
+                            failure_verdict = None;
+                            power_asked = None;
                             if frame_number <= 3 || frame_number % 500 == 0 {
                                 tracing::debug!(
                                     frame = frame_number,
@@ -507,18 +576,74 @@ impl SessionHandle for PortalGenericSessionWithStop {
                                 );
                             }
                         }
-                        PortalHealthEvent::FrameFailed { reason, .. } => {
-                            consecutive_frame_failures += 1;
-                            tracing::warn!(
-                                reason,
-                                consecutive = consecutive_frame_failures,
-                                "Portal capture frame failed"
-                            );
-                            if consecutive_frame_failures >= 3 {
-                                reporter_for_bridge.report(HealthEvent::VideoStreamStateChanged {
-                                    state: crate::health::VideoStreamState::Error,
-                                });
+                        // wlroots fails every screencopy frame of a powered-off
+                        // output and captures again once it's back on (measured on
+                        // Sway 1.12, bug 55), and a broken capture fails the same
+                        // way. So a run of failures asks the compositor whether the
+                        // output is on: off is the stream paused (the session
+                        // degraded), on or unknown is a capture failure. Each is
+                        // reported once per change, not once per frame (that had
+                        // logged an error some 30 times a second), and asked again
+                        // every few seconds while the failures last, so a display
+                        // that comes back on but still can't be captured becomes
+                        // a failure rather than staying paused.
+                        PortalHealthEvent::FrameFailed { node_id, reason } => {
+                            consecutive_frame_failures =
+                                consecutive_frame_failures.saturating_add(1);
+                            if consecutive_frame_failures < 3 {
+                                tracing::warn!(
+                                    reason,
+                                    consecutive = consecutive_frame_failures,
+                                    "Portal capture frame failed"
+                                );
+                                continue;
                             }
+                            failing_since.get_or_insert_with(std::time::Instant::now);
+                            if power_asked.is_some_and(|at| at.elapsed() < POWER_RECHECK) {
+                                tracing::debug!(
+                                    consecutive = consecutive_frame_failures,
+                                    "Portal capture frame failed"
+                                );
+                                continue;
+                            }
+                            power_asked = Some(std::time::Instant::now());
+                            let output = node_outputs.get(&node_id).cloned();
+                            let verdict = capture_failure_cause(output.clone()).await;
+                            if failure_verdict.as_ref() == Some(&verdict) {
+                                continue;
+                            }
+                            let output = output.as_deref().unwrap_or("?");
+                            let state = match &verdict {
+                                CaptureFailure::DisplayOff => {
+                                    tracing::warn!(
+                                        output,
+                                        "The display is off: screen capture fails until it's \
+                                         back on, and video is paused"
+                                    );
+                                    crate::health::VideoStreamState::Paused
+                                }
+                                CaptureFailure::DisplayOn => {
+                                    tracing::error!(
+                                        output,
+                                        reason,
+                                        "Screen capture keeps failing with the display on"
+                                    );
+                                    crate::health::VideoStreamState::Error
+                                }
+                                CaptureFailure::PowerUnknown(why) => {
+                                    tracing::error!(
+                                        output,
+                                        reason,
+                                        power = %why,
+                                        "Screen capture keeps failing, and whether the display \
+                                         is on couldn't be read"
+                                    );
+                                    crate::health::VideoStreamState::Error
+                                }
+                            };
+                            failure_verdict = Some(verdict);
+                            reporter_for_bridge
+                                .report(HealthEvent::VideoStreamStateChanged { state });
                         }
                         PortalHealthEvent::CaptureStateChanged { protocol, state } => {
                             let health_state = match state {
@@ -642,8 +767,20 @@ impl SessionHandle for PortalGenericSessionWithStop {
         self.handle.streams()
     }
 
+    async fn update_streams(&self, streams: Vec<StreamInfo>) {
+        self.handle.update_streams(streams).await;
+    }
+
     fn session_type(&self) -> SessionType {
         self.handle.session_type()
+    }
+
+    fn capture_cursor_mode(&self) -> Option<crate::session::strategy::CursorMode> {
+        self.handle.capture_cursor_mode()
+    }
+
+    fn prompt_repaint(&self) {
+        self.handle.prompt_repaint();
     }
 
     async fn notify_keyboard_keycode(&self, keycode: i32, pressed: bool) -> Result<()> {
@@ -692,12 +829,100 @@ pub struct PortalGenericSessionHandle {
     _capture_backend: Arc<Mutex<Box<dyn xdg_desktop_portal_generic::CaptureBackend>>>,
     clipboard_backend: Option<Arc<Mutex<Box<dyn xdg_desktop_portal_generic::ClipboardBackend>>>>,
     _pipewire_manager: Arc<PipeWireManager>,
-    streams: Vec<StreamInfo>,
+    /// How the capture session takes the pointer: painted into the frames, or left out.
+    cursor_mode: crate::session::strategy::CursorMode,
+    /// Each captured output's position and size. A client resize changes the
+    /// size, so this follows `update_streams`.
+    streams: std::sync::RwLock<Vec<StreamInfo>>,
+    /// Per stream: its node id, mapping id and buffer scale, as the capture
+    /// side reported them. Kept for rebuilding the backend's output mappings.
+    mapping_meta: Vec<(u32, Option<String>, i32)>,
     /// Direct frame channel receiver (taken once by the display handler).
     frame_rx:
         std::sync::Mutex<Option<std::sync::mpsc::Receiver<xdg_desktop_portal_generic::RawFrame>>>,
     /// Portal health event receiver (taken once to spawn bridge task).
     health_rx: std::sync::Mutex<Option<portal_health::HealthReceiver>>,
+    /// The Wayland thread's capture command channel, for one-shot captures that make the
+    /// compositor repaint (see `SessionHandle::prompt_repaint`).
+    repaint_tx: std::sync::mpsc::Sender<xdg_desktop_portal_generic::wayland::CaptureCommand>,
+    /// The wl_output global names of the captured outputs (the capture sources' ids).
+    captured_outputs: Vec<u32>,
+}
+
+/// The backend's table from each stream to the output it shows, built from the
+/// streams' current geometry and the mapping ids and scales the capture side
+/// reported for them.
+///
+/// Empty for a single stream: with nothing to tell apart the backend spreads a
+/// position over the compositor's own layout, which is exact there and can't go
+/// stale the way a recorded geometry can.
+/// Why a run of screen capture failures happened, as far as the compositor says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CaptureFailure {
+    /// The output is powered off: wlroots fails its frames until it's back on.
+    DisplayOff,
+    /// The output is on, so the capture itself is failing.
+    DisplayOn,
+    /// The output's power state couldn't be read, and why.
+    PowerUnknown(String),
+}
+
+/// How often the output's power is asked again while capture keeps failing.
+const POWER_RECHECK: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Ask the compositor whether `output` is on. The query is a few blocking
+/// Wayland roundtrips on its own connection, so it runs off the runtime, and a
+/// compositor that doesn't answer within two seconds counts as unknown.
+async fn capture_failure_cause(output: Option<String>) -> CaptureFailure {
+    let Some(output) = output else {
+        return CaptureFailure::PowerUnknown("the capture's output isn't known".into());
+    };
+    #[cfg(feature = "wayland")]
+    {
+        use crate::compositor::output_power::{OutputPower, query_output_power};
+        let query = tokio::task::spawn_blocking(move || query_output_power(&output));
+        match tokio::time::timeout(std::time::Duration::from_secs(2), query).await {
+            Ok(Ok(OutputPower::Off)) => CaptureFailure::DisplayOff,
+            Ok(Ok(OutputPower::On)) => CaptureFailure::DisplayOn,
+            Ok(Ok(OutputPower::Unknown(why))) => CaptureFailure::PowerUnknown(why),
+            Ok(Err(e)) => CaptureFailure::PowerUnknown(format!("the query panicked: {e}")),
+            Err(_) => CaptureFailure::PowerUnknown("the compositor didn't answer in 2 s".into()),
+        }
+    }
+    #[cfg(not(feature = "wayland"))]
+    {
+        let _ = output;
+        CaptureFailure::PowerUnknown("built without Wayland support".into())
+    }
+}
+
+fn output_mappings(
+    streams: &[StreamInfo],
+    mapping_meta: &[(u32, Option<String>, i32)],
+) -> Vec<xdg_desktop_portal_generic::types::StreamOutputMapping> {
+    if streams.len() <= 1 {
+        return Vec::new();
+    }
+    streams
+        .iter()
+        .map(|stream| {
+            let (mapping_id, scale) = mapping_meta
+                .iter()
+                .find(|(node_id, ..)| *node_id == stream.node_id)
+                .map_or((None, 1), |(_, mapping_id, scale)| {
+                    (mapping_id.clone(), *scale)
+                });
+            xdg_desktop_portal_generic::types::StreamOutputMapping {
+                stream_node_id: stream.node_id,
+                x: stream.position_x,
+                y: stream.position_y,
+                width: stream.width,
+                height: stream.height,
+                mapping_id,
+                scale,
+            }
+        })
+        .collect()
 }
 
 /// Get current time in microseconds for event timestamps.
@@ -723,7 +948,12 @@ impl SessionHandle for PortalGenericSessionHandle {
 
         let Some(raw_rx) = raw_rx else {
             warn!("portal-generic: Direct frame channel already taken, falling back to NodeId");
-            let node_id = self.streams.first().map_or(0, |s| s.node_id);
+            let node_id = self
+                .streams
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .first()
+                .map_or(0, |s| s.node_id);
             return PipeWireAccess::NodeId(node_id);
         };
 
@@ -776,6 +1006,7 @@ impl SessionHandle for PortalGenericSessionHandle {
                         height: Some(raw.height),
                         stride: Some(raw.stride),
                         format,
+                        monitor_index: Some(raw.node_id),
                     };
                     if tx.send(converted).is_err() {
                         break;
@@ -785,7 +1016,12 @@ impl SessionHandle for PortalGenericSessionHandle {
             })
         {
             error!("Failed to spawn raw-frame-bridge thread: {e}");
-            let node_id = self.streams.first().map_or(0, |s| s.node_id);
+            let node_id = self
+                .streams
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .first()
+                .map_or(0, |s| s.node_id);
             return PipeWireAccess::NodeId(node_id);
         }
 
@@ -793,11 +1029,44 @@ impl SessionHandle for PortalGenericSessionHandle {
     }
 
     fn streams(&self) -> Vec<StreamInfo> {
-        self.streams.clone()
+        self.streams
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    async fn update_streams(&self, streams: Vec<StreamInfo>) {
+        let mappings = output_mappings(&streams, &self.mapping_meta);
+        *self
+            .streams
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = streams;
+        self.input_backend
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_stream_mappings(mappings);
     }
 
     fn session_type(&self) -> SessionType {
         SessionType::PortalGeneric
+    }
+
+    fn capture_cursor_mode(&self) -> Option<crate::session::strategy::CursorMode> {
+        Some(self.cursor_mode)
+    }
+
+    fn prompt_repaint(&self) {
+        for &output_global_name in &self.captured_outputs {
+            // The frame itself isn't wanted, only the compositor drawing one.
+            let (reply, _discarded) = tokio::sync::oneshot::channel();
+            let command = xdg_desktop_portal_generic::wayland::CaptureCommand::CaptureScreenshot {
+                output_global_name,
+                reply,
+            };
+            if let Err(e) = self.repaint_tx.send(command) {
+                debug!("Couldn't ask output {output_global_name} for a repaint: {e}");
+            }
+        }
     }
 
     async fn notify_keyboard_keycode(&self, keycode: i32, pressed: bool) -> Result<()> {
@@ -856,6 +1125,8 @@ impl SessionHandle for PortalGenericSessionHandle {
         // Look up that stream's dimensions so the backend can normalize.
         let (x_extent, y_extent) = self
             .streams
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .find(|s| s.node_id == stream_id)
             .map_or((0, 0), |s| (s.width, s.height));
@@ -966,6 +1237,49 @@ impl SessionHandle for PortalGenericSessionHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stream(node_id: u32, x: i32, width: u32) -> StreamInfo {
+        StreamInfo {
+            node_id,
+            width,
+            height: 800,
+            position_x: x,
+            position_y: 0,
+            pipewire_serial: None,
+        }
+    }
+
+    #[test]
+    fn two_outputs_get_a_mapping_each_with_what_the_capture_reported() {
+        let streams = [stream(48, 0, 1280), stream(50, 1280, 1920)];
+        let meta = [
+            (48, Some("output:Virtual-1".to_string()), 1),
+            (50, Some("output:HEADLESS-1".to_string()), 2),
+        ];
+
+        let mappings = output_mappings(&streams, &meta);
+
+        assert_eq!(mappings.len(), 2);
+        assert_eq!(mappings[1].stream_node_id, 50);
+        assert_eq!((mappings[1].x, mappings[1].width), (1280, 1920));
+        assert_eq!(mappings[1].mapping_id.as_deref(), Some("output:HEADLESS-1"));
+        assert_eq!(mappings[1].scale, 2);
+    }
+
+    #[test]
+    fn a_stream_the_capture_never_reported_gets_no_mapping_id_and_scale_one() {
+        let streams = [stream(48, 0, 1280), stream(99, 1280, 1280)];
+
+        let mappings = output_mappings(&streams, &[(48, None, 1)]);
+
+        assert_eq!(mappings[1].mapping_id, None);
+        assert_eq!(mappings[1].scale, 1);
+    }
+
+    #[test]
+    fn a_single_output_gets_no_table() {
+        assert!(output_mappings(&[stream(48, 0, 1280)], &[(48, None, 1)]).is_empty());
+    }
 
     #[test]
     fn test_current_time_usec() {

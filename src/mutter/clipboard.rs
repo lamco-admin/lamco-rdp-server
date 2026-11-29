@@ -10,21 +10,9 @@ use std::{collections::HashMap, io::Write};
 use anyhow::{Context, Result};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
-use zbus::zvariant::{OwnedObjectPath, Value};
+use zbus::{OwnedObjectPath, Variant};
 
 use super::remote_desktop::MutterRemoteDesktopSession;
-
-/// Supported MIME types for clipboard sharing
-const CLIPBOARD_MIME_TYPES: &[&str] = &[
-    "text/plain;charset=utf-8",
-    "text/plain",
-    "UTF8_STRING",
-    "STRING",
-    "TEXT",
-    "text/html",
-    "image/png",
-    "image/bmp",
-];
 
 /// Mutter clipboard manager
 ///
@@ -137,15 +125,14 @@ impl MutterClipboard {
     pub(crate) async fn enable(&self) -> Result<()> {
         let proxy = self.session_proxy().await?;
 
-        let mut options: HashMap<String, Value<'_>> = HashMap::new();
-        // Advertise the MIME types we can handle.
-        // Must be 'as' (array of strings), not 'av' (array of variants).
-        // Mutter expects GVariant type 'as' per grd's serialize_mime_type_tables().
-        let mime_types: Vec<String> = CLIPBOARD_MIME_TYPES
-            .iter()
-            .map(|&s| s.to_string())
-            .collect();
-        options.insert("mime-types".to_string(), Value::new(mime_types));
+        // No "mime-types" option. Mutter treats it as "the client already has
+        // content of these types" and performs SetSelection atomically with the
+        // enable, making this session own the VM clipboard with no content
+        // behind it. That wiped the local clipboard on every connect and rebind,
+        // and every later read hit "Tried to read own selection".
+        // Ownership is taken only by an explicit SetSelection when the RDP
+        // client actually copies.
+        let options: HashMap<String, Variant<'_>> = HashMap::new();
 
         proxy.enable_clipboard(options).await?;
 
@@ -176,10 +163,10 @@ impl MutterClipboard {
     pub(crate) async fn set_selection(&self, mime_types: &[String]) -> Result<()> {
         let proxy = self.session_proxy().await?;
 
-        let mut options: HashMap<String, Value<'_>> = HashMap::new();
+        let mut options: HashMap<String, Variant<'_>> = HashMap::new();
         // Must be 'as' (array of strings), not 'av' (array of variants).
         let types: Vec<String> = mime_types.to_vec();
-        options.insert("mime-types".to_string(), Value::new(types));
+        options.insert("mime-types".to_string(), Variant::new(types));
 
         proxy.set_selection(options).await?;
         debug!(
@@ -346,18 +333,5 @@ impl std::fmt::Debug for MutterClipboard {
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
             )
             .finish()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_clipboard_mime_types() {
-        // Verify we have the essential MIME types
-        assert!(CLIPBOARD_MIME_TYPES.contains(&"text/plain;charset=utf-8"));
-        assert!(CLIPBOARD_MIME_TYPES.contains(&"text/plain"));
-        assert!(CLIPBOARD_MIME_TYPES.contains(&"image/png"));
     }
 }

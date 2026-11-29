@@ -15,6 +15,7 @@
 
 pub mod events;
 mod manager;
+pub mod polkit;
 
 use std::sync::Arc;
 
@@ -56,6 +57,9 @@ pub struct ServerState {
     /// Runtime statistics
     pub stats: RuntimeStats,
 
+    /// The connected clients, as the event relay sees them connect and leave.
+    pub clients: Vec<ClientInfo>,
+
     /// Active session strategy type (e.g., "Portal", "wlr-direct", "Mutter Direct API")
     pub session_type: String,
 }
@@ -69,6 +73,7 @@ impl Default for ServerState {
             start_time: None,
             config_path: String::new(),
             stats: RuntimeStats::default(),
+            clients: Vec::new(),
             session_type: String::new(),
         }
     }
@@ -80,6 +85,11 @@ pub enum ServerStatus {
     #[default]
     Stopped,
     Starting,
+    /// Listening, with no desktop session until a client signs in (`desktop_session =
+    /// "on-connect"`, or the session let go while nobody's connected).
+    Listening,
+    /// Listening, while the desktop's permission dialog waits for an answer.
+    Waiting,
     Running,
     Error,
 }
@@ -89,6 +99,8 @@ impl std::fmt::Display for ServerStatus {
         match self {
             Self::Stopped => write!(f, "stopped"),
             Self::Starting => write!(f, "starting"),
+            Self::Listening => write!(f, "listening"),
+            Self::Waiting => write!(f, "waiting"),
             Self::Running => write!(f, "running"),
             Self::Error => write!(f, "error"),
         }
@@ -100,6 +112,8 @@ impl From<&str> for ServerStatus {
         match s.to_lowercase().as_str() {
             "stopped" => Self::Stopped,
             "starting" => Self::Starting,
+            "listening" => Self::Listening,
+            "waiting" => Self::Waiting,
             "running" => Self::Running,
             "error" => Self::Error,
             _ => Self::Stopped,
@@ -155,8 +169,20 @@ pub fn new_shared_state() -> SharedServerState {
 pub async fn start_service(
     use_system_bus: bool,
     state: SharedServerState,
-) -> Result<Connection, zbus::Error> {
-    let manager = RdpServerManager::new(state);
+) -> Result<
+    (
+        Connection,
+        tokio::sync::mpsc::UnboundedReceiver<ServerCommand>,
+    ),
+    zbus::Error,
+> {
+    // The receiver goes to whoever holds the running server (main), which acts on DisconnectClient.
+    let (manager, commands) = RdpServerManager::with_command_channel(state);
+    let manager = if use_system_bus {
+        manager.on_system_bus()
+    } else {
+        manager
+    };
 
     let connection = if use_system_bus {
         Connection::system().await?
@@ -179,7 +205,7 @@ pub async fn start_service(
         if use_system_bus { "system" } else { "session" }
     );
 
-    Ok(connection)
+    Ok((connection, commands))
 }
 
 /// Wire health monitoring sources into the D-Bus manager after session setup.
@@ -214,6 +240,8 @@ mod tests {
     fn test_server_status_from_str() {
         assert_eq!(ServerStatus::from("stopped"), ServerStatus::Stopped);
         assert_eq!(ServerStatus::from("RUNNING"), ServerStatus::Running);
+        assert_eq!(ServerStatus::from("waiting"), ServerStatus::Waiting);
+        assert_eq!(ServerStatus::from("listening"), ServerStatus::Listening);
     }
 
     #[test]

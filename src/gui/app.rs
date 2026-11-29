@@ -6,14 +6,23 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use iced::{
     Alignment, Element, Length, Subscription, Task,
-    widget::{button, column, container, image, row, scrollable, text},
+    widget::{button, column, container, image, responsive, row, scrollable, text},
 };
 use tracing::debug;
 
 use crate::gui::widgets::space;
 
-/// Lamb head logo icon (48x48 PNG)
-static LOGO_ICON: &[u8] = include_bytes!("../../data/icons/io.lamco.rdp-server-48.png");
+/// Lamb head logo icon (48x48 PNG).
+///
+/// One handle for the life of the GUI: iced caches a decoded image by its
+/// handle's id, and `Handle::from_bytes` makes a new id each call, so building
+/// it in `view()` re-decoded the logo on every redraw and it blinked while the
+/// server was running (the view redraws every 100 ms then).
+static LOGO_ICON: std::sync::LazyLock<image::Handle> = std::sync::LazyLock::new(|| {
+    image::Handle::from_bytes(
+        include_bytes!("../../data/icons/io.lamco.rdp-server-48.png").as_slice(),
+    )
+});
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
@@ -23,10 +32,23 @@ use crate::{
         message::{DamageTrackingPreset, EgfxPreset, Message, PerformancePreset},
         server_connection::{ConnectionMode, ServerConnection},
         server_process::ServerLogLine,
-        state::{AppState, CertGenState, LogLevel, LogLine, MessageLevel, Tab, TabCategory},
+        state::{
+            AppState, CertGenState, LogLevel, LogLine, MessageLevel, PendingAction, Tab,
+            TabCategory,
+        },
         tabs, theme as app_theme,
     },
 };
+
+/// Shown when the configured certificate files are missing; cleared once
+/// the GUI generates them.
+/// The header needs about 1,110 pixels on one line with the server running (Stop and Restart
+/// are wider than Start Server) and a development build's longer build line. In a narrower
+/// window its groups wrap; the default window is this wide.
+const HEADER_ONE_LINE_WIDTH: f32 = 1200.0;
+
+const CERTS_MISSING_WARNING: &str =
+    "TLS certificates not found. Please generate or provide certificates to start the server.";
 
 pub struct ConfigGuiApp {
     pub state: AppState,
@@ -43,6 +65,8 @@ pub struct ConfigGuiApp {
     pending_connection: Arc<Mutex<Option<ServerConnection>>>,
     /// Incremented on each D-Bus reconnect to restart the signal subscription
     dbus_connection_generation: u64,
+    /// When the spawned server was last restarted after losing its capture session
+    session_loss_restarts: Vec<std::time::Instant>,
 }
 
 impl Default for ConfigGuiApp {
@@ -55,6 +79,7 @@ impl Default for ConfigGuiApp {
             connection_mode: ConnectionMode::Disconnected,
             pending_connection: Arc::new(Mutex::new(None)),
             dbus_connection_generation: 0,
+            session_loss_restarts: Vec::new(),
         }
     }
 }
@@ -68,8 +93,8 @@ async fn file_chooser_portal_available() -> bool {
     async fn probe() -> zbus::Result<bool> {
         let conn = zbus::Connection::session().await?;
         let proxy = zbus::fdo::IntrospectableProxy::builder(&conn)
-            .destination("org.freedesktop.portal.Desktop")?
-            .path("/org/freedesktop/portal/desktop")?
+            .destination("org.freedesktop.portal.Desktop")
+            .path("/org/freedesktop/portal/desktop")
             .build()
             .await?;
         Ok(proxy
@@ -80,14 +105,96 @@ async fn file_chooser_portal_available() -> bool {
     probe().await.unwrap_or(false)
 }
 
+/// Whether the secret store holds an NLA password.
+async fn nla_password_present() -> Result<bool, String> {
+    crate::security::nla_password::load()
+        .await
+        .map(|p| p.is_some())
+        .map_err(|e| format!("{e:#}"))
+}
+
 impl ConfigGuiApp {
+    /// Reads `path` for editing, in the background.
+    fn open_file(path: PathBuf) -> Task<Message> {
+        Task::perform(
+            async move {
+                crate::gui::file_ops::load_for_editing(&path)
+                    .map(|loaded| (path.clone(), loaded))
+                    .map_err(|reason| format!("{} wasn't opened, because {reason}", path.display()))
+            },
+            Message::ConfigLoaded,
+        )
+    }
+
+    /// Why Save must not run now, if it mustn't.
+    fn save_refusal(&mut self) -> Option<String> {
+        if let Some(reason) = &self.state.load_error {
+            return Some(format!(
+                "Not saved: {} couldn't be read ({reason}), and saving would replace it with \
+                 these defaults. Fix the file and open it again, or choose Start From Defaults.",
+                self.state.config_path.display()
+            ));
+        }
+        self.revalidate();
+        let errors = &self.state.validation.errors;
+        errors.first().map(|first| {
+            format!(
+                "Not saved: {} setting(s) aren't valid. {}: {}",
+                errors.len(),
+                first.field,
+                first.message
+            )
+        })
+    }
+
+    /// What a save needs: the configuration the file's text stands for, the edited one, the text.
+    fn save_inputs(&self) -> (Config, Config, Option<String>) {
+        (
+            self.state.baseline.clone(),
+            self.state.config.clone(),
+            self.state.file_text.clone(),
+        )
+    }
+
+    /// Asks the running server for its build over D-Bus. A server the GUI just started registers
+    /// on the bus a moment after it starts, so this tries for a few seconds.
+    fn fetch_server_build() -> Task<Message> {
+        Task::perform(
+            async {
+                let mut last = "the server isn't on D-Bus".to_string();
+                for _ in 0..10 {
+                    if let Some(client) = crate::gui::dbus_client::DbusClient::try_connect().await {
+                        match client.build_info().await {
+                            Ok(build) => return Ok(build),
+                            Err(e) => last = e,
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Err(last)
+            },
+            Message::ServerBuildFetched,
+        )
+    }
+
     pub fn new() -> (Self, Task<Message>) {
-        let app = Self::default();
+        let mut app = Self::default();
+        app.revalidate();
 
         let tasks = Task::batch([
             Task::perform(async {}, |()| Message::RefreshCapabilities),
             Task::perform(async {}, |()| Message::VideoDetectGpus),
             Task::perform(async {}, |()| Message::CheckCertificates),
+            Task::perform(nla_password_present(), Message::SecurityNlaPasswordStatus),
+            // KDE's pre-authorisation, where it can be read (a native install on KDE)
+            if crate::gui::kde_preauth::on_kde() && !crate::config::is_sandboxed() {
+                Task::perform(
+                    crate::gui::kde_preauth::granted(),
+                    Message::ServerKdePreauthStatus,
+                )
+            } else {
+                Task::none()
+            },
             // Try to detect existing D-Bus server on startup
             Task::perform(async {}, |()| Message::TryDbusConnect),
             // Probe whether a FileChooser portal exists (browse buttons work)
@@ -95,6 +202,13 @@ impl ConfigGuiApp {
                 file_chooser_portal_available(),
                 Message::FileDialogPortalChecked,
             ),
+            // LAMCO_GUI_START=1 presses Start once at launch: A desktop's autostart entry can open the GUI with the
+            // server running, and the release test starts a sandbox's first server without driving the pointer.
+            if std::env::var_os("LAMCO_GUI_START").is_some() {
+                Task::perform(async {}, |()| Message::StartServer)
+            } else {
+                Task::none()
+            },
         ]);
 
         (app, tasks)
@@ -127,6 +241,61 @@ impl ConfigGuiApp {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        // Messages that arrive often and never touch a setting skip the revalidation.
+        let quiet = matches!(
+            message,
+            Message::Noop
+                | Message::Tick
+                | Message::PollServerLogs
+                | Message::ServerLogReceived(..)
+                | Message::LogLineReceived(..)
+                | Message::LiveMetricsUpdated { .. }
+                | Message::DbusHealthCheck(..)
+                | Message::DbusServerStateChanged(..)
+                | Message::ServerStatusUpdated(..)
+                | Message::CapabilityDegradationsFetched(..)
+                | Message::ValidateConfig
+                | Message::ValidationComplete(..)
+        );
+        if quiet {
+            let task = self.handle(message);
+            self.note_server_restart();
+            return task;
+        }
+        let before = crate::gui::state::EditStrings::from_config(&self.state.config);
+        let task = self.handle(message);
+        let after = crate::gui::state::EditStrings::from_config(&self.state.config);
+        self.state.edit_strings.follow_config(&before, &after);
+        self.revalidate();
+        self.note_server_restart();
+        task
+    }
+
+    /// A server seen stopped or starting reads the file afresh, so a save made while the old one
+    /// ran no longer waits on a restart.
+    fn note_server_restart(&mut self) {
+        if self.state.pending_restart && !self.state.server_status.is_running() {
+            self.state.pending_restart = false;
+        }
+    }
+
+    /// Validates the configuration and the edit fields, so the footer and Save always see the
+    /// current state. A numeric field whose text didn't reach the configuration is an error.
+    fn revalidate(&mut self) {
+        let mut result = crate::gui::validation::validate_config(&self.state.config);
+        let shown = crate::gui::state::EditStrings::from_config(&self.state.config);
+        for field in self.state.edit_strings.unapplied_fields(&shown) {
+            result.errors.push(crate::gui::state::ValidationError {
+                field: field.to_string(),
+                message: "isn't a value this setting takes, so it still holds its saved value"
+                    .to_string(),
+            });
+        }
+        result.is_valid = result.errors.is_empty();
+        self.state.validation = result.into();
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Noop => Task::none(),
             Message::TabSelected(tab) => {
@@ -183,6 +352,42 @@ impl ConfigGuiApp {
             }
             Message::ServerViewOnlyToggled(val) => {
                 self.state.config.server.view_only = val;
+                self.state.mark_dirty();
+                Task::none()
+            }
+            Message::ServerPreferNoDialogToggled(on) => {
+                self.state.config.server.prefer_no_dialog = on;
+                self.state.mark_dirty();
+                Task::none()
+            }
+            Message::ServerReleaseWhenIdleToggled(on) => {
+                self.state.config.server.release_when_idle = on;
+                self.state.mark_dirty();
+                Task::none()
+            }
+            Message::ServerUnlockOnSignInToggled(on) => {
+                self.state.config.server.unlock_on_sign_in = on;
+                self.state.mark_dirty();
+                Task::none()
+            }
+            Message::ServerDesktopOnConnectToggled(on) => {
+                self.state.config.server.desktop_session =
+                    if on { "on-connect" } else { "at-start" }.to_string();
+                self.state.mark_dirty();
+                Task::none()
+            }
+            Message::ServerUdpTransportToggled(val) => {
+                self.state.config.udp_transport.enabled = val;
+                self.state.mark_dirty();
+                Task::none()
+            }
+            Message::ServerUdpBindAddrChanged(addr) => {
+                self.state.edit_strings.udp_bind_addr.clone_from(&addr);
+                self.state.config.udp_transport.bind_addr = if addr.trim().is_empty() {
+                    None
+                } else {
+                    Some(addr.trim().to_string())
+                };
                 self.state.mark_dirty();
                 Task::none()
             }
@@ -327,15 +532,6 @@ impl ConfigGuiApp {
                 }
                 Task::none()
             }
-            Message::SecurityEnableNlaToggled(val) => {
-                // Legacy handler: map to security_mode for backward compat
-                self.state.config.security.enable_nla = val;
-                if val {
-                    self.state.config.security.security_mode = "hybrid".to_string();
-                }
-                self.state.mark_dirty();
-                Task::none()
-            }
             Message::SecurityModeChanged(mode) => {
                 self.state.config.security.security_mode = mode;
                 self.state.mark_dirty();
@@ -348,6 +544,86 @@ impl ConfigGuiApp {
             }
             Message::SecurityRequireTls13Toggled(val) => {
                 self.state.config.security.require_tls_13 = val;
+                self.state.mark_dirty();
+                Task::none()
+            }
+            Message::SecurityNlaUsernameChanged(name) => {
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    self.state.config.security.credssp_credentials = None;
+                } else {
+                    let domain = self
+                        .state
+                        .config
+                        .security
+                        .credssp_credentials
+                        .as_ref()
+                        .and_then(|c| c.domain.clone());
+                    // A password still in the file is kept; the GUI never writes one there.
+                    let password = self
+                        .state
+                        .config
+                        .security
+                        .credssp_credentials
+                        .as_ref()
+                        .map(|c| c.password.clone())
+                        .unwrap_or_default();
+                    self.state.config.security.credssp_credentials =
+                        Some(crate::config::types::CredsspCredentials {
+                            username: name,
+                            password,
+                            domain,
+                        });
+                }
+                self.state.mark_dirty();
+                Task::none()
+            }
+            Message::SecurityNlaPasswordInput(password) => {
+                self.state.nla_password_input = password;
+                Task::none()
+            }
+            Message::SecurityNlaPasswordStore => {
+                let password = std::mem::take(&mut self.state.nla_password_input);
+                if password.is_empty() {
+                    return Task::none();
+                }
+                Task::perform(
+                    async move {
+                        crate::security::nla_password::save(&password)
+                            .await
+                            .map(|()| true)
+                            .map_err(|e| format!("{e:#}"))
+                    },
+                    Message::SecurityNlaPasswordStatus,
+                )
+            }
+            Message::SecurityNlaPasswordClear => Task::perform(
+                async {
+                    crate::security::nla_password::clear()
+                        .await
+                        .map(|()| false)
+                        .map_err(|e| format!("{e:#}"))
+                },
+                Message::SecurityNlaPasswordStatus,
+            ),
+            Message::ServerKdePreauthToggled(grant) => Task::perform(
+                crate::gui::kde_preauth::set(grant),
+                Message::ServerKdePreauthStatus,
+            ),
+            Message::ServerKdePreauthStatus(status) => {
+                if let Err(ref e) = status {
+                    self.state
+                        .add_message(MessageLevel::Error, format!("KDE's permission store: {e}"));
+                }
+                self.state.kde_preauthorized = Some(status);
+                Task::none()
+            }
+            Message::SecurityNlaPasswordStatus(status) => {
+                self.state.nla_password_stored = Some(status);
+                Task::none()
+            }
+            Message::SecuritySecretPortalChanged(mode) => {
+                self.state.config.security.secret_portal = mode;
                 self.state.mark_dirty();
                 Task::none()
             }
@@ -388,13 +664,6 @@ impl ConfigGuiApp {
                 Task::none()
             }
 
-            Message::ProcessorTargetFpsChanged(val) => {
-                if let Ok(v) = val.parse() {
-                    self.state.config.video_pipeline.processor.target_fps = v;
-                    self.state.mark_dirty();
-                }
-                Task::none()
-            }
             Message::ProcessorMaxQueueDepthChanged(val) => {
                 self.state.edit_strings.max_queue_depth.clone_from(&val);
                 if let Ok(v) = val.parse() {
@@ -527,9 +796,16 @@ impl ConfigGuiApp {
                 Task::none()
             }
             Message::ClipboardMaxSizeChanged(val) => {
+                // The field is in MB; the setting is in bytes.
                 self.state.edit_strings.max_size_mb.clone_from(&val);
-                if let Ok(mb) = val.parse::<usize>() {
-                    self.state.config.clipboard.max_size = mb * 1024 * 1024;
+                if let Some(bytes) = crate::gui::state::unscaled(&val, crate::gui::state::MIB) {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "unscaled returns a rounded, non-negative value"
+                    )]
+                    let bytes = bytes as usize;
+                    self.state.config.clipboard.max_size = bytes;
                     self.state.mark_dirty();
                 }
                 Task::none()
@@ -538,6 +814,19 @@ impl ConfigGuiApp {
                 self.state.edit_strings.rate_limit.clone_from(&val);
                 if let Ok(v) = val.parse() {
                     self.state.config.clipboard.rate_limit_ms = v;
+                    self.state.mark_dirty();
+                }
+                Task::none()
+            }
+            Message::ClipboardPastedFilesChanged(storage) => {
+                self.state.config.clipboard.pasted_files = storage;
+                self.state.mark_dirty();
+                Task::none()
+            }
+            Message::ClipboardPastedFileHoursChanged(val) => {
+                self.state.edit_strings.pasted_file_hours.clone_from(&val);
+                if let Ok(hours) = val.trim().parse() {
+                    self.state.config.clipboard.pasted_file_hours = hours;
                     self.state.mark_dirty();
                 }
                 Task::none()
@@ -562,6 +851,26 @@ impl ConfigGuiApp {
                 self.state.mark_dirty();
                 Task::none()
             }
+            Message::AudioInputEnabledToggled(val) => {
+                self.state.config.audio_input.enabled = val;
+                self.state.mark_dirty();
+                Task::none()
+            }
+            Message::AudioInputSampleRateChanged(rate) => {
+                self.state.config.audio_input.sample_rate = rate;
+                self.state.mark_dirty();
+                Task::none()
+            }
+            Message::AudioInputChannelsChanged(channels) => {
+                self.state.config.audio_input.channels = channels;
+                self.state.mark_dirty();
+                Task::none()
+            }
+            Message::AudioInputFrameMsChanged(ms) => {
+                self.state.config.audio_input.frame_ms = ms;
+                self.state.mark_dirty();
+                Task::none()
+            }
             Message::AudioCodecChanged(codec) => {
                 self.state.config.audio.codec = codec;
                 self.state.mark_dirty();
@@ -583,9 +892,12 @@ impl ConfigGuiApp {
                 Task::none()
             }
             Message::AudioOpusBitrateChanged(val) => {
+                // The field is in kbps; the setting is in bits per second.
                 self.state.edit_strings.audio_opus_bitrate.clone_from(&val);
-                if let Ok(kbps) = val.parse::<u32>() {
-                    self.state.config.audio.opus_bitrate = kbps * 1000; // Convert kbps to bps
+                if let Some(bps) = crate::gui::state::unscaled(&val, 1000.0)
+                    .and_then(|v| u32::try_from(v as u64).ok())
+                {
+                    self.state.config.audio.opus_bitrate = bps;
                     self.state.mark_dirty();
                 }
                 Task::none()
@@ -621,8 +933,9 @@ impl ConfigGuiApp {
 
             Message::PerformancePresetSelected(preset) => {
                 apply_performance_preset(&mut self.state.config.performance, preset);
-                self.state.active_preset = Some(preset.to_string().to_lowercase());
+                // After mark_dirty, which clears the highlight for manual edits.
                 self.state.mark_dirty();
+                self.state.active_preset = Some(preset.to_string().to_lowercase());
                 Task::none()
             }
             Message::PerformanceEncoderThreadsChanged(val) => {
@@ -675,12 +988,22 @@ impl ConfigGuiApp {
                 self.state.mark_dirty();
                 Task::none()
             }
+            Message::MonitoringMetricsEndpointToggled(on) => {
+                self.state.config.monitoring.metrics_endpoint = on;
+                self.state.mark_dirty();
+                Task::none()
+            }
             Message::PerformanceAdaptiveFpsToggleExpanded => {
                 self.state.adaptive_fps_expanded = !self.state.adaptive_fps_expanded;
                 Task::none()
             }
             Message::AdaptiveFpsEnabledToggled(val) => {
                 self.state.config.performance.adaptive_fps.enabled = val;
+                self.state.mark_dirty();
+                Task::none()
+            }
+            Message::PerformanceHealthAwareBackoffToggled(val) => {
+                self.state.config.performance.health_aware_backoff = val;
                 self.state.mark_dirty();
                 Task::none()
             }
@@ -820,7 +1143,22 @@ impl ConfigGuiApp {
                 Task::none()
             }
             Message::LoggingLogDirSelected(path) => {
-                if let Some(p) = path {
+                if let Some(mut p) = path {
+                    // A sandboxed GUI gets the folder as a document-portal path,
+                    // which the server, another process, can't create or write.
+                    if crate::gui::validation::is_document_portal_path(&p) {
+                        let own = crate::gui::validation::sandboxed_log_dir();
+                        self.state.add_message(
+                            MessageLevel::Info,
+                            format!(
+                                "The file picker gave a path only this window can use ({}); \
+                                 the server logs to {} instead",
+                                p.display(),
+                                own.display()
+                            ),
+                        );
+                        p = own;
+                    }
                     // Update both config and edit_strings so UI displays the selection
                     self.state.edit_strings.log_dir = p.display().to_string();
                     self.state.config.logging.log_dir = Some(p);
@@ -848,18 +1186,14 @@ impl ConfigGuiApp {
             }
             Message::EgfxPresetSelected(preset) => {
                 apply_egfx_preset(&mut self.state.config.egfx, preset);
+                // After mark_dirty, which clears the highlight for manual edits.
+                self.state.mark_dirty();
                 self.state.active_preset =
                     Some(format!("egfx_{}", preset.to_string().to_lowercase()));
-                self.state.mark_dirty();
                 Task::none()
             }
             Message::EgfxToggleExpertMode => {
                 self.state.egfx_expert_mode = !self.state.egfx_expert_mode;
-                Task::none()
-            }
-            Message::EgfxH264LevelChanged(level) => {
-                self.state.config.egfx.h264_level = level;
-                self.state.mark_dirty();
                 Task::none()
             }
             Message::EgfxH264BitrateChanged(val) => {
@@ -904,6 +1238,11 @@ impl ConfigGuiApp {
                 self.state.mark_dirty();
                 Task::none()
             }
+            Message::EgfxH264ContentModeChanged(mode) => {
+                self.state.config.egfx.h264_content_mode = mode;
+                self.state.mark_dirty();
+                Task::none()
+            }
             Message::EgfxQpMinChanged(val) => {
                 self.state.edit_strings.qp_min.clone_from(&val);
                 if let Ok(v) = val.parse() {
@@ -924,6 +1263,202 @@ impl ConfigGuiApp {
                 self.state.edit_strings.qp_default.clone_from(&val);
                 if let Ok(v) = val.parse() {
                     self.state.config.egfx.qp_default = v;
+                    self.state.mark_dirty();
+                }
+                Task::none()
+            }
+            Message::EncodingAdaptationEnabledToggled(val) => {
+                self.state.config.egfx.encoding_adaptation.enabled = val;
+                self.state.mark_dirty();
+                Task::none()
+            }
+            Message::MulticodecEnabledToggled(val) => {
+                self.state.config.egfx.multicodec.enabled = val;
+                self.state.mark_dirty();
+                Task::none()
+            }
+            Message::MulticodecH264EnterMsChanged(val) => {
+                self.state
+                    .edit_strings
+                    .multicodec_h264_enter_ms
+                    .clone_from(&val);
+                if let Ok(v) = val.parse() {
+                    self.state.config.egfx.multicodec.h264_enter_ms = v;
+                    self.state.mark_dirty();
+                }
+                Task::none()
+            }
+            Message::MulticodecH264LeaveMsChanged(val) => {
+                self.state
+                    .edit_strings
+                    .multicodec_h264_leave_ms
+                    .clone_from(&val);
+                if let Ok(v) = val.parse() {
+                    self.state.config.egfx.multicodec.h264_leave_ms = v;
+                    self.state.mark_dirty();
+                }
+                Task::none()
+            }
+            Message::MulticodecLargeChangePercentChanged(val) => {
+                self.state
+                    .edit_strings
+                    .multicodec_large_change_percent
+                    .clone_from(&val);
+                if let Ok(v) = val.parse() {
+                    self.state.config.egfx.multicodec.large_change_percent = v;
+                    self.state.mark_dirty();
+                }
+                Task::none()
+            }
+            Message::MulticodecLosslessTileMaxBytesChanged(val) => {
+                self.state
+                    .edit_strings
+                    .multicodec_lossless_tile_max_bytes
+                    .clone_from(&val);
+                if let Ok(v) = val.parse() {
+                    self.state.config.egfx.multicodec.lossless_tile_max_bytes = v;
+                    self.state.mark_dirty();
+                }
+                Task::none()
+            }
+            Message::MulticodecRefreshKbpsChanged(val) => {
+                self.state
+                    .edit_strings
+                    .multicodec_refresh_kbps
+                    .clone_from(&val);
+                if let Ok(v) = val.parse() {
+                    self.state.config.egfx.multicodec.refresh_kbps = v;
+                    self.state.mark_dirty();
+                }
+                Task::none()
+            }
+            Message::MulticodecSettleMsChanged(val) => {
+                self.state
+                    .edit_strings
+                    .multicodec_settle_ms
+                    .clone_from(&val);
+                if let Ok(v) = val.parse() {
+                    self.state.config.egfx.multicodec.settle_ms = v;
+                    self.state.mark_dirty();
+                }
+                Task::none()
+            }
+            Message::EncodingAdaptationMinBitrateChanged(val) => {
+                self.state
+                    .edit_strings
+                    .encoding_adaptation_min_bitrate
+                    .clone_from(&val);
+                if let Ok(v) = val.parse() {
+                    self.state.config.egfx.encoding_adaptation.min_bitrate_kbps = v;
+                    self.state.mark_dirty();
+                }
+                Task::none()
+            }
+            Message::EncodingAdaptationMaxBitrateChanged(val) => {
+                self.state
+                    .edit_strings
+                    .encoding_adaptation_max_bitrate
+                    .clone_from(&val);
+                if let Ok(v) = val.parse() {
+                    self.state.config.egfx.encoding_adaptation.max_bitrate_kbps = v;
+                    self.state.mark_dirty();
+                }
+                Task::none()
+            }
+            Message::EncodingAdaptationBandwidthWindowChanged(val) => {
+                self.state
+                    .edit_strings
+                    .encoding_adaptation_bandwidth_window
+                    .clone_from(&val);
+                if let Ok(v) = val.parse() {
+                    self.state
+                        .config
+                        .egfx
+                        .encoding_adaptation
+                        .bandwidth_window_samples = v;
+                    self.state.mark_dirty();
+                }
+                Task::none()
+            }
+            Message::EncodingAdaptationCongestionSignalChanged(signal) => {
+                self.state.config.egfx.encoding_adaptation.congestion_signal = signal;
+                self.state.mark_dirty();
+                Task::none()
+            }
+            Message::EncodingAdaptationCongestionPersistenceChanged(val) => {
+                self.state
+                    .edit_strings
+                    .encoding_adaptation_congestion_persistence
+                    .clone_from(&val);
+                if let Ok(v) = val.parse() {
+                    self.state
+                        .config
+                        .egfx
+                        .encoding_adaptation
+                        .congestion_persistence = v;
+                    self.state.mark_dirty();
+                }
+                Task::none()
+            }
+            Message::EncodingAdaptationCongestionRttFloorChanged(val) => {
+                self.state
+                    .edit_strings
+                    .encoding_adaptation_congestion_rtt_floor
+                    .clone_from(&val);
+                if let Ok(v) = val.parse() {
+                    self.state
+                        .config
+                        .egfx
+                        .encoding_adaptation
+                        .congestion_rtt_floor_ms = v;
+                    self.state.mark_dirty();
+                }
+                Task::none()
+            }
+            Message::EncodingAdaptationBandwidthMinSamplesChanged(val) => {
+                self.state
+                    .edit_strings
+                    .encoding_adaptation_bandwidth_min_samples
+                    .clone_from(&val);
+                if let Ok(v) = val.parse() {
+                    self.state
+                        .config
+                        .egfx
+                        .encoding_adaptation
+                        .bandwidth_min_samples = v;
+                    self.state.mark_dirty();
+                }
+                Task::none()
+            }
+            Message::EncodingAdaptationBaseQpChanged(val) => {
+                self.state
+                    .edit_strings
+                    .encoding_adaptation_base_qp
+                    .clone_from(&val);
+                if let Ok(v) = val.parse() {
+                    self.state.config.egfx.encoding_adaptation.base_qp = v;
+                    self.state.mark_dirty();
+                }
+                Task::none()
+            }
+            Message::EncodingAdaptationMinQpChanged(val) => {
+                self.state
+                    .edit_strings
+                    .encoding_adaptation_min_qp
+                    .clone_from(&val);
+                if let Ok(v) = val.parse() {
+                    self.state.config.egfx.encoding_adaptation.min_qp = v;
+                    self.state.mark_dirty();
+                }
+                Task::none()
+            }
+            Message::EncodingAdaptationMaxQpChanged(val) => {
+                self.state
+                    .edit_strings
+                    .encoding_adaptation_max_qp
+                    .clone_from(&val);
+                if let Ok(v) = val.parse() {
+                    self.state.config.egfx.encoding_adaptation.max_qp = v;
                     self.state.mark_dirty();
                 }
                 Task::none()
@@ -1067,12 +1602,8 @@ impl ConfigGuiApp {
                 Task::none()
             }
             Message::HardwareEncodingVaapiDeviceChanged(device) => {
-                self.state.config.hardware_encoding.vaapi_device = PathBuf::from(device);
-                self.state.mark_dirty();
-                Task::none()
-            }
-            Message::HardwareEncodingDmabufZerocopyToggled(val) => {
-                self.state.config.hardware_encoding.enable_dmabuf_zerocopy = val;
+                self.state.config.hardware_encoding.vaapi_device = PathBuf::from(&device);
+                self.state.edit_strings.vaapi_device = device;
                 self.state.mark_dirty();
                 Task::none()
             }
@@ -1086,9 +1617,28 @@ impl ConfigGuiApp {
                 self.state.mark_dirty();
                 Task::none()
             }
-            Message::HardwareEncodingPreferNvencToggled(val) => {
-                self.state.config.hardware_encoding.prefer_nvenc = val;
-                self.state.mark_dirty();
+            Message::HardwareEncodingBackendMovedUp(index) => {
+                let backends = &mut self.state.config.hardware_encoding.backend_priority;
+                if index > 0 && index < backends.len() {
+                    backends.swap(index - 1, index);
+                    self.state.mark_dirty();
+                }
+                Task::none()
+            }
+            Message::HardwareEncodingBackendRemoved(index) => {
+                let backends = &mut self.state.config.hardware_encoding.backend_priority;
+                if index < backends.len() {
+                    backends.remove(index);
+                    self.state.mark_dirty();
+                }
+                Task::none()
+            }
+            Message::HardwareEncodingBackendAdded(backend) => {
+                let backends = &mut self.state.config.hardware_encoding.backend_priority;
+                if !backends.contains(&backend) {
+                    backends.push(backend);
+                    self.state.mark_dirty();
+                }
                 Task::none()
             }
 
@@ -1102,6 +1652,11 @@ impl ConfigGuiApp {
             }
             Message::DisplayAllowResizeToggled(val) => {
                 self.state.config.display.allow_resize = val;
+                self.state.mark_dirty();
+                Task::none()
+            }
+            Message::DisplayResizeDrivesOutputModeToggled(val) => {
+                self.state.config.display.resize_drives_output_mode = val;
                 self.state.mark_dirty();
                 Task::none()
             }
@@ -1263,50 +1818,56 @@ impl ConfigGuiApp {
                 Message::ConfigFileSelected,
             ),
             Message::ConfigFileSelected(path) => {
-                if let Some(p) = path {
-                    let path_str = p.to_string_lossy().to_string();
-                    return Task::perform(
-                        async move { Config::load(&path_str).map_err(|e| e.to_string()) },
-                        Message::ConfigLoaded,
-                    );
+                let Some(p) = path else {
+                    return Task::none();
+                };
+                if self.state.is_dirty {
+                    // Opening another file would drop the edits: ask first.
+                    self.state.pending_action = Some(PendingAction::LoadConfig(p));
+                    self.state.confirm_discard_dialog = true;
+                    return Task::none();
                 }
-                Task::none()
+                Self::open_file(p)
             }
             Message::ConfigLoaded(result) => {
                 match result {
-                    Ok(config) => {
-                        self.state.config = config;
-                        self.state.edit_strings =
-                            crate::gui::state::EditStrings::from_config(&self.state.config);
-                        self.state.mark_clean();
+                    Ok((path, loaded)) => {
+                        self.state.adopt_file(path, loaded);
                         self.state.add_message(
                             MessageLevel::Success,
-                            "Configuration loaded successfully".to_string(),
+                            format!("Opened {}", self.state.config_path.display()),
                         );
                     }
                     Err(e) => {
-                        self.state.add_message(
-                            MessageLevel::Error,
-                            format!("Failed to load config: {e}"),
-                        );
+                        self.state.add_message(MessageLevel::Error, e);
                     }
                 }
                 Task::none()
             }
             Message::SaveConfig => {
-                // Sync GUI state to config before saving
+                if let Some(refusal) = self.save_refusal() {
+                    self.state.add_message(MessageLevel::Error, refusal);
+                    return Task::none();
+                }
                 self.state.sync_gui_state_to_config();
-                let config = self.state.config.clone();
+                let (baseline, config, text) = self.save_inputs();
                 let path = self.state.config_path.clone();
                 Task::perform(
-                    async move { crate::gui::file_ops::save_config(&config, &path) },
+                    async move {
+                        crate::gui::file_ops::save_edits(&baseline, &config, text.as_deref(), &path)
+                            .map(Some)
+                    },
                     Message::ConfigSaved,
                 )
             }
             Message::SaveConfigAs => {
-                // Sync GUI state to config before saving
+                if let Some(refusal) = self.save_refusal() {
+                    self.state.add_message(MessageLevel::Error, refusal);
+                    return Task::none();
+                }
                 self.state.sync_gui_state_to_config();
-                let config = self.state.config.clone();
+                // The new file starts as a copy of the current one's text, with the edits in it.
+                let (baseline, config, text) = self.save_inputs();
                 Task::perform(
                     async move {
                         let file = rfd::AsyncFileDialog::new()
@@ -1315,10 +1876,15 @@ impl ConfigGuiApp {
                             .save_file()
                             .await;
 
-                        if let Some(f) = file {
-                            crate::gui::file_ops::save_config(&config, f.path())
-                        } else {
-                            Ok(())
+                        match file {
+                            Some(f) => crate::gui::file_ops::save_edits(
+                                &baseline,
+                                &config,
+                                text.as_deref(),
+                                f.path(),
+                            )
+                            .map(Some),
+                            None => Ok(None),
                         }
                     },
                     Message::ConfigSaved,
@@ -1326,17 +1892,51 @@ impl ConfigGuiApp {
             }
             Message::ConfigSaved(result) => {
                 match result {
-                    Ok(()) => {
-                        self.state.mark_clean();
-                        self.state.add_message(
-                            MessageLevel::Success,
-                            "Configuration saved successfully".to_string(),
-                        );
+                    Ok(Some(saved)) => {
+                        let path = saved.path.display().to_string();
+                        self.state.adopt_save(saved);
+                        let text = if self.state.pending_restart {
+                            format!(
+                                "Saved {path}. The running server uses the new settings after it \
+                                 restarts."
+                            )
+                        } else {
+                            format!("Saved {path}")
+                        };
+                        self.state.add_message(MessageLevel::Success, text);
                     }
+                    Ok(None) => {}
                     Err(e) => {
                         self.state.add_message(MessageLevel::Error, e);
                     }
                 }
+                Task::none()
+            }
+            Message::StartFromDefaults => {
+                if self.state.load_error.is_none() {
+                    return Task::none();
+                }
+                let path = self.state.config_path.clone();
+                match crate::gui::file_ops::backup_config(&path) {
+                    Ok(copy) => self.state.add_message(
+                        MessageLevel::Info,
+                        format!(
+                            "Kept a copy of the unreadable file at {}. Saving now writes a new file.",
+                            copy.display()
+                        ),
+                    ),
+                    Err(e) if path.exists() => {
+                        self.state.add_message(
+                            MessageLevel::Error,
+                            format!("Couldn't keep a copy of {}: {e}. Nothing was changed.", path.display()),
+                        );
+                        return Task::none();
+                    }
+                    Err(_) => {}
+                }
+                self.state.load_error = None;
+                self.state.file_text = None;
+                self.state.mark_dirty();
                 Task::none()
             }
             Message::RestoreDefaults => {
@@ -1383,6 +1983,7 @@ impl ConfigGuiApp {
                 }
 
                 self.state.server_status = crate::gui::state::ServerStatus::Starting;
+                self.state.login_disabled = false;
                 self.state
                     .add_message(MessageLevel::Info, "Starting server...".to_string());
 
@@ -1442,14 +2043,18 @@ impl ConfigGuiApp {
                             };
                             self.state.add_message(MessageLevel::Success, msg);
 
+                            let mut tasks = vec![Self::fetch_server_build()];
                             // In Flatpak, register with Background portal so the server
                             // survives GUI close (GNOME 43+ kills unregistered bg processes)
                             if crate::config::is_flatpak() {
-                                return Task::perform(
-                                    crate::gui::server_process::register_background_portal(),
+                                tasks.push(Task::perform(
+                                    crate::gui::server_process::register_background_portal(
+                                        self.state.start_at_login,
+                                    ),
                                     |()| Message::Noop,
-                                );
+                                ));
                             }
+                            return Task::batch(tasks);
                         } else {
                             self.state.server_status = crate::gui::state::ServerStatus::Error(
                                 "Connection lost during handoff".to_string(),
@@ -1508,6 +2113,7 @@ impl ConfigGuiApp {
                                 MessageLevel::Success,
                                 "Connected to running server via D-Bus".to_string(),
                             );
+                            return Self::fetch_server_build();
                         }
                     }
                     Err(_) => {
@@ -1532,12 +2138,47 @@ impl ConfigGuiApp {
                                     "Connected to running server (PID {pid}, externally launched) — Stop will SIGTERM the process"
                                 ),
                             );
+                            self.state.server_build = None;
+                            self.state.server_build_note = Some(
+                                "it isn't reachable over D-Bus, so its build isn't known"
+                                    .to_string(),
+                            );
                         }
                     }
                 }
                 Task::none()
             }
+            Message::ServerBuildFetched(result) => {
+                match result {
+                    Ok(build) => {
+                        let gui = crate::build_info::BuildInfo::current();
+                        if !build.version.is_empty() && !gui.same_build(&build) {
+                            self.state.add_message(
+                                MessageLevel::Warning,
+                                format!(
+                                    "The running server isn't the same build as this GUI. \
+                                     Server: {}. GUI: {}.",
+                                    build.summary(),
+                                    gui.summary()
+                                ),
+                            );
+                        }
+                        self.state.server_build_note = build
+                            .version
+                            .is_empty()
+                            .then(|| "it's older than 1.4.6".to_string());
+                        self.state.server_build = Some(build).filter(|b| !b.version.is_empty());
+                    }
+                    Err(e) => {
+                        self.state.server_build = None;
+                        self.state.server_build_note = Some(format!("it didn't say ({e})"));
+                    }
+                }
+                Task::none()
+            }
             Message::StopServer => {
+                self.state.server_build = None;
+                self.state.server_build_note = None;
                 if let Some(mut connection) = self.server_connection.take() {
                     let mode = connection.mode();
                     self.state
@@ -1589,18 +2230,66 @@ impl ConfigGuiApp {
                 Task::none()
             }
             Message::ServerExited(exit_code) => {
+                self.state.server_build = None;
+                self.state.server_build_note = None;
                 self.server_connection = None;
                 self.log_receiver = None;
                 self.connection_mode = ConnectionMode::Disconnected;
+                self.state.server_status = crate::gui::state::ServerStatus::Stopped;
 
-                let msg = if let Some(code) = exit_code {
+                // The server stopped because its capture session died with the
+                // desktop's portal; a fresh one gets a new session from the stored
+                // grant. Bounded, so a portal that keeps dying can't loop us.
+                if exit_code == Some(crate::server::EXIT_SESSION_LOST) {
+                    const RESTART_WINDOW: Duration = Duration::from_secs(600);
+                    const MAX_RESTARTS: usize = 3;
+                    let now = std::time::Instant::now();
+                    self.session_loss_restarts
+                        .retain(|t| now.duration_since(*t) < RESTART_WINDOW);
+                    if self.session_loss_restarts.len() < MAX_RESTARTS {
+                        self.session_loss_restarts.push(now);
+                        self.state.add_message(
+                            MessageLevel::Warning,
+                            "The server lost its screen-capture session (the desktop's portal \
+                             stopped); starting it again"
+                                .to_string(),
+                        );
+                        return self.update(Message::StartServer);
+                    }
+                    self.state.add_message(
+                        MessageLevel::Error,
+                        "The server lost its screen-capture session three times in ten minutes; \
+                         not starting it again. Check the desktop's screen-sharing portal."
+                            .to_string(),
+                    );
+                    return Task::none();
+                }
+
+                let msg = if exit_code == Some(crate::server::EXIT_PERMISSION_DECLINED) {
+                    "The remote desktop was declined or stopped on the desktop, so the server \
+                     stopped. Start it again to be asked again."
+                        .to_string()
+                } else if exit_code == Some(crate::server::EXIT_DESKTOP_NOT_SHAREABLE) {
+                    "The server didn't start: This desktop offers no way to capture the screen, \
+                     so it can't be shared. The log names the desktop and what kind works."
+                        .to_string()
+                } else if exit_code == Some(crate::server::EXIT_CONFIG_REFUSED) {
+                    // The server's refusal names the setting to change. Pointing at the log left a
+                    // Flatpak's first start on KDE neon with nothing to go on (2026-11-28).
+                    self.state.start_failure_reason().map_or_else(
+                        || {
+                            "The server didn't start: With these settings no client could sign \
+                             in. The log says what to change."
+                                .to_string()
+                        },
+                        |reason| format!("The server didn't start: {reason}"),
+                    )
+                } else if let Some(code) = exit_code {
                     format!("Server exited with code {code}")
                 } else {
                     "Server exited".to_string()
                 };
-
-                self.state.server_status = crate::gui::state::ServerStatus::Stopped;
-                self.state.add_message(MessageLevel::Info, msg);
+                self.state.add_message(MessageLevel::Warning, msg);
                 Task::none()
             }
             Message::ServerLogReceived(message, level) => {
@@ -1622,12 +2311,43 @@ impl ConfigGuiApp {
                 Task::none()
             }
 
-            Message::RefreshCapabilities => Task::perform(
-                async { crate::gui::capabilities::detect_capabilities() },
-                Message::CapabilitiesDetected,
-            ),
+            Message::RefreshCapabilities => {
+                let detect_task = Task::perform(
+                    async { crate::gui::capabilities::detect_capabilities() },
+                    Message::CapabilitiesDetected,
+                );
+
+                // Live degradations come from the running server's own
+                // capability probe, over D-Bus -- only available when
+                // connected that way, unlike the subprocess-based detection
+                // above which works regardless of connection mode.
+                if self.connection_mode == ConnectionMode::DBus
+                    && let Some(ServerConnection::DBus(ref client)) = self.server_connection
+                {
+                    let proxy = client.clone_proxy();
+                    let degradations_task = Task::perform(
+                        async move {
+                            proxy
+                                .get_capability_degradations()
+                                .await
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(crate::gui::state::CapabilityDegradation::from)
+                                .collect::<Vec<_>>()
+                        },
+                        Message::CapabilityDegradationsFetched,
+                    );
+                    Task::batch([detect_task, degradations_task])
+                } else {
+                    detect_task
+                }
+            }
             Message::CapabilitiesDetected(caps) => {
                 self.state.detected_capabilities = caps.ok();
+                Task::none()
+            }
+            Message::CapabilityDegradationsFetched(degradations) => {
+                self.state.capability_degradations = degradations;
                 Task::none()
             }
             Message::VideoDetectGpus => {
@@ -1685,6 +2405,11 @@ impl ConfigGuiApp {
             }
             Message::NotificationsOnCertExpiryToggled(val) => {
                 self.state.config.notifications.on_cert_expiry = val;
+                self.state.mark_dirty();
+                Task::none()
+            }
+            Message::NotificationsOnConnectToggled(val) => {
+                self.state.config.notifications.on_connect = val;
                 self.state.mark_dirty();
                 Task::none()
             }
@@ -1784,6 +2509,27 @@ impl ConfigGuiApp {
                 self.state.mark_dirty();
                 Task::none()
             }
+            Message::ToggleStartAtLogin(val) => Task::perform(
+                crate::gui::server_process::set_start_at_login(val),
+                Message::StartAtLoginApplied,
+            ),
+            Message::StartAtLoginApplied(result) => {
+                match result {
+                    Ok(enabled) => {
+                        self.state.start_at_login = enabled;
+                        self.state.mark_dirty();
+                        let msg = if enabled {
+                            "The server will start when you log in"
+                        } else {
+                            "The server won't start when you log in"
+                        };
+                        self.state
+                            .add_message(MessageLevel::Success, msg.to_string());
+                    }
+                    Err(e) => self.state.add_message(MessageLevel::Error, e),
+                }
+                Task::none()
+            }
             Message::WindowCloseRequested => {
                 debug!("WindowCloseRequested received");
                 if self.state.is_dirty {
@@ -1798,18 +2544,28 @@ impl ConfigGuiApp {
             Message::ConfirmDiscardChanges => {
                 debug!("ConfirmDiscardChanges - user chose to discard");
                 self.state.confirm_discard_dialog = false;
+                if let Some(PendingAction::LoadConfig(path)) = self.state.pending_action.take() {
+                    return Self::open_file(path);
+                }
                 self.perform_exit()
             }
             Message::SaveAndExit => {
-                debug!("SaveAndExit - saving config then exiting");
-                // Sync GUI state and save config, then exit
+                debug!("SaveAndExit - saving config, then exiting or opening the chosen file");
                 self.state.confirm_discard_dialog = false;
+                let next = self.state.pending_action.take();
+                if let Some(refusal) = self.save_refusal() {
+                    self.state.add_message(MessageLevel::Error, refusal);
+                    return Task::none();
+                }
                 self.state.sync_gui_state_to_config();
-                let config = self.state.config.clone();
+                let (baseline, config, text) = self.save_inputs();
                 let path = self.state.config_path.clone();
-                match crate::gui::file_ops::save_config(&config, &path) {
-                    Ok(()) => {
-                        self.state.is_dirty = false;
+                match crate::gui::file_ops::save_edits(&baseline, &config, text.as_deref(), &path) {
+                    Ok(saved) => {
+                        self.state.adopt_save(saved);
+                        if let Some(PendingAction::LoadConfig(next)) = next {
+                            return Self::open_file(next);
+                        }
                         self.perform_exit()
                     }
                     Err(e) => {
@@ -1823,6 +2579,7 @@ impl ConfigGuiApp {
             }
             Message::CancelDiscardChanges => {
                 self.state.confirm_discard_dialog = false;
+                self.state.pending_action = None;
                 Task::none()
             }
             Message::LiveMetricsUpdated {
@@ -1836,6 +2593,8 @@ impl ConfigGuiApp {
                 damage_source,
                 sensor_count,
                 bitrate_kbps,
+                bandwidth_kbps_raw,
+                bandwidth_kbps_filtered,
                 health_video,
                 health_input,
                 health_clipboard,
@@ -1852,6 +2611,8 @@ impl ConfigGuiApp {
                     damage_source,
                     sensor_count,
                     bitrate_kbps,
+                    bandwidth_kbps_raw,
+                    bandwidth_kbps_filtered,
                     last_updated: std::time::Instant::now(),
                 });
                 // Update per-subsystem health from performance signal
@@ -1918,10 +2679,40 @@ impl ConfigGuiApp {
                         self.connection_mode = ConnectionMode::Disconnected;
                         self.state.server_status = crate::gui::state::ServerStatus::Stopped;
                         self.state.session_health = None;
+                        self.state.login_disabled = false;
                         self.state.add_message(
                             MessageLevel::Warning,
                             format!("Server state changed to: {new}"),
                         );
+                    }
+                    // The server is still starting and says why, e.g. a permission dialog
+                    // waiting on the desktop (bug 49).
+                    "starting" if !detail.is_empty() => {
+                        self.state
+                            .add_message(MessageLevel::Warning, detail.clone());
+                    }
+                    // The server listens, and waits for the desktop's permission; clients see a
+                    // waiting screen meanwhile.
+                    "waiting" => {
+                        let msg = if detail.is_empty() {
+                            "Waiting for permission on the desktop".to_string()
+                        } else {
+                            detail.clone()
+                        };
+                        self.state.add_message(MessageLevel::Warning, msg);
+                    }
+                    // The server listens with no desktop session until a client signs in.
+                    "listening" => {
+                        let msg = if detail.is_empty() {
+                            "Listening; the desktop is asked for when a client signs in".to_string()
+                        } else {
+                            detail.clone()
+                        };
+                        self.state.add_message(MessageLevel::Info, msg);
+                    }
+                    "login-disabled" => {
+                        self.state.login_disabled = true;
+                        self.state.add_message(MessageLevel::Error, detail.clone());
                     }
                     "running" => {
                         let msg = if detail.is_empty() {
@@ -1979,7 +2770,9 @@ impl ConfigGuiApp {
                 Task::none()
             }
             Message::PollServerLogs => {
-                self.poll_server_logs();
+                if let Some(exit) = self.poll_server_logs() {
+                    return self.update(Message::ServerExited(exit.code));
+                }
 
                 // For D-Bus mode, poll uptime/connections asynchronously
                 if self.connection_mode == ConnectionMode::DBus
@@ -2012,10 +2805,8 @@ impl ConfigGuiApp {
                     Ok(true) => Task::none(),
                     Ok(false) => {
                         self.state.first_run_cert_dialog = true;
-                        self.state.add_message(
-                            MessageLevel::Warning,
-                            "TLS certificates not found. Please generate or provide certificates to start the server.".to_string(),
-                        );
+                        self.state
+                            .add_message(MessageLevel::Warning, CERTS_MISSING_WARNING.to_string());
                         Task::none()
                     }
                     Err(e) => {
@@ -2078,6 +2869,10 @@ impl ConfigGuiApp {
                         self.state.edit_strings.key_path =
                             self.state.config.security.key_path.display().to_string();
 
+                        // The first-run warning is no longer true.
+                        self.state
+                            .messages
+                            .retain(|m| m.text != CERTS_MISSING_WARNING);
                         self.state.add_message(
                             MessageLevel::Success,
                             format!(
@@ -2341,10 +3136,22 @@ impl ConfigGuiApp {
                 }),
             space().height(20.0),
             row![
-                button(text("Save & Exit").size(14))
-                    .on_press(Message::SaveAndExit)
-                    .padding([10, 20])
-                    .style(app_theme::primary_button_style),
+                button(
+                    text(
+                        if matches!(
+                            self.state.pending_action,
+                            Some(PendingAction::LoadConfig(_))
+                        ) {
+                            "Save & Open"
+                        } else {
+                            "Save & Exit"
+                        }
+                    )
+                    .size(14)
+                )
+                .on_press(Message::SaveAndExit)
+                .padding([10, 20])
+                .style(app_theme::primary_button_style),
                 space().width(12.0),
                 button(text("Discard").size(14))
                     .on_press(Message::ConfirmDiscardChanges)
@@ -2396,8 +3203,65 @@ impl ConfigGuiApp {
             .into()
     }
 
-    /// Render the header
+    /// The GUI's build and the running server's, side by side, and the edition notice.
+    fn view_build_identity(&self) -> Element<'_, Message> {
+        let gui = crate::build_info::BuildInfo::current();
+        let line = |label: &str, value: String, color| {
+            row![
+                text(format!("{label}:"))
+                    .size(11)
+                    .width(Length::Fixed(44.0))
+                    .style(|_theme| text::Style {
+                        color: Some(app_theme::colors::TEXT_MUTED),
+                    }),
+                text(value)
+                    .size(11)
+                    .style(move |_theme| text::Style { color: Some(color) }),
+            ]
+            .spacing(4)
+        };
+        let server = match (&self.state.server_build, &self.state.server_build_note) {
+            (Some(build), _) if gui.same_build(build) => line(
+                "Server",
+                "Same build".to_string(),
+                app_theme::colors::TEXT_SECONDARY,
+            ),
+            (Some(build), _) => line("Server", build.summary(), app_theme::colors::WARNING),
+            (None, Some(note)) => line(
+                "Server",
+                format!("Build not known, because {note}"),
+                app_theme::colors::TEXT_MUTED,
+            ),
+            (None, None) => line(
+                "Server",
+                "Not running".to_string(),
+                app_theme::colors::TEXT_MUTED,
+            ),
+        };
+        let mut identity = column![
+            line("GUI", gui.summary(), app_theme::colors::TEXT_SECONDARY),
+            server,
+        ]
+        .spacing(1);
+        if let Some(edition) = &gui.edition {
+            identity = identity.push(text(edition.clone()).size(11).style(|_theme| text::Style {
+                color: Some(app_theme::colors::SUCCESS),
+            }));
+        }
+        identity.into()
+    }
+
     fn view_header(&self) -> Element<'_, Message> {
+        responsive(move |size| self.view_header_at(size.width))
+            .height(Length::Shrink)
+            .into()
+    }
+
+    /// The header on one line when the window is wide enough for it, and its three groups
+    /// wrapped onto further lines when it isn't, so Start, Stop and Save never run off the
+    /// right edge. A tiling compositor sizes the window to its layout whatever `min_size`
+    /// asks: Sway gave it 640 pixels beside a terminal on a 1280 pixel screen.
+    fn view_header_at(&self, width: f32) -> Element<'_, Message> {
         let (status_text, status_color, is_running) = match &self.state.server_status {
             crate::gui::state::ServerStatus::Unknown => {
                 ("Offline", app_theme::colors::TEXT_MUTED, false)
@@ -2457,51 +3321,71 @@ impl ConfigGuiApp {
         .spacing(6)
         .align_y(Alignment::Center);
 
-        container(
+        let brand = row![
+            image(LOGO_ICON.clone()).width(36).height(36),
+            space().width(10.0),
+            column![
+                text("Lamco").size(20).style(|_theme| text::Style {
+                    color: Some(app_theme::colors::TEXT_PRIMARY),
+                }),
+                text("RDP Server").size(11).style(|_theme| text::Style {
+                    color: Some(app_theme::colors::TEXT_MUTED),
+                }),
+            ]
+            .spacing(0),
+            space().width(18.0),
+            self.view_build_identity(),
+        ]
+        .align_y(Alignment::Center);
+
+        let file_actions = row![
+            button(text("Import").size(12))
+                .on_press(Message::LoadConfig)
+                .padding([6, 14])
+                .style(app_theme::secondary_button_style),
+            button(text("Defaults").size(12))
+                .on_press(Message::RestoreDefaults)
+                .padding([6, 14])
+                .style(app_theme::secondary_button_style),
+            button(text("Save").size(12))
+                .on_press(Message::SaveConfig)
+                .padding([6, 14])
+                .style(app_theme::primary_button_style),
+            button(text("Export").size(12))
+                .on_press(Message::SaveConfigAs)
+                .padding([6, 14])
+                .style(app_theme::secondary_button_style),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+
+        let content: Element<'_, Message> = if width >= HEADER_ONE_LINE_WIDTH {
             row![
-                row![
-                    image(image::Handle::from_bytes(LOGO_ICON))
-                        .width(36)
-                        .height(36),
-                    space().width(10.0),
-                    column![
-                        text("Lamco").size(20).style(|_theme| text::Style {
-                            color: Some(app_theme::colors::TEXT_PRIMARY),
-                        }),
-                        text("RDP Server").size(11).style(|_theme| text::Style {
-                            color: Some(app_theme::colors::TEXT_MUTED),
-                        }),
-                    ]
-                    .spacing(0),
-                ]
-                .align_y(Alignment::Center),
+                brand,
                 space().width(30.0),
                 server_controls,
                 space().width(Length::Fill),
-                button(text("Import").size(12))
-                    .on_press(Message::LoadConfig)
-                    .padding([6, 14])
-                    .style(app_theme::secondary_button_style),
-                button(text("Defaults").size(12))
-                    .on_press(Message::RestoreDefaults)
-                    .padding([6, 14])
-                    .style(app_theme::secondary_button_style),
-                button(text("Save").size(12))
-                    .on_press(Message::SaveConfig)
-                    .padding([6, 14])
-                    .style(app_theme::primary_button_style),
-                button(text("Export").size(12))
-                    .on_press(Message::SaveConfigAs)
-                    .padding([6, 14])
-                    .style(app_theme::secondary_button_style),
+                file_actions,
             ]
             .spacing(10)
             .align_y(Alignment::Center)
-            .padding([14, 24]),
-        )
-        .style(app_theme::header_style)
-        .width(Length::Fill)
-        .into()
+            .padding([14, 24])
+            .into()
+        } else {
+            // A wrapping row gives a Fill child the whole line, so there is no spacer here.
+            row![brand, server_controls, file_actions]
+                .spacing(30)
+                .align_y(Alignment::Center)
+                .padding([14, 24])
+                .wrap()
+                .vertical_spacing(10)
+                .into()
+        };
+
+        container(content)
+            .style(app_theme::header_style)
+            .width(Length::Fill)
+            .into()
     }
 
     /// Render the tab bar with category selector and tab buttons
@@ -2531,7 +3415,8 @@ impl ConfigGuiApp {
             row(category_buttons)
                 .spacing(4)
                 .padding([8, 16])
-                .align_y(Alignment::Center),
+                .align_y(Alignment::Center)
+                .wrap(),
         )
         .style(|_theme| container::Style {
             background: Some(iced::Background::Color(app_theme::colors::SURFACE_DARK)),
@@ -2565,7 +3450,8 @@ impl ConfigGuiApp {
             row(tab_buttons)
                 .spacing(2)
                 .padding([6, 16])
-                .align_y(Alignment::Center),
+                .align_y(Alignment::Center)
+                .wrap(),
         )
         .style(|_theme| container::Style {
             background: Some(iced::Background::Color(app_theme::colors::SURFACE)),
@@ -2613,16 +3499,51 @@ impl ConfigGuiApp {
 
     /// Render the footer with status and validation
     fn view_footer(&self) -> Element<'_, Message> {
-        let dirty_indicator = if self.state.is_dirty {
+        let dirty_indicator: Element<'_, Message> = if self.state.load_error.is_some() {
+            // The file is there but unreadable: say so, and offer the one way past it that keeps it.
+            row![
+                text("● The file couldn't be read, so Save is off")
+                    .size(12)
+                    .style(|_theme| text::Style {
+                        color: Some(app_theme::colors::ERROR),
+                    }),
+                button(text("Start From Defaults").size(12))
+                    .on_press(Message::StartFromDefaults)
+                    .padding([4, 10])
+                    .style(app_theme::secondary_button_style),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
+        } else if self.state.is_dirty {
             text("● Unsaved changes")
                 .size(12)
                 .style(|_theme| text::Style {
                     color: Some(app_theme::colors::WARNING),
                 })
+                .into()
+        } else if !self.state.config_path.exists() {
+            // First run: defaults are in memory but nothing is on disk yet.
+            text("● Not saved yet (defaults)")
+                .size(12)
+                .style(|_theme| text::Style {
+                    color: Some(app_theme::colors::WARNING),
+                })
+                .into()
+        } else if self.state.pending_restart {
+            text("● Saved. Restart the server to use the new settings")
+                .size(12)
+                .style(|_theme| text::Style {
+                    color: Some(app_theme::colors::WARNING),
+                })
+                .into()
         } else {
-            text("● Saved").size(12).style(|_theme| text::Style {
-                color: Some(app_theme::colors::SUCCESS),
-            })
+            text("● Saved")
+                .size(12)
+                .style(|_theme| text::Style {
+                    color: Some(app_theme::colors::SUCCESS),
+                })
+                .into()
         };
 
         let validation_status = if self.state.validation.is_valid {
@@ -2632,7 +3553,12 @@ impl ConfigGuiApp {
                     color: Some(app_theme::colors::SUCCESS),
                 })
         } else {
-            text(format!("✗ {} errors", self.state.validation.errors.len()))
+            let errors = &self.state.validation.errors;
+            let first = errors
+                .first()
+                .map(|e| format!(": {} {}", e.field, e.message))
+                .unwrap_or_default();
+            text(format!("✗ {} error(s), Save is off{first}", errors.len()))
                 .size(12)
                 .style(|_theme| text::Style {
                     color: Some(app_theme::colors::ERROR),
@@ -2702,8 +3628,9 @@ impl ConfigGuiApp {
         Subscription::batch(subscriptions)
     }
 
-    /// Poll server logs from the receiver channel
-    fn poll_server_logs(&mut self) {
+    /// Poll server logs from the receiver channel, and the spawned server's
+    /// liveness: returns its exit code once the child has exited.
+    fn poll_server_logs(&mut self) -> Option<crate::gui::server_process::ServerExit> {
         if let Some(ref receiver) = self.log_receiver {
             let mut receiver_guard = receiver.lock();
 
@@ -2730,18 +3657,11 @@ impl ConfigGuiApp {
         // Liveness + uptime tick. Process and External both support sync probes
         // (the child handle / signal-0 to the discovered PID). D-Bus uses async
         // polling in the PollServerLogs handler instead.
-        if let Some(ref connection) = self.server_connection {
+        if let Some(ref mut connection) = self.server_connection {
             match connection {
                 ServerConnection::Process(process) => {
-                    if !process.is_running() {
-                        self.server_connection = None;
-                        self.log_receiver = None;
-                        self.connection_mode = ConnectionMode::Disconnected;
-                        self.state.server_status = crate::gui::state::ServerStatus::Stopped;
-                        self.state.add_message(
-                            MessageLevel::Warning,
-                            "Server process exited unexpectedly".to_string(),
-                        );
+                    if let Some(exit) = process.exited() {
+                        return Some(exit);
                     } else if let crate::gui::state::ServerStatus::Running {
                         ref mut uptime,
                         connections: _,
@@ -2777,6 +3697,7 @@ impl ConfigGuiApp {
                 }
             }
         }
+        None
     }
 }
 
@@ -2838,6 +3759,8 @@ fn dbus_signal_stream(
                             damage_source: args.damage_source.to_string(),
                             sensor_count: args.sensor_count,
                             bitrate_kbps: args.bitrate_kbps,
+                            bandwidth_kbps_raw: args.bandwidth_kbps_raw,
+                            bandwidth_kbps_filtered: args.bandwidth_kbps_filtered,
                             health_video: args.health_video.to_string(),
                             health_input: args.health_input.to_string(),
                             health_clipboard: args.health_clipboard.to_string(),

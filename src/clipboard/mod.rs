@@ -63,6 +63,7 @@ pub mod provider;
 pub mod providers;
 pub mod strategy;
 pub mod sync;
+pub mod type_filter;
 
 // Library primitives from lamco crates
 // Server-specific types
@@ -74,6 +75,7 @@ pub use fuse::{
 pub use ironrdp_backend::LamcoCliprdrFactory;
 pub use klipper::{KlipperInfo, KlipperMonitor};
 pub use klipper_monitor::{KlipperClipboardEvent, KlipperSignalMonitor};
+use lamco_clipboard_core::formats::{CF_DIB, CF_DIBV5};
 pub use lamco_clipboard_core::formats::{
     mime_to_rdp_formats as lib_mime_to_rdp_formats, rdp_format_to_mime as lib_rdp_format_to_mime,
 };
@@ -151,6 +153,13 @@ impl FormatConverterExt for FormatConverter {
             if let Some(mime) = lib_rdp_format_to_mime(format.id) {
                 if !mime_types.contains(&mime.to_string()) {
                     mime_types.push(mime.to_string());
+                }
+                // A bitmap maps to image/png, but some apps only paste image/bmp;
+                // the DIB becomes a BMP file by prefixing its file header.
+                if matches!(format.id, CF_DIB | CF_DIBV5)
+                    && !mime_types.iter().any(|m| m == "image/bmp")
+                {
+                    mime_types.push("image/bmp".to_string());
                 }
             } else if let Some(ref name) = format.name {
                 // For registered formats, the ID varies per session but the name is constant.

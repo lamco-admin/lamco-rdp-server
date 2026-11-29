@@ -1,15 +1,17 @@
 FUTURE LICENSE - REFERENCE ONLY
 
 This file contains the license that lamco-rdp-server will automatically
-convert to on the Change Date specified in the LICENSE file (2028-12-31).
+convert to on the Change Date specified in the LICENSE file (2029-12-01 for
+this version, 1.4.6).
 
 This software is currently licensed under the Business Source License 1.1.
 See the LICENSE file for current terms.
 
-On 2028-12-31 (three years from the first public release), or the fourth
-anniversary of the first publicly available distribution of a specific version
-under the Business Source License, whichever comes first, this software will
-automatically convert to the Apache License 2.0 shown below.
+On 2029-12-01 (about three years after this version's first publication), or
+the fourth anniversary of the first publicly available distribution of a
+specific version under the Business Source License, whichever comes first,
+this version will automatically convert to the Apache License 2.0 shown below.
+Each release carries its own Change Date.
 
 This file is included for transparency and reference purposes.
 

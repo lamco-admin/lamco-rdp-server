@@ -59,11 +59,9 @@ pub fn detect_gpus() -> Vec<GpuInfo> {
     // Check OpenH264 runtime availability via the cached probe result
     #[cfg(feature = "h264")]
     {
-        let openh264_available = crate::egfx::encoder::load_openh264_api().is_ok();
-        let (name, caps) = if openh264_available {
-            let version = crate::egfx::encoder::load_openh264_api()
-                .map(|api| format!("{}", api.capabilities))
-                .unwrap_or_default();
+        let openh264_runtime = crate::egfx::encoder::openh264_runtime();
+        let openh264_available = openh264_runtime.is_ok();
+        let (name, caps) = if let Ok(version) = openh264_runtime {
             (
                 format!("Software Encoding (OpenH264 {version})"),
                 vec!["H.264 (software, verified)".to_string()],

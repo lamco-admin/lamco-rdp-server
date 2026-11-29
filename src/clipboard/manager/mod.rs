@@ -33,12 +33,14 @@ use std::{
 
 use lamco_clipboard_core::{
     ClipboardFormat, FormatConverter, LoopDetectionConfig, TransferConfig, TransferEngine,
+    formats::{CF_DIB, CF_DIBV5},
 };
 use tokio::sync::{RwLock, mpsc};
 use tracing::{debug, error, info, warn};
 
 use crate::clipboard::{
     error::{ClipboardError, Result},
+    provider::OwnerChangeOrigin,
     sync::{PortalSyncDecision, SyncManager},
 };
 
@@ -50,21 +52,63 @@ type SharedClipboardProvider =
 type PendingPortalRequests =
     Arc<RwLock<std::collections::VecDeque<(u32, String, std::time::Instant)>>>;
 
-/// Which data-control eager-fetch this response corresponds to.
-///
-/// Data-control's `send()` is synchronous at the Wayland protocol level, so formats it
-/// serves must be fetched from the RDP client and cached before the compositor ever asks.
-/// IronRDP only supports one outstanding data request at a time, so these are fetched one
-/// at a time via `pending_eager_fetches`, chained from `handle_rdp_data_response`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum EagerFetchKind {
-    Text,
-    Html { format_id: u32 },
-    Image { format_id: u32 },
+/// Keeps one Format Data Request outstanding at a time. Responses carry no
+/// format id and are matched to requests in order, and FreeRDP answers only
+/// the latest of several requests sent back to back, so a second request sent
+/// before the first was answered made that answer land on the wrong request
+/// (an HTML payload decoded as a bitmap).
+#[derive(Debug, Default)]
+pub(super) struct PasteGate {
+    in_flight_since: Option<std::time::Instant>,
+    deferred: std::collections::VecDeque<String>,
 }
 
-/// Queue of eager fetches still needed for the current data-control announcement.
-type PendingEagerFetches = Arc<RwLock<std::collections::VecDeque<EagerFetchKind>>>;
+/// A client that never answers must not hold every later paste.
+const PASTE_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PasteClaim {
+    /// A request is outstanding; queue this one.
+    Busy,
+    Claimed,
+    /// The previous request went unanswered past the timeout. Its pending
+    /// entry is still first in line and must be dropped, or every later
+    /// answer is matched to the request before it.
+    ClaimedOverUnanswered,
+}
+
+impl PasteGate {
+    fn try_start(&mut self) -> PasteClaim {
+        let claim = match self.in_flight_since {
+            Some(since) if since.elapsed() < PASTE_ANSWER_TIMEOUT => return PasteClaim::Busy,
+            Some(_) => PasteClaim::ClaimedOverUnanswered,
+            None => PasteClaim::Claimed,
+        };
+        self.in_flight_since = Some(std::time::Instant::now());
+        claim
+    }
+
+    fn defer(&mut self, mime_type: String) {
+        self.deferred.push_back(mime_type);
+    }
+
+    /// The outstanding request was answered. Returns the next queued MIME
+    /// type, already marked as in flight.
+    fn finish(&mut self) -> Option<String> {
+        self.in_flight_since = None;
+        let next = self.deferred.pop_front();
+        if next.is_some() {
+            self.in_flight_since = Some(std::time::Instant::now());
+        }
+        next
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+type SharedPasteGate = Arc<tokio::sync::Mutex<PasteGate>>;
 
 /// Server event sender for RDP clipboard messages
 type ServerEventSender = Arc<RwLock<Option<mpsc::UnboundedSender<ironrdp_server::ServerEvent>>>>;
@@ -79,17 +123,8 @@ pub struct ClipboardOrchestratorConfig {
     /// Maximum data size in bytes
     pub max_data_size: usize,
 
-    /// Enable image format support
-    pub enable_images: bool,
-
-    /// Enable file transfer support
-    pub enable_files: bool,
-
-    /// Enable HTML format support
-    pub enable_html: bool,
-
-    /// Enable RTF format support
-    pub enable_rtf: bool,
+    /// The kinds of content `clipboard.allowed_types` lets through, both ways.
+    pub type_filter: crate::clipboard::type_filter::TypeFilter,
 
     /// Chunk size for transfers
     pub chunk_size: usize,
@@ -109,28 +144,99 @@ pub struct ClipboardOrchestratorConfig {
     /// See `crate::config::types::ClipboardConfig::kde_syncselection_hint` for details.
     /// Default: false (disabled)
     pub kde_syncselection_hint: bool,
+
+    /// Where files pasted from the client are kept (`clipboard.pasted_files`).
+    pub pasted_files: crate::config::PastedFileStorage,
+
+    /// Hours a pasted file is kept (`clipboard.pasted_file_hours`).
+    pub pasted_file_hours: u32,
 }
 
 impl Default for ClipboardOrchestratorConfig {
     fn default() -> Self {
         Self {
             max_data_size: 16 * 1024 * 1024, // 16MB
-            enable_images: true,
-            enable_files: true,
-            enable_html: true,
-            enable_rtf: true,
+            type_filter: crate::clipboard::type_filter::TypeFilter::allow_all(),
             chunk_size: 64 * 1024, // 64KB chunks
             timeout_ms: 5000,
             loop_detection_window_ms: 500,
             rate_limit_ms: 200,            // Max 5 events/second
             kde_syncselection_hint: false, // Disabled by default
+            pasted_files: crate::config::PastedFileStorage::Session,
+            pasted_file_hours: crate::config::DEFAULT_PASTED_FILE_HOURS,
         }
     }
 }
 
-/// Sentinel serial for eager-fetch requests (data-control upfront provision).
-/// Real compositor serials are sequential small numbers, so u32::MAX won't collide.
-const EAGER_FETCH_SERIAL: u32 = u32::MAX;
+/// `clipboard.rate_limit_ms` for the desktop's clipboard changes, whichever provider reports them.
+///
+/// A change inside the window isn't dropped, which could leave the client with a clipboard the
+/// desktop no longer has: the newest one is held and forwarded when the window ends, so a burst
+/// of copies reaches the client as its last copy.
+struct SelectionRateLimit {
+    window: std::time::Duration,
+    last_sent: Option<std::time::Instant>,
+    held: Option<(Vec<String>, OwnerChangeOrigin)>,
+}
+
+impl SelectionRateLimit {
+    fn new(rate_limit_ms: u64) -> Self {
+        Self {
+            window: std::time::Duration::from_millis(rate_limit_ms),
+            last_sent: None,
+            held: None,
+        }
+    }
+
+    /// The change to forward now, or None when it is held for later.
+    fn offer(
+        &mut self,
+        mime_types: Vec<String>,
+        origin: OwnerChangeOrigin,
+        now: std::time::Instant,
+    ) -> Option<(Vec<String>, OwnerChangeOrigin)> {
+        let open = self.window.is_zero()
+            || self
+                .last_sent
+                .is_none_or(|sent| now.duration_since(sent) >= self.window);
+        if open && self.held.is_none() {
+            self.last_sent = Some(now);
+            return Some((mime_types, origin));
+        }
+        self.held = Some((mime_types, origin));
+        None
+    }
+
+    /// When the held change is due.
+    fn deadline(&self) -> Option<std::time::Instant> {
+        self.held.as_ref()?;
+        Some(
+            self.last_sent
+                .map_or_else(std::time::Instant::now, |s| s + self.window),
+        )
+    }
+
+    /// The held change, once its window has passed.
+    fn release(&mut self, now: std::time::Instant) -> Option<(Vec<String>, OwnerChangeOrigin)> {
+        let held = self.held.take()?;
+        self.last_sent = Some(now);
+        Some(held)
+    }
+
+    async fn due(deadline: Option<std::time::Instant>) {
+        if let Some(at) = deadline {
+            tokio::time::sleep_until(at.into()).await;
+        }
+    }
+}
+
+/// The local clipboard as last announced to the remote: the RDP formats sent,
+/// and the MIME types the local selection offered when they were derived.
+#[derive(Debug, Default)]
+pub(super) struct LocalOffer {
+    formats: Vec<ClipboardFormat>,
+    mime_types: Vec<String>,
+}
 
 /// Response callback for sending data back to RDP
 pub type RdpResponseCallback = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
@@ -143,6 +249,11 @@ pub enum ClipboardEvent {
 
     /// RDP client disconnected — release local ownership and drop session state
     RdpDisconnect,
+
+    /// Offer the cached local clipboard to the client. Raised by the event
+    /// loop once the client's initial format list shows an empty clipboard
+    /// (or never arrives), never directly by a backend.
+    AnnounceLocalOffer,
 
     /// RDP client announced available formats
     RdpFormatList(Vec<ClipboardFormat>),
@@ -175,18 +286,19 @@ pub enum ClipboardEvent {
         is_error: bool,
     },
 
+    /// The file transfer backend finished (or failed) the download behind a
+    /// paste it answered with `PrepareResult::Pending` (the staging backend).
+    FileTransfer(crate::clipboard::file_transfer::FileTransferEvent),
+
     /// RDP client sent the remote file list (FileGroupDescriptorW metadata) in
-    /// response to a paste request. Used to pre-populate eager clipboard sources
-    /// (e.g. Wayland ext-data-control) with file URIs up front.
+    /// response to our FileGroupDescriptorW request.
     RdpRemoteFileList {
         files: Vec<lamco_rdp_clipboard::RemoteFileMetadata>,
         clip_data_id: Option<u32>,
     },
 
     /// Portal announced available MIME types
-    /// The bool indicates if this is from D-Bus extension (true = authoritative, force sync)
-    /// vs Portal echo (false = may be blocked if RDP owns clipboard)
-    PortalFormatsAvailable(Vec<String>, bool),
+    PortalFormatsAvailable(Vec<String>, OwnerChangeOrigin),
 
     /// Portal requests data in specific MIME type
     PortalDataRequest(String),
@@ -200,6 +312,7 @@ impl std::fmt::Debug for ClipboardEvent {
         match self {
             Self::RdpReady => write!(f, "RdpReady"),
             Self::RdpDisconnect => write!(f, "RdpDisconnect"),
+            Self::AnnounceLocalOffer => write!(f, "AnnounceLocalOffer"),
             Self::RdpFormatList(formats) => write!(f, "RdpFormatList({} formats)", formats.len()),
             Self::RdpDataRequest(id, _) => write!(f, "RdpDataRequest({id})"),
             Self::RdpDataResponse(data) => write!(f, "RdpDataResponse({} bytes)", data.len()),
@@ -229,11 +342,12 @@ impl std::fmt::Debug for ClipboardEvent {
                     is_error
                 )
             }
+            Self::FileTransfer(event) => write!(f, "FileTransfer({event:?})"),
             Self::RdpRemoteFileList { files, .. } => {
                 write!(f, "RdpRemoteFileList({} files)", files.len())
             }
-            Self::PortalFormatsAvailable(mimes, force) => {
-                write!(f, "PortalFormatsAvailable({mimes:?}, force={force})")
+            Self::PortalFormatsAvailable(mimes, origin) => {
+                write!(f, "PortalFormatsAvailable({mimes:?}, {origin:?})")
             }
             Self::PortalDataRequest(mime) => write!(f, "PortalDataRequest({mime})"),
             Self::PortalDataResponse(data) => write!(f, "PortalDataResponse({} bytes)", data.len()),
@@ -284,16 +398,15 @@ pub struct ClipboardOrchestrator {
     /// Task handles (for cleanup verification)
     task_handles: Arc<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 
+    /// The task forwarding the current provider's events. A provider set again (the desktop
+    /// session was opened anew) stops the previous one's, so its events aren't handled twice.
+    provider_forwarder: Option<tokio::task::AbortHandle>,
+
     /// Pending Portal SelectionTransfer requests (FIFO queue)
     /// Each entry: (serial, mime_type, request_time)
     /// Used to correlate SelectionTransfer signals with RDP FormatDataResponse in order
     pending_portal_requests:
         Arc<RwLock<std::collections::VecDeque<(u32, String, std::time::Instant)>>>,
-
-    /// Queue of data-control eager fetches (HTML/image) still needed for the current
-    /// announcement, chained one at a time behind `pending_portal_requests`. See
-    /// `EagerFetchKind`.
-    pending_eager_fetches: PendingEagerFetches,
 
     /// Server event sender for sending clipboard requests to IronRDP
     /// Set by LamcoCliprdrFactory after ServerEvent sender is available
@@ -309,7 +422,7 @@ pub struct ClipboardOrchestrator {
 
     /// Formats we've advertised TO Windows (for Linux → Windows data requests)
     /// When Windows requests data by format ID, we look up the format name here.
-    local_advertised_formats: Arc<RwLock<Vec<ClipboardFormat>>>,
+    local_advertised_formats: Arc<RwLock<LocalOffer>>,
 
     /// Klipper (KDE clipboard manager) info for compositor-aware behavior
     klipper_info: Arc<RwLock<crate::clipboard::klipper::KlipperInfo>>,
@@ -367,6 +480,9 @@ pub struct ClipboardOrchestrator {
     /// always legal and are never gated on this.
     rdp_ready: Arc<AtomicBool>,
 
+    /// One Format Data Request in flight at a time (see `PasteGate`).
+    paste_gate: SharedPasteGate,
+
     /// True while the Linux selection belongs to us because the remote copied.
     ///
     /// Announcing the remote's formats makes this process the selection owner,
@@ -383,6 +499,118 @@ pub struct ClipboardOrchestrator {
 // extracted to src/clipboard/file_transfer/staging_backend.rs as part of the
 // file transfer backend refactoring. The staging backend owns all download
 // tracking state; the FUSE backend manages its own virtual file state.
+
+/// Client clipboard events held while the login screen is up.
+///
+/// Before login nothing from the desktop's clipboard may reach the client and
+/// nothing from the client's may reach the desktop. The channel's Ready and
+/// the client's latest format list are kept and replayed once someone signs
+/// in, so the clipboard works from then on without the client copying again.
+/// Desktop-side offers pass through (they are only cached while the channel
+/// is not Ready); every other client event is dropped.
+#[derive(Default)]
+struct HeldUntilLogin {
+    ready: bool,
+    formats: Option<Vec<ClipboardFormat>>,
+}
+
+impl HeldUntilLogin {
+    fn admit(&mut self, event: ClipboardEvent, open: bool) -> Vec<ClipboardEvent> {
+        if open {
+            return vec![event];
+        }
+        match event {
+            ClipboardEvent::RdpReady => self.ready = true,
+            ClipboardEvent::RdpFormatList(formats) => self.formats = Some(formats),
+            ClipboardEvent::RdpDisconnect => {
+                *self = Self::default();
+                return vec![ClipboardEvent::RdpDisconnect];
+            }
+            // Copies on the desktop are still tracked; with the channel not
+            // Ready they are only cached, and announced after login.
+            event @ (ClipboardEvent::PortalFormatsAvailable(..)
+            | ClipboardEvent::PortalDataResponse(_)) => return vec![event],
+            other => debug!("Clipboard event before login dropped: {other:?}"),
+        }
+        Vec::new()
+    }
+
+    fn release(&mut self) -> Vec<ClipboardEvent> {
+        let held = std::mem::take(self);
+        let mut events = Vec::new();
+        if held.ready {
+            events.push(ClipboardEvent::RdpReady);
+        }
+        if let Some(formats) = held.formats {
+            events.push(ClipboardEvent::RdpFormatList(formats));
+        }
+        events
+    }
+}
+
+/// How long the client has to send its initial format list after the
+/// channel is Ready. MS-RDPECLIP 1.3.2.1 has it follow Ready directly, so this
+/// only matters for a client that never sends one.
+const INITIAL_FORMAT_LIST_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Decides whose clipboard wins when a client connects.
+///
+/// Both sides may hold something: the client sends its format list as part of
+/// channel setup, and the desktop may have copied something earlier. The
+/// connecting client wins, as it does against a Windows server: its list is
+/// what the user just copied. The desktop's offer goes to the client only if
+/// the client's clipboard is empty, or if no list arrives. Announcing both
+/// made each side believe the other owned the clipboard, and every paste on
+/// either side failed for the whole session.
+#[derive(Default)]
+struct ConnectOffer {
+    awaiting_until: Option<tokio::time::Instant>,
+    /// The client has sent a format list on this connection, so its
+    /// clipboard is already decided, even if Ready is reported after it.
+    client_listed: bool,
+}
+
+impl ConnectOffer {
+    fn admit(&mut self, event: ClipboardEvent, now: tokio::time::Instant) -> Vec<ClipboardEvent> {
+        match event {
+            ClipboardEvent::RdpReady => {
+                if !self.client_listed {
+                    self.awaiting_until = Some(now + INITIAL_FORMAT_LIST_WAIT);
+                }
+                vec![ClipboardEvent::RdpReady]
+            }
+            ClipboardEvent::RdpFormatList(formats) if !self.client_listed => {
+                self.client_listed = true;
+                self.awaiting_until = None;
+                if formats.is_empty() {
+                    debug!("Client clipboard is empty at connect: offering the desktop's");
+                    vec![ClipboardEvent::AnnounceLocalOffer]
+                } else {
+                    debug!("Client clipboard has content at connect: it wins");
+                    vec![ClipboardEvent::RdpFormatList(formats)]
+                }
+            }
+            ClipboardEvent::RdpDisconnect => {
+                *self = Self::default();
+                vec![ClipboardEvent::RdpDisconnect]
+            }
+            other => vec![other],
+        }
+    }
+
+    async fn deadline(&self) {
+        match self.awaiting_until {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn expire(&mut self) -> Vec<ClipboardEvent> {
+        self.awaiting_until = None;
+        debug!("No client format list after Ready: offering the desktop's clipboard");
+        vec![ClipboardEvent::AnnounceLocalOffer]
+    }
+}
 
 /// Look up the actual RDP format ID for a MIME type from the stored format list.
 ///
@@ -406,6 +634,13 @@ fn lookup_format_id_for_mime(formats: &[ClipboardFormat], mime_type: &str) -> Op
             debug!("Using CF_TEXT (1) for {} (ANSI fallback)", mime_type);
             return Some(1);
         }
+    }
+
+    // BMP is the DIB plus a file header; a V5 header is valid BMP too.
+    if mime_type == "image/bmp" || mime_type == "image/x-bmp" {
+        return [CF_DIB, CF_DIBV5]
+            .into_iter()
+            .find(|id| formats.iter().any(|f| f.id == *id));
     }
 
     // For all other MIME types, use normal lookup
@@ -488,24 +723,48 @@ impl ClipboardOrchestrator {
 
         let (event_tx, event_rx) = mpsc::channel(100);
 
-        // File transfer backend: select based on deployment mode and config
+        // File transfer backend: select based on deployment mode and config. Pasted files go to the
+        // server's own folders (retention::PasteStore), kept for the configured time and storage.
+        // Only when no such folder exists does staging fall back to ~/Downloads, keeping everything.
+        let paste_store = crate::clipboard::file_transfer::retention::PasteStore::for_install(
+            config.pasted_files,
+            config.pasted_file_hours,
+        );
+        if paste_store.is_none() {
+            warn!(
+                "No folder for pasted files ({} storage); pasted files go to ~/Downloads and are kept",
+                config.pasted_files
+            );
+        }
         let download_dir = std::env::var("HOME").ok().map_or_else(
             || PathBuf::from("/tmp"),
             |h| PathBuf::from(h).join("Downloads"),
         );
+        let new_staging = |dir: PathBuf| match &paste_store {
+            Some(store) => {
+                crate::clipboard::file_transfer::staging_backend::StagingFileTransfer::with_store(
+                    store.clone(),
+                )
+            }
+            None => crate::clipboard::file_transfer::staging_backend::StagingFileTransfer::new(dir),
+        };
 
         let file_transfer_backend = {
             use crate::clipboard::file_transfer::{
-                FileTransferBackend, fuse_backend::FuseFileTransfer,
-                staging_backend::StagingFileTransfer, strategy::FileTransferMode,
+                FileTransferBackend, fuse_backend::FuseFileTransfer, strategy::FileTransferMode,
             };
 
-            let in_flatpak = crate::config::is_flatpak();
-            let mode = FileTransferMode::select(in_flatpak, None);
+            // A Snap can't mount FUSE either: snapd's fuse-support interface states that
+            // unprivileged FUSE mounts aren't supported, and the mount fails with EPERM.
+            // Both sandboxes go straight to staging instead of warning on every start.
+            let in_sandbox = crate::config::is_sandboxed();
+            let mode = FileTransferMode::select(in_sandbox, None);
 
             let backend: Box<dyn FileTransferBackend> = match mode {
                 FileTransferMode::Fuse => {
-                    let mut fuse = FuseFileTransfer::new();
+                    let mut fuse = paste_store
+                        .clone()
+                        .map_or_else(FuseFileTransfer::new, FuseFileTransfer::with_store);
                     match fuse.initialize().await {
                         Ok(()) => {
                             info!("File transfer backend: FUSE on-demand");
@@ -513,14 +772,14 @@ impl ClipboardOrchestrator {
                         }
                         Err(e) => {
                             warn!("FUSE init failed ({}), falling back to staging", e);
-                            let mut staging = StagingFileTransfer::new(download_dir.clone());
+                            let mut staging = new_staging(download_dir.clone());
                             let _ = staging.initialize().await;
                             Box::new(staging)
                         }
                     }
                 }
                 FileTransferMode::Staging | FileTransferMode::Portal => {
-                    let mut staging = StagingFileTransfer::new(download_dir.clone());
+                    let mut staging = new_staging(download_dir.clone());
                     if let Err(e) = staging.initialize().await {
                         warn!("Staging init failed: {:?}", e);
                     }
@@ -555,11 +814,10 @@ impl ClipboardOrchestrator {
             event_tx,
             shutdown_tx: None,
             pending_portal_requests: Arc::new(RwLock::new(std::collections::VecDeque::new())),
-            pending_eager_fetches: Arc::new(RwLock::new(std::collections::VecDeque::new())),
             server_event_sender: Arc::new(RwLock::new(None)), // Set by WrdCliprdrFactory
             clipboard_provider: Arc::new(RwLock::new(None)),
             current_rdp_formats: Arc::new(RwLock::new(Vec::new())),
-            local_advertised_formats: Arc::new(RwLock::new(Vec::new())),
+            local_advertised_formats: Arc::new(RwLock::new(LocalOffer::default())),
             klipper_info,
             last_reannounce_time: Arc::new(RwLock::new(None)),
             reannounce_count: Arc::new(RwLock::new(HashMap::new())),
@@ -570,12 +828,15 @@ impl ClipboardOrchestrator {
             cooperation_content_cache: Arc::new(RwLock::new(None)),
             shutdown_broadcast: Arc::clone(&shutdown_broadcast),
             task_handles: Arc::clone(&task_handles),
+            provider_forwarder: None,
             file_transfer_backend,
             rdp_ready: Arc::new(AtomicBool::new(false)),
+            paste_gate: Arc::new(tokio::sync::Mutex::new(PasteGate::default())),
             remote_owns_selection: Arc::new(AtomicBool::new(false)),
         };
 
         manager.start_event_processor(event_rx);
+        manager.forward_file_transfer_events().await;
 
         debug!("Clipboard manager initialized");
 
@@ -584,6 +845,32 @@ impl ClipboardOrchestrator {
 
     pub fn event_sender(&self) -> mpsc::Sender<ClipboardEvent> {
         self.event_tx.clone()
+    }
+
+    /// Feed the file transfer backend's events into the event loop. The
+    /// staging backend (the Snap and the Flatpak) downloads a pasted file list
+    /// in the background and reports when it's done; the paste waiting for
+    /// the files is answered from that report. Nothing listened for it from the
+    /// backend refactor (b17fef28b) on, so a client's files never reached a
+    /// paste in either sandbox.
+    async fn forward_file_transfer_events(&self) {
+        let mut backend_rx = self.file_transfer_backend.read().await.subscribe();
+        let event_tx = self.event_tx.clone();
+        let mut shutdown_rx = self.shutdown_broadcast.subscribe();
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    Some(event) = backend_rx.recv() => {
+                        if event_tx.send(ClipboardEvent::FileTransfer(event)).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ = shutdown_rx.recv() => break,
+                    else => break,
+                }
+            }
+        });
+        self.task_handles.lock().await.push(handle);
     }
 
     /// Initialize clipboard strategy and cooperation mode
@@ -604,7 +891,11 @@ impl ClipboardOrchestrator {
         if strategy.uses_klipper_cooperation() {
             info!("  Klipper cooperation mode ENABLED");
 
-            if let Some(conn) = session_connection {
+            // Klipper is the desktop's, not the session's: A coordinator from an earlier session
+            // of this server still watches it.
+            if self.cooperation_coordinator.read().await.is_some() {
+                info!("  Cooperation coordinator already running");
+            } else if let Some(conn) = session_connection {
                 let (coordinator, event_rx) =
                     crate::clipboard::KlipperCooperationCoordinator::new(conn, 1000).await?;
 
@@ -643,6 +934,7 @@ impl ClipboardOrchestrator {
         let server_event_sender = Arc::clone(&self.server_event_sender);
         let sync_manager = Arc::clone(&self.sync_manager);
         let cooperation_content_cache = Arc::clone(&self.cooperation_content_cache);
+        let transfer_data_cache = Arc::clone(&self.transfer_data_cache);
 
         let mut shutdown_rx = self.shutdown_broadcast.subscribe();
 
@@ -658,6 +950,11 @@ impl ClipboardOrchestrator {
                         timestamp_ms,
                     } => {
                         debug!("📨 Cooperation: Klipper content updated ({}ms)", timestamp_ms);
+                        // Nothing of the desktop's clipboard goes to a client
+                        // that has not signed in.
+                        if !crate::login::gate().is_open() {
+                            continue;
+                        }
 
                         // Klipper's D-Bus API only provides text
                         let formats = [
@@ -671,12 +968,20 @@ impl ClipboardOrchestrator {
                             },
                         ];
 
+                        // Klipper hands over the content itself, so an echo of
+                        // what we wrote for the client can be told from a new
+                        // copy by comparing it, instead of by how soon it came.
+                        let origin = if klipper_content_is_ours(
+                            &content,
+                            &*transfer_data_cache.read().await,
+                        ) {
+                            OwnerChangeOrigin::Authoritative
+                        } else {
+                            OwnerChangeOrigin::ConfirmedForeign
+                        };
                         let decision = {
                             let mut mgr = sync_manager.write().await;
-                            mgr.handle_portal_formats(
-                                vec!["text/plain".to_string()],
-                                true, // force=true, this is authoritative from Klipper
-                            )
+                            mgr.handle_portal_formats(vec!["text/plain".to_string()], origin)
                         };
 
                         // While RDP owns the clipboard — e.g. a Windows→Linux file
@@ -788,6 +1093,10 @@ impl ClipboardOrchestrator {
     ) {
         info!("Setting clipboard provider: {}", provider.name());
 
+        if let Some(previous) = self.provider_forwarder.take() {
+            previous.abort();
+            info!("Replaced the previous clipboard provider");
+        }
         *self.clipboard_provider.write().await = Some(Arc::clone(&provider));
 
         // Subscribe to provider events and forward to our event channel
@@ -796,18 +1105,35 @@ impl ClipboardOrchestrator {
         let pending_requests = Arc::clone(&self.pending_portal_requests);
         let mut shutdown_rx = self.shutdown_broadcast.subscribe();
         let health_reporter = self.health_reporter.clone();
+        let mut limiter = SelectionRateLimit::new(self.config.rate_limit_ms);
 
         let handle = tokio::spawn(async move {
             loop {
                 tokio::select! {
+                    // A change held back by clipboard.rate_limit_ms, now due.
+                    () = SelectionRateLimit::due(limiter.deadline()), if limiter.deadline().is_some() => {
+                        if let Some((mime_types, origin)) = limiter.release(std::time::Instant::now())
+                            && let Err(e) = event_tx
+                                .send(ClipboardEvent::PortalFormatsAvailable(mime_types, origin))
+                                .await
+                        {
+                            error!("Failed to forward SelectionChanged to orchestrator: {e}");
+                            break;
+                        }
+                    }
                     Some(event) = provider_rx.recv() => {
                         match event {
                             crate::clipboard::provider::ClipboardProviderEvent::SelectionChanged {
                                 mime_types,
-                                force,
+                                origin,
                             } => {
+                                let Some((mime_types, origin)) =
+                                    limiter.offer(mime_types, origin, std::time::Instant::now())
+                                else {
+                                    continue;
+                                };
                                 if let Err(e) = event_tx
-                                    .send(ClipboardEvent::PortalFormatsAvailable(mime_types, force))
+                                    .send(ClipboardEvent::PortalFormatsAvailable(mime_types, origin))
                                     .await
                                 {
                                     error!("Failed to forward SelectionChanged to orchestrator: {e}");
@@ -860,6 +1186,7 @@ impl ClipboardOrchestrator {
             }
         });
 
+        self.provider_forwarder = Some(handle.abort_handle());
         self.task_handles.lock().await.push(handle);
 
         debug!("Clipboard provider event forwarder started");
@@ -886,7 +1213,6 @@ impl ClipboardOrchestrator {
         let config = self.config.clone();
         let clipboard_provider = Arc::clone(&self.clipboard_provider);
         let pending_portal_requests = Arc::clone(&self.pending_portal_requests);
-        let pending_eager_fetches = Arc::clone(&self.pending_eager_fetches);
         let server_event_sender = Arc::clone(&self.server_event_sender);
         let current_rdp_formats = Arc::clone(&self.current_rdp_formats);
         let local_advertised_formats = Arc::clone(&self.local_advertised_formats);
@@ -898,6 +1224,7 @@ impl ClipboardOrchestrator {
         let file_transfer_backend = Arc::clone(&self.file_transfer_backend);
         let transfer_data_cache = Arc::clone(&self.transfer_data_cache);
         let rdp_ready = Arc::clone(&self.rdp_ready);
+        let paste_gate = Arc::clone(&self.paste_gate);
         let remote_owns_selection = Arc::clone(&self.remote_owns_selection);
         let health_reporter = self.health_reporter.clone();
 
@@ -906,61 +1233,144 @@ impl ClipboardOrchestrator {
 
         tokio::spawn(async move {
             let mut consecutive_errors: u32 = 0;
+            let mut login = crate::login::gate().subscribe();
+            let mut held = HeldUntilLogin::default();
+            let mut connect = ConnectOffer::default();
 
             loop {
-                tokio::select! {
-                    Some(event) = event_rx.recv() => {
-                        if let Err(e) = Self::handle_event(
-                            event,
-                            &converter,
-                            &sync_manager,
-                            &transfer_engine,
-                            &config,
-                            &clipboard_provider,
-                            &pending_portal_requests,
-                            &pending_eager_fetches,
-                            &server_event_sender,
-                            &current_rdp_formats,
-                            &local_advertised_formats,
-                            &last_reannounce_time,
-                            &reannounce_count,
-                            &klipper_info,
-                            &cooperation_coordinator,
-                            &cooperation_content_cache,
-                            &file_transfer_backend,
-                            &transfer_data_cache,
-                            &rdp_ready,
-                            &remote_owns_selection,
-                        ).await {
-                            let err_msg = format!("{e}");
-                            error!("Error handling clipboard event: {err_msg}");
-                            consecutive_errors += 1;
-
-                            // Session-invalid errors are fatal — report immediately
-                            let is_session_invalid = err_msg.contains("session invalid")
-                                || err_msg.contains("Session invalid");
-                            if (is_session_invalid || consecutive_errors >= 3)
-                                && let Some(ref reporter) = health_reporter {
-                                    reporter.report(crate::health::HealthEvent::ClipboardFailed {
-                                        reason: format!("{consecutive_errors} consecutive errors: {e}"),
-                                    });
-                                }
-                        } else if consecutive_errors > 0 {
-                            // Recovered after errors
-                            if consecutive_errors >= 3
-                                && let Some(ref reporter) = health_reporter {
-                                    reporter.report(crate::health::HealthEvent::ClipboardRecovered);
-                                }
-                            consecutive_errors = 0;
-                        }
+                let events = tokio::select! {
+                    Some(event) = event_rx.recv() => held.admit(event, *login.borrow()),
+                    Ok(()) = login.changed() => {
+                        if *login.borrow_and_update() { held.release() } else { Vec::new() }
                     }
+                    () = connect.deadline() => connect.expire(),
                     _ = shutdown_rx.recv() => {
                         debug!("Clipboard manager shutting down");
                         break;
                     }
+                };
+                let events: Vec<_> = events
+                    .into_iter()
+                    .flat_map(|event| connect.admit(event, tokio::time::Instant::now()))
+                    .collect();
+                for event in events {
+                    if let Err(e) = Self::handle_event(
+                        event,
+                        &converter,
+                        &sync_manager,
+                        &transfer_engine,
+                        &config,
+                        &clipboard_provider,
+                        &pending_portal_requests,
+                        &server_event_sender,
+                        &current_rdp_formats,
+                        &local_advertised_formats,
+                        &last_reannounce_time,
+                        &reannounce_count,
+                        &klipper_info,
+                        &cooperation_coordinator,
+                        &cooperation_content_cache,
+                        &file_transfer_backend,
+                        &transfer_data_cache,
+                        &rdp_ready,
+                        &remote_owns_selection,
+                        &paste_gate,
+                    )
+                    .await
+                    {
+                        let err_msg = format!("{e}");
+                        error!("Error handling clipboard event: {err_msg}");
+                        consecutive_errors += 1;
+
+                        // Session-invalid errors are fatal — report immediately
+                        let is_session_invalid = err_msg.contains("session invalid")
+                            || err_msg.contains("Session invalid");
+                        if (is_session_invalid || consecutive_errors >= 3)
+                            && let Some(ref reporter) = health_reporter
+                        {
+                            reporter.report(crate::health::HealthEvent::ClipboardFailed {
+                                reason: format!("{consecutive_errors} consecutive errors: {e}"),
+                            });
+                        }
+                    } else if consecutive_errors > 0 {
+                        // Recovered after errors
+                        if consecutive_errors >= 3
+                            && let Some(ref reporter) = health_reporter
+                        {
+                            reporter.report(crate::health::HealthEvent::ClipboardRecovered);
+                        }
+                        consecutive_errors = 0;
+                    }
                 }
             }
         });
+    }
+
+    /// Cancel the oldest pending request, the one the client never answered.
+    /// The request being started is already queued behind it, so a queue of
+    /// one holds only that and is left alone.
+    async fn drop_unanswered_request(
+        pending_portal_requests: &PendingPortalRequests,
+        clipboard_provider: &SharedClipboardProvider,
+    ) {
+        let lost = {
+            let mut pending = pending_portal_requests.write().await;
+            if pending.len() > 1 {
+                pending.pop_front()
+            } else {
+                None
+            }
+        };
+        let Some((serial, mime_type, _)) = lost else {
+            return;
+        };
+        warn!("The client never answered the request for {mime_type}; dropping it");
+        if let Some(provider) = clipboard_provider.read().await.as_ref() {
+            let _ = provider
+                .complete_transfer(serial, &mime_type, Vec::new(), false)
+                .await;
+        }
+    }
+
+    /// Release the paste gate after an answer and send the next queued
+    /// request, if any.
+    ///
+    /// A queued request whose pending entry was cancelled meanwhile (the
+    /// answer to a sibling MIME type satisfied the paste) is dropped: its
+    /// answer would match nothing, or worse, the next paste's entry.
+    async fn send_next_deferred_paste(
+        paste_gate: &SharedPasteGate,
+        pending_portal_requests: &PendingPortalRequests,
+        converter: &FormatConverter,
+        sync_manager: &Arc<RwLock<SyncManager>>,
+        server_event_sender: &ServerEventSender,
+        current_rdp_formats: &Arc<RwLock<Vec<ClipboardFormat>>>,
+    ) {
+        let mime_type = loop {
+            let Some(mime_type) = paste_gate.lock().await.finish() else {
+                return;
+            };
+            let still_pending = pending_portal_requests
+                .read()
+                .await
+                .iter()
+                .any(|(_, m, _)| *m == mime_type);
+            if still_pending {
+                break mime_type;
+            }
+            debug!("Dropping the deferred request for {mime_type}: it was cancelled");
+        };
+        if let Err(e) = Self::handle_portal_data_request(
+            mime_type.clone(),
+            converter,
+            sync_manager,
+            server_event_sender,
+            current_rdp_formats,
+        )
+        .await
+        {
+            warn!("Failed to send the deferred request for {mime_type}: {e}");
+        }
     }
 
     /// Handle a clipboard event
@@ -973,13 +1383,12 @@ impl ClipboardOrchestrator {
         converter: &FormatConverter,
         sync_manager: &Arc<RwLock<SyncManager>>,
         transfer_engine: &TransferEngine,
-        _config: &ClipboardOrchestratorConfig,
+        orchestrator_config: &ClipboardOrchestratorConfig,
         clipboard_provider: &SharedClipboardProvider,
         pending_portal_requests: &PendingPortalRequests,
-        pending_eager_fetches: &PendingEagerFetches,
         server_event_sender: &ServerEventSender,
         current_rdp_formats: &Arc<RwLock<Vec<ClipboardFormat>>>,
-        local_advertised_formats: &Arc<RwLock<Vec<ClipboardFormat>>>,
+        local_advertised_formats: &Arc<RwLock<LocalOffer>>,
         last_reannounce_time: &Arc<RwLock<Option<std::time::SystemTime>>>,
         reannounce_count: &Arc<RwLock<HashMap<Vec<u32>, u32>>>,
         klipper_info: &Arc<RwLock<crate::clipboard::klipper::KlipperInfo>>,
@@ -993,6 +1402,7 @@ impl ClipboardOrchestrator {
         transfer_data_cache: &Arc<RwLock<HashMap<String, Vec<u8>>>>,
         rdp_ready: &Arc<AtomicBool>,
         remote_owns_selection: &Arc<AtomicBool>,
+        paste_gate: &SharedPasteGate,
     ) -> Result<()> {
         match event {
             ClipboardEvent::RdpReady => {
@@ -1006,19 +1416,18 @@ impl ClipboardOrchestrator {
                 {
                     warn!("Provider on_remote_ready failed: {e}");
                 }
+                Ok(())
+            }
 
-                debug!(
-                    "RDP clipboard channel ready - checking for pending Linux clipboard to announce"
-                );
-                // When RDP becomes ready, re-announce any cached Linux clipboard formats
-                // This handles the case where Linux clipboard changed before RDP connected
+            ClipboardEvent::AnnounceLocalOffer => {
+                // The desktop's clipboard as it was before this client connected.
                 let advertised = local_advertised_formats.read().await;
-                if !advertised.is_empty() {
+                if !advertised.formats.is_empty() {
                     info!(
                         "Re-announcing {} cached Linux clipboard formats to RDP",
-                        advertised.len()
+                        advertised.formats.len()
                     );
-                    let formats_to_send = advertised.clone();
+                    let formats_to_send = advertised.formats.clone();
                     drop(advertised);
 
                     let sender_opt = server_event_sender.read().await.clone();
@@ -1054,11 +1463,26 @@ impl ClipboardOrchestrator {
                             match Self::prepare_outgoing_file_copy(
                                 clipboard_provider,
                                 file_transfer_backend,
+                                true,
                             )
                             .await
                             {
                                 Some(files) => ClipboardMessage::SendInitiateFileCopy(files),
-                                None => ClipboardMessage::SendInitiateCopy(rdp_formats),
+                                None => {
+                                    // The cached offer can name files that are gone by now
+                                    // (a file list the desktop clipboard kept from an
+                                    // earlier transfer). Announcing the file format without
+                                    // a list would make every paste fail on the client.
+                                    let formats = Self::without_file_formats(rdp_formats);
+                                    if formats.is_empty() {
+                                        debug!(
+                                            "Cached Linux clipboard offer was only files that \
+                                             are gone: nothing to announce"
+                                        );
+                                        return Ok(());
+                                    }
+                                    ClipboardMessage::SendInitiateCopy(formats)
+                                }
                             }
                         } else {
                             ClipboardMessage::SendInitiateCopy(rdp_formats)
@@ -1077,6 +1501,7 @@ impl ClipboardOrchestrator {
             }
 
             ClipboardEvent::RdpDisconnect => {
+                paste_gate.lock().await.reset();
                 // Idempotent teardown. A single disconnect drives
                 // perform_disconnect_cleanup from two paths (on_disconnect + the
                 // connection-handler closure), and the connect-start reset
@@ -1106,6 +1531,7 @@ impl ClipboardOrchestrator {
                 current_rdp_formats.write().await.clear();
                 pending_portal_requests.write().await.clear();
                 transfer_data_cache.write().await.clear();
+                file_transfer_backend.read().await.release_incoming_files();
                 reannounce_count.write().await.clear();
                 *cooperation_content_cache.write().await = None;
                 Ok(())
@@ -1115,20 +1541,29 @@ impl ClipboardOrchestrator {
                 // A Format List means the channel is Ready by definition; latch
                 // it so this path never races ahead of the bridge's Ready event.
                 rdp_ready.store(true, Ordering::SeqCst);
+                let offered = formats.len();
+                let formats = orchestrator_config.type_filter.retain_formats(formats);
+                if formats.len() < offered {
+                    debug!(
+                        "clipboard.allowed_types kept {} of the client's {offered} formats",
+                        formats.len()
+                    );
+                }
                 // Clear transfer data cache: new copy operation from RDP client
                 transfer_data_cache.write().await.clear();
+                file_transfer_backend
+                    .read()
+                    .await
+                    .remote_clipboard_changed();
                 Self::handle_rdp_format_list(
                     formats,
                     converter,
                     sync_manager,
                     clipboard_provider,
                     current_rdp_formats,
-                    _config,
+                    orchestrator_config,
                     klipper_info,
                     cooperation_coordinator,
-                    server_event_sender,
-                    pending_portal_requests,
-                    pending_eager_fetches,
                     local_advertised_formats,
                     remote_owns_selection,
                 )
@@ -1136,6 +1571,28 @@ impl ClipboardOrchestrator {
             }
 
             ClipboardEvent::RdpDataRequest(format_id, _response_callback) => {
+                // A client asks only for what was announced, but nothing stops it asking for
+                // more; a kind the settings keep out isn't read from the desktop at all.
+                if orchestrator_config.type_filter.restricts() {
+                    let name = local_advertised_formats
+                        .read()
+                        .await
+                        .formats
+                        .iter()
+                        .find(|f| f.id == format_id)
+                        .and_then(|f| f.name.clone());
+                    if !orchestrator_config
+                        .type_filter
+                        .allows_rdp(format_id, name.as_deref())
+                    {
+                        info!(
+                            "Refusing the client's request for clipboard format {format_id}: \
+                             clipboard.allowed_types doesn't allow it"
+                        );
+                        Self::send_format_data_error(server_event_sender).await;
+                        return Ok(());
+                    }
+                }
                 Self::handle_rdp_data_request(
                     format_id,
                     converter,
@@ -1152,24 +1609,43 @@ impl ClipboardOrchestrator {
             }
 
             ClipboardEvent::RdpDataResponse(data) => {
-                Self::handle_rdp_data_response(
+                let result = Self::handle_rdp_data_response(
                     data,
                     converter,
                     sync_manager,
                     transfer_engine,
                     clipboard_provider,
                     pending_portal_requests,
-                    pending_eager_fetches,
-                    _config,
                     file_transfer_backend,
                     server_event_sender,
                     transfer_data_cache,
                 )
-                .await
+                .await;
+                Self::send_next_deferred_paste(
+                    paste_gate,
+                    pending_portal_requests,
+                    converter,
+                    sync_manager,
+                    server_event_sender,
+                    current_rdp_formats,
+                )
+                .await;
+                result
             }
 
             ClipboardEvent::RdpDataError => {
-                Self::handle_rdp_data_error(clipboard_provider, pending_portal_requests).await
+                let result =
+                    Self::handle_rdp_data_error(clipboard_provider, pending_portal_requests).await;
+                Self::send_next_deferred_paste(
+                    paste_gate,
+                    pending_portal_requests,
+                    converter,
+                    sync_manager,
+                    server_event_sender,
+                    current_rdp_formats,
+                )
+                .await;
+                result
             }
 
             ClipboardEvent::RdpFileContentsRequest {
@@ -1212,25 +1688,115 @@ impl ClipboardOrchestrator {
                 backend.deliver_file_data(stream_id, data, is_error).await
             }
 
+            ClipboardEvent::FileTransfer(event) => {
+                use crate::clipboard::file_transfer::FileTransferEvent;
+                let provider = clipboard_provider.read().await.clone();
+                match event {
+                    FileTransferEvent::FilesReady {
+                        paths,
+                        portal_serial,
+                        requested_mime,
+                    } => {
+                        let mime = requested_mime.as_deref().unwrap_or("text/uri-list");
+                        info!(
+                            "{} staged file(s) ready; answering the paste (serial {portal_serial}, {mime})",
+                            paths.len()
+                        );
+                        // In the Flatpak the desktop reads the files through the Documents portal.
+                        // If the portal refuses, the staged paths still work for host apps: the
+                        // Flatpak's paste folders are the same path outside the sandbox.
+                        let paths = if crate::config::is_flatpak() {
+                            use crate::clipboard::file_transfer::documents_portal;
+                            let persistent = orchestrator_config.pasted_files
+                                == crate::config::PastedFileStorage::Disk;
+                            match documents_portal::export_for_host(&paths, persistent).await {
+                                Ok(exported) => {
+                                    info!(
+                                        "Exported {} file(s) through the Documents portal",
+                                        exported.len()
+                                    );
+                                    exported
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        "The Documents portal didn't export the staged files ({e:#}); \
+                                         handing over their paths in the Flatpak's paste folder"
+                                    );
+                                    paths
+                                }
+                            }
+                        } else {
+                            paths
+                        };
+                        rdp_ingress::answer_file_paste(
+                            &paths,
+                            portal_serial,
+                            mime,
+                            provider.as_ref(),
+                            pending_portal_requests,
+                            transfer_data_cache,
+                        )
+                        .await
+                    }
+                    FileTransferEvent::TransferFailed {
+                        reason,
+                        portal_serial,
+                        requested_mime,
+                    } => {
+                        warn!("Staged file transfer failed: {reason}");
+                        if let Some(provider) = provider {
+                            let mime = requested_mime.as_deref().unwrap_or("text/uri-list");
+                            let _ = provider
+                                .complete_transfer(portal_serial, mime, vec![], false)
+                                .await;
+                        }
+                        Ok(())
+                    }
+                }
+            }
+
             ClipboardEvent::RdpRemoteFileList {
                 files,
                 clip_data_id,
             } => {
-                Self::handle_rdp_remote_file_list(
+                let answered = Self::handle_rdp_remote_file_list(
                     files,
                     clip_data_id,
                     clipboard_provider,
+                    pending_portal_requests,
                     file_transfer_backend,
                     server_event_sender,
                     transfer_data_cache,
                 )
-                .await
+                .await;
+                // Only a list that answered one of our gated requests frees the
+                // gate; a list nobody asked for leaves the outstanding one alone.
+                if matches!(answered, Ok(true)) {
+                    Self::send_next_deferred_paste(
+                        paste_gate,
+                        pending_portal_requests,
+                        converter,
+                        sync_manager,
+                        server_event_sender,
+                        current_rdp_formats,
+                    )
+                    .await;
+                }
+                answered.map(|_| ())
             }
 
-            ClipboardEvent::PortalFormatsAvailable(mime_types, force) => {
+            ClipboardEvent::PortalFormatsAvailable(mime_types, origin) => {
+                let offered = mime_types.len();
+                let mime_types = orchestrator_config.type_filter.retain_mimes(mime_types);
+                if mime_types.len() < offered {
+                    debug!(
+                        "clipboard.allowed_types kept {} of the desktop's {offered} MIME types",
+                        mime_types.len()
+                    );
+                }
                 Self::handle_portal_formats(
                     mime_types,
-                    force,
+                    origin,
                     converter,
                     sync_manager,
                     server_event_sender,
@@ -1242,6 +1808,7 @@ impl ClipboardOrchestrator {
                     file_transfer_backend,
                     rdp_ready,
                     remote_owns_selection,
+                    transfer_data_cache,
                 )
                 .await
             }
@@ -1292,6 +1859,30 @@ impl ClipboardOrchestrator {
                     );
                     Ok(())
                 } else {
+                    let claim = {
+                        let mut gate = paste_gate.lock().await;
+                        let claim = gate.try_start();
+                        if claim == PasteClaim::Busy {
+                            gate.defer(mime_type.clone());
+                        }
+                        claim
+                    };
+                    match claim {
+                        PasteClaim::Busy => {
+                            debug!(
+                                "Deferring the request for {mime_type} until the client answers the outstanding one"
+                            );
+                            return Ok(());
+                        }
+                        PasteClaim::ClaimedOverUnanswered => {
+                            Self::drop_unanswered_request(
+                                pending_portal_requests,
+                                clipboard_provider,
+                            )
+                            .await;
+                        }
+                        PasteClaim::Claimed => {}
+                    }
                     Self::handle_portal_data_request(
                         mime_type,
                         converter,
@@ -1366,6 +1957,17 @@ impl ClipboardOrchestrator {
             info!("Clipboard provider shut down");
         }
 
+        // The file-transfer backend deletes what it staged in a directory it owns (the Flatpak's
+        // cache folder) and any half-received files. Nothing called this before, so a stop left
+        // them for the next start to clear. Bounded: the FUSE backend waits for its request
+        // task, and a stop mustn't hang on a stuck file read.
+        let backend_shutdown = async { self.file_transfer_backend.write().await.shutdown().await };
+        match tokio::time::timeout(std::time::Duration::from_secs(5), backend_shutdown).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warn!("File transfer backend shutdown failed: {e}"),
+            Err(_) => warn!("File transfer backend didn't shut down within 5 s; going on"),
+        }
+
         if let Some(ref tx) = self.shutdown_tx
             && let Err(e) = tx.send(()).await
         {
@@ -1411,9 +2013,235 @@ impl ClipboardOrchestrator {
     }
 }
 
+/// Whether Klipper's text is our own write coming back rather than a new
+/// copy: either the data we delivered for the client, or the `file://` URIs
+/// of the client's files on our clipboard mount (Klipper re-represents a
+/// Windows-to-Linux file transfer as text; re-announcing that would cancel
+/// the transfer).
+fn klipper_content_is_ours(content: &str, delivered: &HashMap<String, Vec<u8>>) -> bool {
+    fn normalize(text: &str) -> String {
+        text.replace("\r\n", "\n").trim_end().to_string()
+    }
+    let content = normalize(content);
+    if delivered
+        .values()
+        .filter_map(|bytes| std::str::from_utf8(bytes).ok())
+        .any(|text| normalize(text) == content)
+    {
+        return true;
+    }
+    let mount = format!(
+        "file://{}",
+        crate::clipboard::fuse::get_mount_point().display()
+    );
+    let mut lines = content
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .peekable();
+    lines.peek().is_some() && lines.all(|line| line.starts_with(&mount))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_burst_of_copies_reaches_the_client_as_its_last_copy() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut limit = SelectionRateLimit::new(200);
+        let change = |m: &str| (vec![m.to_string()], OwnerChangeOrigin::Authoritative);
+
+        let (m, o) = change("first");
+        assert!(
+            limit.offer(m, o, t0).is_some(),
+            "the first change goes at once"
+        );
+        let (m, o) = change("second");
+        assert!(limit.offer(m, o, t0 + Duration::from_millis(50)).is_none());
+        let (m, o) = change("third");
+        assert!(limit.offer(m, o, t0 + Duration::from_millis(90)).is_none());
+        assert_eq!(limit.deadline(), Some(t0 + Duration::from_millis(200)));
+
+        let (released, _) = limit.release(t0 + Duration::from_millis(200)).unwrap();
+        assert_eq!(
+            released,
+            vec!["third".to_string()],
+            "the newest held change wins"
+        );
+        assert_eq!(limit.deadline(), None);
+
+        let (m, o) = change("later");
+        assert!(limit.offer(m, o, t0 + Duration::from_millis(450)).is_some());
+    }
+
+    #[test]
+    fn a_zero_limit_holds_nothing() {
+        let now = std::time::Instant::now();
+        let mut limit = SelectionRateLimit::new(0);
+        for _ in 0..3 {
+            assert!(
+                limit
+                    .offer(
+                        vec!["text/plain".into()],
+                        OwnerChangeOrigin::Authoritative,
+                        now
+                    )
+                    .is_some()
+            );
+        }
+        assert_eq!(limit.deadline(), None);
+    }
+
+    fn names(events: &[ClipboardEvent]) -> Vec<String> {
+        events.iter().map(|e| format!("{e:?}")).collect()
+    }
+
+    fn text_list() -> Vec<ClipboardFormat> {
+        vec![ClipboardFormat { id: 13, name: None }]
+    }
+
+    #[test]
+    fn a_connecting_client_with_content_wins_over_the_desktop() {
+        let now = tokio::time::Instant::now();
+        let mut offer = ConnectOffer::default();
+        assert_eq!(
+            names(&offer.admit(ClipboardEvent::RdpReady, now)),
+            ["RdpReady"]
+        );
+        assert!(offer.awaiting_until.is_some());
+        assert_eq!(
+            names(&offer.admit(ClipboardEvent::RdpFormatList(text_list()), now)),
+            ["RdpFormatList(1 formats)"]
+        );
+        assert!(offer.awaiting_until.is_none());
+        // Later copies on the client pass through as usual.
+        assert_eq!(
+            names(&offer.admit(ClipboardEvent::RdpFormatList(Vec::new()), now)),
+            ["RdpFormatList(0 formats)"]
+        );
+    }
+
+    #[test]
+    fn an_empty_client_clipboard_gets_the_desktops_offer() {
+        let now = tokio::time::Instant::now();
+        let mut offer = ConnectOffer::default();
+        offer.admit(ClipboardEvent::RdpReady, now);
+        assert_eq!(
+            names(&offer.admit(ClipboardEvent::RdpFormatList(Vec::new()), now)),
+            ["AnnounceLocalOffer"]
+        );
+    }
+
+    #[test]
+    fn no_client_list_times_out_to_the_desktops_offer() {
+        let now = tokio::time::Instant::now();
+        let mut offer = ConnectOffer::default();
+        offer.admit(ClipboardEvent::RdpReady, now);
+        assert_eq!(names(&offer.expire()), ["AnnounceLocalOffer"]);
+        assert!(offer.awaiting_until.is_none());
+    }
+
+    #[test]
+    fn a_list_before_ready_is_not_overridden_and_disconnect_resets() {
+        let now = tokio::time::Instant::now();
+        let mut offer = ConnectOffer::default();
+        offer.admit(ClipboardEvent::RdpFormatList(text_list()), now);
+        offer.admit(ClipboardEvent::RdpReady, now);
+        assert!(offer.awaiting_until.is_none());
+        offer.admit(ClipboardEvent::RdpDisconnect, now);
+        offer.admit(ClipboardEvent::RdpReady, now);
+        assert!(offer.awaiting_until.is_some());
+    }
+
+    fn delivered(pairs: &[(&str, &str)]) -> HashMap<String, Vec<u8>> {
+        pairs
+            .iter()
+            .map(|(mime, text)| ((*mime).to_string(), text.as_bytes().to_vec()))
+            .collect()
+    }
+
+    #[test]
+    fn client_bitmap_is_offered_and_fetched_as_bmp() {
+        use crate::clipboard::FormatConverterExt;
+
+        let formats = vec![ClipboardFormat::new(CF_DIBV5), ClipboardFormat::new(CF_DIB)];
+        let mimes = FormatConverter::new().rdp_to_mime_types(&formats).unwrap();
+        assert!(mimes.iter().any(|m| m == "image/png"));
+        assert_eq!(mimes.iter().filter(|m| *m == "image/bmp").count(), 1);
+
+        assert_eq!(
+            lookup_format_id_for_mime(&formats, "image/bmp"),
+            Some(CF_DIB)
+        );
+        let v5_only = vec![ClipboardFormat::new(CF_DIBV5)];
+        assert_eq!(
+            lookup_format_id_for_mime(&v5_only, "image/bmp"),
+            Some(CF_DIBV5)
+        );
+    }
+
+    #[test]
+    fn second_paste_request_waits_for_the_first_answer() {
+        let mut gate = PasteGate::default();
+        assert_eq!(gate.try_start(), PasteClaim::Claimed);
+        assert_eq!(gate.try_start(), PasteClaim::Busy);
+        gate.defer("text/html".to_string());
+        assert_eq!(gate.finish().as_deref(), Some("text/html"));
+        // The deferred request is now the one in flight.
+        assert_eq!(gate.try_start(), PasteClaim::Busy);
+        assert_eq!(gate.finish(), None);
+        assert_eq!(gate.try_start(), PasteClaim::Claimed);
+    }
+
+    #[test]
+    fn unanswered_paste_request_stops_blocking_after_the_timeout() {
+        let mut gate = PasteGate {
+            in_flight_since: std::time::Instant::now().checked_sub(PASTE_ANSWER_TIMEOUT),
+            deferred: std::collections::VecDeque::new(),
+        };
+        assert_eq!(gate.try_start(), PasteClaim::ClaimedOverUnanswered);
+    }
+
+    #[test]
+    fn disconnect_drops_queued_paste_requests() {
+        let mut gate = PasteGate::default();
+        assert_eq!(gate.try_start(), PasteClaim::Claimed);
+        gate.defer("image/png".to_string());
+        gate.reset();
+        assert_eq!(gate.try_start(), PasteClaim::Claimed);
+        assert_eq!(gate.finish(), None);
+    }
+
+    #[test]
+    fn klipper_echo_of_delivered_text_is_ours() {
+        let cache = delivered(&[("text/plain;charset=utf-8", "CLIENT-0.5\n")]);
+        assert!(klipper_content_is_ours("CLIENT-0.5", &cache));
+        assert!(klipper_content_is_ours("CLIENT-0.5\r\n", &cache));
+    }
+
+    #[test]
+    fn new_vm_copy_right_after_a_client_copy_is_not_ours() {
+        let cache = delivered(&[("text/plain;charset=utf-8", "CLIENT-0.5")]);
+        assert!(!klipper_content_is_ours("VM-FAST-0.5", &cache));
+        assert!(!klipper_content_is_ours("VM-FAST-0.5", &HashMap::new()));
+    }
+
+    #[test]
+    fn client_files_on_our_mount_are_ours() {
+        let mount = crate::clipboard::fuse::get_mount_point();
+        let uris = format!(
+            "file://{}/report.pdf\nfile://{}/notes.txt",
+            mount.display(),
+            mount.display()
+        );
+        assert!(klipper_content_is_ours(&uris, &HashMap::new()));
+        assert!(!klipper_content_is_ours(
+            "file:///home/greg/report.pdf",
+            &HashMap::new()
+        ));
+    }
 
     #[tokio::test]
     async fn test_clipboard_orchestrator_creation() {
@@ -1439,5 +2267,39 @@ mod tests {
         let config = ClipboardOrchestratorConfig::default();
         let mut manager = ClipboardOrchestrator::new(config).await.unwrap();
         manager.shutdown().await.unwrap();
+    }
+
+    fn rdp_format(id: u32, name: &'static str) -> ironrdp_cliprdr::pdu::ClipboardFormat {
+        ironrdp_cliprdr::pdu::ClipboardFormat {
+            id: ironrdp_cliprdr::pdu::ClipboardFormatId(id),
+            name: Some(ironrdp_cliprdr::pdu::ClipboardFormatName::new(name)),
+        }
+    }
+
+    #[test]
+    fn unresolved_files_drop_the_file_formats_and_keep_the_rest() {
+        let offer = vec![
+            rdp_format(49406, "FileGroupDescriptorW"),
+            rdp_format(49405, "Preferred DropEffect"),
+            ironrdp_cliprdr::pdu::ClipboardFormat {
+                id: ironrdp_cliprdr::pdu::ClipboardFormatId(13),
+                name: None,
+            },
+        ];
+
+        let kept = ClipboardOrchestrator::without_file_formats(offer);
+
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id.0, 13);
+    }
+
+    #[test]
+    fn an_offer_of_only_files_is_empty_once_the_files_are_unresolved() {
+        let offer = vec![
+            rdp_format(49406, "FileGroupDescriptorW"),
+            rdp_format(49405, "Preferred DropEffect"),
+        ];
+
+        assert!(ClipboardOrchestrator::without_file_formats(offer).is_empty());
     }
 }

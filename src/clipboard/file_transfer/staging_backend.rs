@@ -14,7 +14,7 @@
 use std::{
     collections::HashMap,
     fs::File,
-    io::{Read, Seek, SeekFrom, Write},
+    io::Write,
     path::PathBuf,
     sync::atomic::{AtomicU32, Ordering},
 };
@@ -32,7 +32,8 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
 use super::{
-    FileTransferBackend, FileTransferEvent, OutgoingFileInfo, PrepareResult, TransferFileDescriptor,
+    FileTransferBackend, FileTransferEvent, OutgoingFileInfo, PrepareResult,
+    TransferFileDescriptor, retention::PasteStore,
 };
 use crate::clipboard::error::{ClipboardError, Result};
 
@@ -61,6 +62,9 @@ struct IncomingFile {
     clip_data_id: u32,
 }
 
+/// The files a paste asked for, by name and size.
+type FileOffer = Vec<(String, u64)>;
+
 /// Internal transfer state for the staging backend.
 #[derive(Debug)]
 struct StagingState {
@@ -72,8 +76,19 @@ struct StagingState {
     download_dir: PathBuf,
     /// Portal serial for the current incoming transfer
     portal_serial: Option<u32>,
+    /// The MIME type that transfer's paste asked for
+    requested_mime: Option<String>,
     /// Completed file paths (after rename from temp)
     completed_files: Vec<PathBuf>,
+    /// Where the current transfer's files go: its own paste folder with a store, else download_dir.
+    paste_dir: PathBuf,
+    /// The files the current transfer was asked for, by name and size.
+    offer: FileOffer,
+    /// The last finished transfer: what it was asked for and where its files are. A paste asking
+    /// for the same files again (desktops ask more than once) is answered from these.
+    last_offer: Option<(FileOffer, Vec<PathBuf>)>,
+    /// Files to answer the current paste with once its MIME type is known (a repeat request).
+    repeat_paths: Option<Vec<PathBuf>>,
     /// Server event sender for continuation requests
     /// Stored during prepare_files so deliver_file_data can send followups
     server_event_sender: Option<mpsc::UnboundedSender<ServerEvent>>,
@@ -84,9 +99,14 @@ impl StagingState {
         Self {
             incoming_files: HashMap::new(),
             outgoing_files: Vec::new(),
-            download_dir,
+            download_dir: download_dir.clone(),
             portal_serial: None,
+            requested_mime: None,
             completed_files: Vec::new(),
+            paste_dir: download_dir.clone(),
+            offer: Vec::new(),
+            last_offer: None,
+            repeat_paths: None,
             server_event_sender: None,
         }
     }
@@ -94,7 +114,9 @@ impl StagingState {
     fn clear_incoming(&mut self) {
         self.incoming_files.clear();
         self.portal_serial = None;
+        self.requested_mime = None;
         self.completed_files.clear();
+        self.repeat_paths = None;
     }
 }
 
@@ -108,6 +130,11 @@ pub struct StagingFileTransfer {
     next_stream_id: AtomicU32,
     event_tx: mpsc::UnboundedSender<FileTransferEvent>,
     event_rx: parking_lot::Mutex<Option<mpsc::UnboundedReceiver<FileTransferEvent>>>,
+    /// The server's own pasted-file folders (every sandboxed package, and native when FUSE can't
+    /// mount). None stages straight into download_dir and keeps everything.
+    store: Option<PasteStore>,
+    /// The age sweep of the store's folders.
+    sweeper: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl StagingFileTransfer {
@@ -118,25 +145,19 @@ impl StagingFileTransfer {
             next_stream_id: AtomicU32::new(1),
             event_tx,
             event_rx: parking_lot::Mutex::new(Some(event_rx)),
+            store: None,
+            sweeper: parking_lot::Mutex::new(None),
         }
     }
 
-    /// Read a chunk from a local file for outgoing transfer.
-    fn read_file_chunk(path: &PathBuf, offset: u64, size: u32) -> Result<Vec<u8>> {
-        let mut file = File::open(path)
-            .map_err(|e| ClipboardError::FileIoError(format!("Failed to open file: {e}")))?;
-
-        file.seek(SeekFrom::Start(offset)).map_err(|e| {
-            ClipboardError::FileIoError(format!("Failed to seek to offset {offset}: {e}"))
-        })?;
-
-        let mut buffer = vec![0u8; size as usize];
-        let bytes_read = file
-            .read(&mut buffer)
-            .map_err(|e| ClipboardError::FileIoError(format!("Failed to read file: {e}")))?;
-
-        buffer.truncate(bytes_read);
-        Ok(buffer)
+    /// Staging in the server's own pasted-file folders: each transfer in a folder of its own, kept
+    /// for the configured time and never deleted when the client leaves or a new paste replaces it
+    /// (see `retention`).
+    pub fn with_store(store: PasteStore) -> Self {
+        Self {
+            store: Some(store.clone()),
+            ..Self::new(store.root().to_path_buf())
+        }
     }
 }
 
@@ -158,6 +179,10 @@ impl FileTransferBackend for StagingFileTransfer {
                 state.download_dir.display(),
                 e
             );
+        }
+        if let Some(store) = &self.store {
+            store.prepare();
+            *self.sweeper.lock() = store.spawn_sweeper(|_| {});
         }
         info!(
             "Staging file transfer initialized (download_dir={})",
@@ -182,6 +207,44 @@ impl FileTransferBackend for StagingFileTransfer {
         state.portal_serial = Some(portal_serial);
         state.server_event_sender = Some(server_event_sender.clone());
 
+        // The desktop asking again for the files it was just given (GNOME asks for each MIME type,
+        // and again on a second paste) gets the finished copies, not a second download. The answer
+        // waits for note_requested_mime, which says which MIME type this request wants.
+        let offer: FileOffer = descriptors
+            .iter()
+            .map(|d| (d.filename.clone(), d.size))
+            .collect();
+        if let Some((last, paths)) = &state.last_offer
+            && *last == offer
+            && paths.iter().all(|p| p.exists())
+        {
+            debug!(
+                "Staging: the same {} file(s) again; answering from the finished paste",
+                paths.len()
+            );
+            state.repeat_paths = Some(paths.clone());
+            return Ok(PrepareResult::Pending);
+        }
+        state.offer = offer;
+
+        state.paste_dir = match &self.store {
+            Some(store) => {
+                let bytes = descriptors.iter().map(|d| d.size).sum();
+                match store.new_paste(bytes) {
+                    Some(dir) => dir.path,
+                    None => {
+                        let reason = format!(
+                            "no room to keep {bytes} bytes of pasted files in {}",
+                            store.root().display()
+                        );
+                        warn!("Staging: {reason}");
+                        return Ok(PrepareResult::Failed(reason));
+                    }
+                }
+            }
+            None => state.download_dir.clone(),
+        };
+
         // Lock emission removed (D.4.1, 2026-05-16). Upstream IronRDP's #1166 made
         // Lock/Unlock automatic: Cliprdr emits LockData inside handle_format_list()
         // immediately after sending FormatListResponse when the format list contains
@@ -192,7 +255,7 @@ impl FileTransferBackend for StagingFileTransfer {
         // data_id: None. We do that in the SendFileContentsRequest call sites below.
         info!("Cliprdr now manages Lock/Unlock automatically; no explicit emission needed");
 
-        if let Err(e) = std::fs::create_dir_all(&state.download_dir) {
+        if let Err(e) = std::fs::create_dir_all(&state.paste_dir) {
             error!("Failed to create download directory: {}", e);
             return Ok(PrepareResult::Failed(format!(
                 "Cannot create download dir: {e}"
@@ -208,7 +271,7 @@ impl FileTransferBackend for StagingFileTransfer {
             );
 
             let temp_path = state
-                .download_dir
+                .paste_dir
                 .join(format!(".{}.{stream_id}.tmp", desc.filename));
 
             let file_handle = match File::create(&temp_path) {
@@ -298,6 +361,7 @@ impl FileTransferBackend for StagingFileTransfer {
                 let _ = self.event_tx.send(FileTransferEvent::TransferFailed {
                     reason: format!("RDP error on stream {stream_id}"),
                     portal_serial: serial,
+                    requested_mime: state.requested_mime.take(),
                 });
             }
             return Ok(());
@@ -310,7 +374,7 @@ impl FileTransferBackend for StagingFileTransfer {
         );
 
         let mut state = self.state.write();
-        let download_dir = state.download_dir.clone();
+        let download_dir = state.paste_dir.clone();
 
         let file = match state.incoming_files.get_mut(&stream_id) {
             Some(f) => f,
@@ -369,6 +433,7 @@ impl FileTransferBackend for StagingFileTransfer {
 
             let all_complete = state.incoming_files.is_empty();
             let portal_serial = state.portal_serial;
+            let requested_mime = state.requested_mime.clone();
             let completed_files = state.completed_files.clone();
 
             // Release lock before file rename
@@ -396,12 +461,16 @@ impl FileTransferBackend for StagingFileTransfer {
                     let _ = self.event_tx.send(FileTransferEvent::FilesReady {
                         paths: completed_files,
                         portal_serial: serial,
+                        requested_mime,
                     });
                 }
 
                 let mut state = self.state.write();
-                state.completed_files.clear();
+                let offer = std::mem::take(&mut state.offer);
+                let finished = std::mem::take(&mut state.completed_files);
+                state.last_offer = Some((offer, finished));
                 state.portal_serial = None;
+                state.requested_mime = None;
             }
         } else if file.total_size > 0 {
             // Request next chunk
@@ -488,7 +557,7 @@ impl FileTransferBackend for StagingFileTransfer {
             let file_size = file_info.size;
             drop(state);
 
-            match Self::read_file_chunk(&path, position, requested_size) {
+            match super::read_file_chunk(&path, position, requested_size) {
                 Ok(data) => {
                     info!(
                         "Read {} bytes from '{}' at offset {} (file size: {})",
@@ -529,6 +598,33 @@ impl FileTransferBackend for StagingFileTransfer {
         );
     }
 
+    fn note_requested_mime(&self, portal_serial: u32, mime: &str) {
+        let mut state = self.state.write();
+        if state.portal_serial != Some(portal_serial) {
+            return;
+        }
+        if let Some(paths) = state.repeat_paths.take() {
+            state.portal_serial = None;
+            let _ = self.event_tx.send(FileTransferEvent::FilesReady {
+                paths,
+                portal_serial,
+                requested_mime: Some(mime.to_string()),
+            });
+            return;
+        }
+        state.requested_mime = Some(mime.to_string());
+    }
+
+    fn remote_clipboard_changed(&self) {
+        self.state.write().last_offer = None;
+    }
+
+    fn release_incoming_files(&self) {
+        // The client that offered these files is gone. The files it pasted stay (an app may still
+        // point at them), but a new client's files of the same names and sizes are other files.
+        self.state.write().last_offer = None;
+    }
+
     fn subscribe(&self) -> mpsc::UnboundedReceiver<FileTransferEvent> {
         #[expect(
             clippy::expect_used,
@@ -567,6 +663,9 @@ impl FileTransferBackend for StagingFileTransfer {
         state.incoming_files.clear();
         state.portal_serial = None;
         state.completed_files.clear();
+        if let Some(sweeper) = self.sweeper.lock().take() {
+            sweeper.abort();
+        }
         state.server_event_sender = None;
 
         Ok(())
@@ -590,5 +689,166 @@ mod tests {
         let id1 = backend.allocate_stream_id();
         let id2 = backend.allocate_stream_id();
         assert_eq!(id2, id1 + 1);
+    }
+
+    /// Downloads one file through the backend and returns its staged path.
+    async fn stage_one(backend: &StagingFileTransfer, name: &str, serial: u32) -> PathBuf {
+        let (server_tx, _server_rx) = mpsc::unbounded_channel();
+        let descriptors = vec![TransferFileDescriptor {
+            filename: name.to_string(),
+            size: 2,
+            file_index: 0,
+            clip_data_id: 1,
+        }];
+        backend
+            .prepare_files(&descriptors, serial, &server_tx)
+            .await
+            .unwrap();
+        let stream_id = *backend.state.read().incoming_files.keys().next().unwrap();
+        backend
+            .deliver_file_data(stream_id, b"ok".to_vec(), false)
+            .await
+            .unwrap();
+        backend.state.read().paste_dir.join(name)
+    }
+
+    fn store_at(name: &str) -> (PathBuf, PasteStore) {
+        let root =
+            std::env::temp_dir().join(format!("lamco-staging-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = PasteStore::at(root.clone(), crate::config::PastedFileStorage::Session, 24);
+        (root, store)
+    }
+
+    /// With a store, each paste has its own folder and nothing is deleted when a new paste comes,
+    /// when the client leaves or when the server stops: an app may still point at any of them.
+    #[tokio::test]
+    async fn pasted_files_survive_a_new_paste_the_client_leaving_and_a_stop() {
+        let (root, store) = store_at("kept");
+        let mut backend = StagingFileTransfer::with_store(store);
+        backend.initialize().await.unwrap();
+
+        let first = stage_one(&backend, "report.txt", 1).await;
+        // The client copies another file of the same name.
+        backend.remote_clipboard_changed();
+        let second = stage_one(&backend, "report.txt", 2).await;
+        assert_ne!(
+            first.parent(),
+            second.parent(),
+            "each paste has its own folder"
+        );
+        assert!(
+            first.exists() && second.exists(),
+            "a same-named paste doesn't replace the first"
+        );
+
+        backend.release_incoming_files();
+        backend.shutdown().await.unwrap();
+        assert!(first.exists() && second.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A paste asking again for the files it was just given is answered from the finished copies,
+    /// with the MIME type the repeat asked for, and starts no download.
+    #[tokio::test]
+    async fn a_repeated_request_is_answered_from_the_finished_paste() {
+        let (root, store) = store_at("repeat");
+        let mut backend = StagingFileTransfer::with_store(store);
+        backend.initialize().await.unwrap();
+        let mut events = backend.subscribe();
+        let first = stage_one(&backend, "a.txt", 1).await;
+        let _ = events.try_recv(); // the first paste's FilesReady (no serial noted, so none) or nothing
+
+        let (server_tx, mut server_rx) = mpsc::unbounded_channel();
+        let descriptors = vec![TransferFileDescriptor {
+            filename: "a.txt".to_string(),
+            size: 2,
+            file_index: 0,
+            clip_data_id: 1,
+        }];
+        let result = backend
+            .prepare_files(&descriptors, 9, &server_tx)
+            .await
+            .unwrap();
+        assert!(matches!(result, PrepareResult::Pending));
+        assert!(server_rx.try_recv().is_err(), "no download requested");
+        backend.note_requested_mime(9, "x-special/gnome-copied-files");
+        match events.try_recv().unwrap() {
+            FileTransferEvent::FilesReady {
+                paths,
+                portal_serial,
+                requested_mime,
+            } => {
+                assert_eq!(paths, vec![first]);
+                assert_eq!(portal_serial, 9);
+                assert_eq!(
+                    requested_mime.as_deref(),
+                    Some("x-special/gnome-copied-files")
+                );
+            }
+            other => panic!("expected FilesReady, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Without a store the staging directory is the user's Downloads: nothing is deleted.
+    #[tokio::test]
+    async fn a_shared_staging_dir_keeps_every_file() {
+        let dir = std::env::temp_dir().join(format!("lamco-staging-shared-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("users-own.txt"), b"x").unwrap();
+        let mut backend = StagingFileTransfer::new(dir.clone());
+        backend.initialize().await.unwrap();
+        let first = stage_one(&backend, "first.txt", 1).await;
+        stage_one(&backend, "second.txt", 2).await;
+        backend.release_incoming_files();
+        assert!(dir.join("users-own.txt").exists());
+        assert!(first.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_finished_download_reports_its_paste_and_mime() {
+        let dir = std::env::temp_dir().join(format!("lamco-staging-test-{}", std::process::id()));
+        let mut backend = StagingFileTransfer::new(dir.clone());
+        backend.initialize().await.unwrap();
+        let mut events = backend.subscribe();
+        let (server_tx, _server_rx) = mpsc::unbounded_channel();
+        let descriptors = vec![TransferFileDescriptor {
+            filename: "staged.txt".to_string(),
+            size: 5,
+            file_index: 0,
+            clip_data_id: 1,
+        }];
+
+        let result = backend
+            .prepare_files(&descriptors, 7, &server_tx)
+            .await
+            .unwrap();
+        assert!(matches!(result, PrepareResult::Pending));
+        backend.note_requested_mime(7, "x-special/gnome-copied-files");
+        let stream_id = *backend.state.read().incoming_files.keys().next().unwrap();
+        backend
+            .deliver_file_data(stream_id, b"hello".to_vec(), false)
+            .await
+            .unwrap();
+
+        match events.try_recv().unwrap() {
+            FileTransferEvent::FilesReady {
+                paths,
+                portal_serial,
+                requested_mime,
+            } => {
+                assert_eq!(portal_serial, 7);
+                assert_eq!(
+                    requested_mime.as_deref(),
+                    Some("x-special/gnome-copied-files")
+                );
+                assert_eq!(paths, vec![dir.join("staged.txt")]);
+                assert_eq!(std::fs::read(&paths[0]).unwrap(), b"hello");
+            }
+            other => panic!("expected FilesReady, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2,19 +2,17 @@
 #
 # This file should be installed to /etc/pam.d/lamco-rdp-server
 #
-# Uses the standard system authentication stacks provided by
-# pam (authselect) on Fedora/RHEL/CentOS.
+# Remote logins use authselect's password-auth stack, as sshd does.
+# system-auth is for local logins and can include pam_fprintd or
+# pam_sss smartcard prompts, which would wait on the local reader.
+#
+# The server only authenticates the desktop owner and checks the account;
+# it opens no PAM session and changes no passwords, so no session or
+# password lines are needed.
 
-# --- Authentication ---
 auth       required     pam_env.so
-auth       substack     system-auth
+auth       substack     password-auth
 auth       include      postlogin
 
-# --- Account management ---
 account    required     pam_nologin.so
-account    include      system-auth
-
-# --- Session management ---
-session    optional     pam_keyinit.so force revoke
-session    include      system-auth
-session    include      postlogin
+account    include      password-auth

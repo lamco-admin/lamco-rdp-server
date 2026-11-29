@@ -52,14 +52,14 @@ pub fn view_display_tab(state: &AppState) -> Element<'_, Message> {
         // Multi-monitor subsection
         widgets::subsection_header("Multi-Monitor"),
         space().height(8.0),
-        widgets::toggle_with_help(
+        widgets::not_used_toggle(
             "Enable Multi-Monitor Support",
             state.config.multimon.enabled,
-            "Allow clients to connect to multiple monitors",
-            Message::MultimonEnabledToggled,
+            "Not used by this version of the server. Monitors in the Display settings decide \
+             what a client gets.",
         ),
         space().height(12.0),
-        widgets::labeled_row(
+        widgets::not_used_row(
             "Display Configuration:",
             150.0,
             row![
@@ -78,9 +78,10 @@ pub fn view_display_tab(state: &AppState) -> Element<'_, Message> {
             ]
             .align_y(Alignment::Center)
             .into(),
+            widgets::NOT_USED,
         ),
         space().height(8.0),
-        widgets::labeled_row(
+        widgets::not_used_row(
             "Maximum Monitors:",
             150.0,
             row![
@@ -95,6 +96,7 @@ pub fn view_display_tab(state: &AppState) -> Element<'_, Message> {
             ]
             .align_y(Alignment::Center)
             .into(),
+            widgets::NOT_USED,
         ),
         space().height(4.0),
         text("Portal provides all selected monitors; max setting is advisory")
@@ -132,11 +134,18 @@ fn view_display_control_config(state: &AppState) -> Element<'_, Message> {
             Message::DisplayAllowResizeToggled,
         ),
         space().height(8.0),
-        widgets::toggle_pending_with_note(
+        widgets::toggle_with_help(
+            "Resize Changes Output Mode",
+            display.resize_drives_output_mode,
+            "wlroots compositors: a client resize switches the output's real resolution. Off = only the capture is resized",
+            Message::DisplayResizeDrivesOutputModeToggled,
+        ),
+        space().height(8.0),
+        widgets::toggle_with_help(
             "DPI Aware",
             display.dpi_aware,
+            "Give a client's display scale to a GNOME 50 virtual monitor. A real monitor keeps the local user's scale",
             Message::DisplayDpiAwareToggled,
-            "Portal doesn't expose DPI; needs per-monitor DPI detection",
         ),
         space().height(8.0),
         widgets::labeled_row_with_help(
@@ -164,7 +173,7 @@ fn view_display_control_config(state: &AppState) -> Element<'_, Message> {
             80.0,
             Message::DisplayAllowedResolutionsChanged,
         ),
-        text("Resolution filtering not yet implemented")
+        text("A client's request for a new size is accepted only for these sizes; empty accepts any")
             .size(11)
             .style(|_theme| text::Style {
                 color: Some(theme::colors::TEXT_MUTED),

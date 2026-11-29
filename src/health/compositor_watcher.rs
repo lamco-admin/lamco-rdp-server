@@ -26,8 +26,8 @@ fn compositor_bus_names(session_type: SessionType) -> Vec<&'static str> {
             // wlr-direct uses Portal ScreenCast for video capture
             vec!["org.freedesktop.portal.Desktop"]
         }
-        SessionType::PortalGeneric => {
-            // Wayland-native strategy, no D-Bus runtime dependency
+        SessionType::PortalGeneric | SessionType::Pending => {
+            // Wayland-native strategy, no D-Bus runtime dependency; and no session to watch yet
             vec![]
         }
     }
@@ -56,32 +56,94 @@ pub async fn start_compositor_watcher(
         }
     };
 
+    let mut names: Vec<String> = names.into_iter().map(String::from).collect();
+    if names.iter().any(|n| n == "org.freedesktop.portal.Desktop") {
+        names.extend(capture_portal_backends(&connection).await);
+    }
+
     info!("Starting compositor D-Bus name watcher for: {:?}", names);
 
     let handle = tokio::spawn(watch_dbus_names(connection, names, reporter, shutdown));
     Some(handle)
 }
 
+/// The running portal backends (`org.freedesktop.impl.portal.desktop.*`) that
+/// serve ScreenCast or RemoteDesktop.
+///
+/// When a backend crashes the frontend (`org.freedesktop.portal.Desktop`) stays
+/// up and the session dies with the backend, often with no Closed signal, so
+/// the backend's own name is the one to watch. Found 2026-10-26: Pop!_OS 26.04's
+/// xdg-desktop-portal-cosmic broke the image-copy-capture protocol and exited
+/// mid-session, and nothing told the server.
+async fn capture_portal_backends(connection: &zbus::Connection) -> Vec<String> {
+    const BACKEND_PREFIX: &str = "org.freedesktop.impl.portal.desktop.";
+    let Ok(dbus) = zbus::fdo::DBusProxy::new(connection).await else {
+        return Vec::new();
+    };
+    // Any backend may be installed, so list the bus's names. The Snap's AppArmor profile refuses ListNames
+    // (it allows NameHasOwner), so there ask for each backend the portal ships with.
+    const KNOWN_BACKENDS: &[&str] = &[
+        "gnome", "kde", "wlr", "hyprland", "cosmic", "gtk", "lxqt", "xapp", "pantheon", "luminous",
+    ];
+    let candidates: Vec<String> = match dbus.list_names().await {
+        Ok(names) => names
+            .iter()
+            .map(ToString::to_string)
+            .filter(|n| n.starts_with(BACKEND_PREFIX))
+            .collect(),
+        Err(e) => {
+            debug!("ListNames refused ({e}); asking for the known portal backends by name");
+            let mut present = Vec::new();
+            for backend in KNOWN_BACKENDS {
+                let name = format!("{BACKEND_PREFIX}{backend}");
+                if let Ok(bus_name) = zbus::names::BusName::try_from(name.as_str())
+                    && dbus.name_has_owner(bus_name).await.unwrap_or(false)
+                {
+                    present.push(name);
+                }
+            }
+            present
+        }
+    };
+    let mut backends = Vec::new();
+    for name in candidates {
+        let introspect = async {
+            let proxy = zbus::fdo::IntrospectableProxy::builder(connection)
+                .destination(name.as_str())
+                .path("/org/freedesktop/portal/desktop")
+                .build()
+                .await
+                .ok()?;
+            proxy.introspect().await.ok()
+        };
+        // A wedged backend must not hold up the server's start.
+        match tokio::time::timeout(std::time::Duration::from_secs(2), introspect).await {
+            Ok(Some(xml))
+                if xml.contains("org.freedesktop.impl.portal.ScreenCast")
+                    || xml.contains("org.freedesktop.impl.portal.RemoteDesktop") =>
+            {
+                backends.push(name);
+            }
+            Ok(_) => {}
+            Err(_) => debug!("Portal backend {name} didn't answer introspection; not watched"),
+        }
+    }
+    backends
+}
+
 /// Core D-Bus name watching loop — shared by both the legacy free function
 /// and the `DbusNameWatcher` CompositorHealthSource implementation.
 pub(super) async fn watch_dbus_names(
     connection: zbus::Connection,
-    names: Vec<&'static str>,
+    names: Vec<String>,
     reporter: HealthReporter,
     mut shutdown: tokio::sync::broadcast::Receiver<()>,
 ) {
     // Build a proxy to org.freedesktop.DBus to receive NameOwnerChanged
-    #[expect(
-        clippy::expect_used,
-        reason = "static well-known D-Bus names are always valid"
-    )]
     let dbus_proxy: zbus::Proxy<'_> = match zbus::proxy::Builder::new(&connection)
         .interface("org.freedesktop.DBus")
-        .expect("valid interface")
         .path("/org/freedesktop/DBus")
-        .expect("valid path")
         .destination("org.freedesktop.DBus")
-        .expect("valid destination")
         .build()
         .await
     {
@@ -116,7 +178,7 @@ pub(super) async fn watch_dbus_names(
                 let (name, old_owner, new_owner) = args;
 
                 // Only care about names we're watching, and only when they disappear
-                if names.contains(&name.as_str()) && new_owner.is_empty() && !old_owner.is_empty() {
+                if names.contains(&name) && new_owner.is_empty() && !old_owner.is_empty() {
                     error!(
                         "Compositor D-Bus name '{}' disappeared (owner '{}' gone)",
                         name, old_owner

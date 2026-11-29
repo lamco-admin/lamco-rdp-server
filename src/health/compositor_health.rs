@@ -93,7 +93,10 @@ impl CompositorHealthSource for DbusNameWatcher {
 
             tracing::info!("Starting {compositor} D-Bus name watcher for: {names:?}");
             Some(tokio::spawn(super::compositor_watcher::watch_dbus_names(
-                connection, names, reporter, shutdown,
+                connection,
+                names.iter().map(ToString::to_string).collect(),
+                reporter,
+                shutdown,
             )))
         })
     }
@@ -146,6 +149,7 @@ pub fn compositor_health_source(
         | SessionType::Libei
         | SessionType::ScreenCastOnly
         | SessionType::WlrDirect => Box::new(DbusNameWatcher::portal()),
-        SessionType::PortalGeneric => Box::new(WaylandConnectionHealth),
+        // Pending is never watched: The watcher starts with the real session.
+        SessionType::PortalGeneric | SessionType::Pending => Box::new(WaylandConnectionHealth),
     }
 }

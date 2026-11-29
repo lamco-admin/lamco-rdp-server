@@ -263,14 +263,6 @@ fn translate_hdr_color_space(caps: &CompositorCapabilities) -> AdvertisedService
 fn translate_clipboard(caps: &CompositorCapabilities) -> AdvertisedService {
     let portal = &caps.portal;
 
-    // When this quirk is present, clipboard operations crash xdg-desktop-portal-kde.
-    // Clipboard is disabled until Klipper cooperation mode is implemented (v1.3.0).
-    if caps.profile.has_quirk(&Quirk::KdePortalClipboardUnstable) {
-        return AdvertisedService::unavailable(ServiceId::Clipboard).with_note(
-            "Disabled: Portal clipboard crashes on KDE (Klipper cooperation mode pending)",
-        );
-    }
-
     if portal.supports_clipboard {
         let feature = WaylandFeature::Clipboard {
             portal_version: portal.version,
@@ -682,15 +674,26 @@ fn translate_credential_storage(caps: &CompositorCapabilities) -> AdvertisedServ
     }
 }
 
-fn translate_wlr_screencopy(caps: &CompositorCapabilities) -> AdvertisedService {
-    use crate::session::DeploymentContext;
-
-    // Not available in Flatpak (no direct Wayland socket access)
-    if matches!(caps.deployment, DeploymentContext::Flatpak) {
-        return AdvertisedService::unavailable(ServiceId::WlrScreencopy)
-            .with_note("wlr-screencopy blocked by Flatpak sandbox");
+/// Why a Wayland protocol is missing from the globals: inside a Flatpak the compositor hid it from
+/// the sandbox, elsewhere the compositor doesn't have it.
+///
+/// The globals are what this process sees, so they are the answer in a sandbox too. A Flatpak has
+/// the compositor's Wayland socket; Flatpak 1.16 and later give it a security context, and a
+/// compositor honouring it hides its privileged protocols (Hyprland showed the Flatpak 40 of 73
+/// globals with Flatpak 1.18.4), while an older Flatpak sees them all (Sway showed it 47 of 47
+/// with Flatpak 1.14.6). These rules used to mark the protocols unavailable in any Flatpak, which
+/// was wrong on the second kind of host.
+fn missing_protocol_note(caps: &CompositorCapabilities, what: &str) -> String {
+    if matches!(caps.deployment, crate::session::DeploymentContext::Flatpak) {
+        format!(
+            "{what} not visible from the Flatpak sandbox (the compositor hides it from sandboxed clients)"
+        )
+    } else {
+        format!("{what} not offered by the compositor")
     }
+}
 
+fn translate_wlr_screencopy(caps: &CompositorCapabilities) -> AdvertisedService {
     // Check protocol presence directly — Smithay-based compositors (niri, jay)
     // also expose wlroots-compatible protocols
     if let Some(version) = caps.get_protocol_version("zwlr_screencopy_manager_v1") {
@@ -704,20 +707,11 @@ fn translate_wlr_screencopy(caps: &CompositorCapabilities) -> AdvertisedService 
             .with_note("Direct capture without portal permission dialog")
     } else {
         AdvertisedService::unavailable(ServiceId::WlrScreencopy)
-            .with_note("wlr-screencopy protocol not found")
+            .with_note(&missing_protocol_note(caps, "wlr-screencopy"))
     }
 }
 
 fn translate_ext_image_copy_capture(caps: &CompositorCapabilities) -> AdvertisedService {
-    use crate::session::DeploymentContext;
-
-    // Not available in Flatpak (no direct Wayland socket access) — same
-    // sandbox restriction as wlr-screencopy, its predecessor protocol.
-    if matches!(caps.deployment, DeploymentContext::Flatpak) {
-        return AdvertisedService::unavailable(ServiceId::ExtImageCopyCapture)
-            .with_note("ext-image-copy-capture blocked by Flatpak sandbox");
-    }
-
     // Check protocol presence directly — this is the standardized successor
     // to wlr-screencopy, adopted by compositors that never had (Mir, phoc)
     // or have since deprecated (Wayfire 0.11+) the legacy protocol.
@@ -732,19 +726,11 @@ fn translate_ext_image_copy_capture(caps: &CompositorCapabilities) -> Advertised
             .with_note("Direct capture without portal permission dialog")
     } else {
         AdvertisedService::unavailable(ServiceId::ExtImageCopyCapture)
-            .with_note("ext-image-copy-capture protocol not found")
+            .with_note(&missing_protocol_note(caps, "ext-image-copy-capture"))
     }
 }
 
 fn translate_wlr_direct_input(caps: &CompositorCapabilities) -> AdvertisedService {
-    use crate::session::DeploymentContext;
-
-    // Not available in Flatpak (no direct Wayland socket access)
-    if matches!(caps.deployment, DeploymentContext::Flatpak) {
-        return AdvertisedService::unavailable(ServiceId::WlrDirectInput)
-            .with_note("wlr-direct input blocked by Flatpak sandbox");
-    }
-
     // Check protocol presence directly — Smithay-based compositors (niri, jay)
     // also expose wlroots-compatible protocols
     // zwp_virtual_keyboard_v1 is standard; zwlr_virtual_pointer_v1 is wlroots-specific (0.12+)
@@ -784,7 +770,7 @@ fn translate_wlr_direct_input(caps: &CompositorCapabilities) -> AdvertisedServic
         )
     } else {
         AdvertisedService::unavailable(ServiceId::WlrDirectInput)
-            .with_note("Virtual keyboard/pointer protocols not found")
+            .with_note(&missing_protocol_note(caps, "Virtual keyboard and pointer"))
     }
 }
 
@@ -852,6 +838,19 @@ fn can_read_shadow() -> bool {
     std::fs::File::open("/etc/shadow").is_ok()
 }
 
+// Linux-PAM looks the service up in /etc/pam.d, then the vendor directory
+// (/usr/lib/pam.d on openSUSE and other vendor-config distributions). With no
+// file it applies the `other` policy, which is pam_deny on Arch and Fedora, so
+// every login would fail with correct credentials.
+fn pam_service_installed() -> bool {
+    [
+        "/etc/pam.d/lamco-rdp-server",
+        "/usr/lib/pam.d/lamco-rdp-server",
+    ]
+    .iter()
+    .any(|path| std::path::Path::new(path).exists())
+}
+
 fn translate_pam_authentication(caps: &CompositorCapabilities) -> AdvertisedService {
     use crate::session::DeploymentContext;
 
@@ -862,12 +861,30 @@ fn translate_pam_authentication(caps: &CompositorCapabilities) -> AdvertisedServ
             .with_note("PAM authentication blocked by Flatpak sandbox - use 'none' auth instead");
     }
 
+    // Nor under the Snap's strict confinement, which sees the base snap's
+    // /etc/pam.d and can neither read /etc/shadow nor run the setuid
+    // unix_chkpwd helper. Without this the check below would tell a Snap user
+    // to install a PAM file they have no way to install.
+    if matches!(caps.deployment, DeploymentContext::Snap) {
+        return AdvertisedService::unavailable(ServiceId::PamAuthentication).with_note(
+            "PAM authentication blocked by the Snap's strict confinement - use 'none' auth instead",
+        );
+    }
+
     if no_new_privs_active() && !can_read_shadow() {
         return AdvertisedService::unavailable(ServiceId::PamAuthentication).with_note(
             "PAM helper (unix_chkpwd) cannot elevate under NoNewPrivileges=yes and the \
              service cannot read /etc/shadow directly — add the service to the `shadow` \
              group (SupplementaryGroups=shadow), drop NoNewPrivileges, or use a different \
              auth_method",
+        );
+    }
+
+    if !pam_service_installed() {
+        return AdvertisedService::unavailable(ServiceId::PamAuthentication).with_note(
+            "No PAM service file for lamco-rdp-server (/etc/pam.d/lamco-rdp-server) — PAM \
+             would apply the 'other' policy, which denies every login on most distributions. \
+             Install the packaged file or use a different auth_method",
         );
     }
 
@@ -983,13 +1000,6 @@ fn translate_unattended_access(caps: &CompositorCapabilities) -> AdvertisedServi
 
 fn translate_clipboard_data_control(caps: &CompositorCapabilities) -> AdvertisedService {
     use super::wayland_features::DataControlProtocol;
-    use crate::session::DeploymentContext;
-
-    // Blocked in Flatpak — security-context-v1 prevents privileged protocol access
-    if matches!(caps.deployment, DeploymentContext::Flatpak) {
-        return AdvertisedService::unavailable(ServiceId::ClipboardDataControl)
-            .with_note("data-control blocked by Flatpak sandbox (security-context-v1)");
-    }
 
     // Prefer ext-data-control-v1 (Wayland staging) over wlr-data-control (legacy)
     if let Some(version) = caps.get_protocol_version("ext_data_control_manager_v1") {
@@ -1010,30 +1020,8 @@ fn translate_clipboard_data_control(caps: &CompositorCapabilities) -> Advertised
             .with_note("wlr-data-control-unstable-v1 (legacy, functional)")
     } else {
         AdvertisedService::unavailable(ServiceId::ClipboardDataControl)
-            .with_note("No data-control protocol found in Wayland globals")
+            .with_note(&missing_protocol_note(caps, "data-control"))
     }
-}
-
-#[expect(dead_code, reason = "synchronous D-Bus check for non-async contexts")]
-fn check_dbus_interface_sync(interface: &str) -> bool {
-    // Uses blocking to avoid nested runtime issues when called from async context
-
-    // Use std::thread to avoid tokio runtime nesting issues
-    let interface = interface.to_string();
-
-    std::thread::scope(|s| {
-        let handle = s.spawn(move || {
-            let rt = tokio::runtime::Runtime::new().ok()?;
-            rt.block_on(async {
-                let conn = zbus::Connection::session().await.ok()?;
-                let proxy = zbus::fdo::DBusProxy::new(&conn).await.ok()?;
-                let names = proxy.list_names().await.ok()?;
-                Some(names.iter().any(|n| n.as_str().contains(&interface)))
-            })
-        });
-
-        handle.join().ok().flatten().unwrap_or(false)
-    })
 }
 
 #[expect(dead_code, reason = "used for compositor version comparison")]

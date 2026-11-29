@@ -43,19 +43,53 @@ fn path_with_base(xdg_runtime_dir: Option<&str>) -> PathBuf {
     base.join(FILENAME)
 }
 
+/// The kernel keeps the first 15 bytes of a process name in `/proc/<pid>/comm`.
+const COMM_PREFIX: &str = "lamco-rdp-serve";
+
+/// The PID in the file at `path`, if it names another lamco-rdp-server that is still alive.
+///
+/// A PID that isn't running, isn't visible from here (another PID namespace) or now belongs to
+/// a different program is a stale file left by a server that didn't clean up.
+pub fn running_server(path: &Path) -> Option<u32> {
+    let pid = read_pid(path)?;
+    if pid == std::process::id() {
+        return None;
+    }
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    comm.trim().starts_with(COMM_PREFIX).then_some(pid)
+}
+
+fn read_pid(path: &Path) -> Option<u32> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
 /// Write the current process PID to the canonical file.
+///
+/// Written beside the file and renamed over it, so a reader never sees a partial PID.
 pub fn write(path: &Path) -> Result<()> {
     let pid = std::process::id();
-    std::fs::write(path, pid.to_string())
-        .with_context(|| format!("writing PID file: {}", path.display()))?;
+    let partial = path.with_extension(format!("pid.{pid}"));
+    std::fs::write(&partial, pid.to_string())
+        .with_context(|| format!("writing PID file: {}", partial.display()))?;
+    std::fs::rename(&partial, path).with_context(|| {
+        let _ = std::fs::remove_file(&partial);
+        format!("writing PID file: {}", path.display())
+    })?;
     Ok(())
 }
 
-/// Remove the PID file. Best-effort cleanup — errors are logged, not returned.
+/// Remove the PID file, if it is still this process's. Another server may have replaced it, and
+/// that server's file isn't ours to remove. Errors are logged, not returned.
 pub fn remove(path: &Path) {
-    if path.exists()
-        && let Err(e) = std::fs::remove_file(path)
-    {
+    remove_if_pid(path, std::process::id());
+}
+
+/// Remove the PID file only if it holds `pid`.
+pub fn remove_if_pid(path: &Path, pid: u32) {
+    if read_pid(path) != Some(pid) {
+        return;
+    }
+    if let Err(e) = std::fs::remove_file(path) {
         tracing::debug!("Failed to remove PID file {}: {}", path.display(), e);
     }
 }
@@ -98,5 +132,33 @@ mod tests {
         assert_eq!(content, std::process::id().to_string());
         remove(&p);
         assert!(!p.exists());
+    }
+
+    #[test]
+    fn another_process_file_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("lamco-rdp-server.pid");
+        std::fs::write(&p, "1").unwrap();
+        remove(&p);
+        assert!(p.exists(), "the file of PID 1 isn't ours to remove");
+        remove_if_pid(&p, 1);
+        assert!(!p.exists());
+    }
+
+    #[test]
+    fn only_a_live_server_counts_as_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("lamco-rdp-server.pid");
+        assert_eq!(running_server(&p), None, "no file");
+
+        write(&p).unwrap();
+        assert_eq!(running_server(&p), None, "our own PID");
+
+        // PID 1 is alive but is init, not a server: a reused PID.
+        std::fs::write(&p, "1").unwrap();
+        assert_eq!(running_server(&p), None);
+
+        std::fs::write(&p, "not a pid").unwrap();
+        assert_eq!(running_server(&p), None);
     }
 }

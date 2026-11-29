@@ -6,10 +6,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
-use zbus::{
-    Connection,
-    zvariant::{self, ObjectPath, OwnedObjectPath, Value},
-};
+use zbus::{Connection, ObjectPath, OwnedObjectPath, Variant};
 
 /// Main RemoteDesktop interface proxy
 ///
@@ -25,9 +22,9 @@ pub struct MutterRemoteDesktop<'a> {
 impl MutterRemoteDesktop<'_> {
     pub async fn new(connection: &Connection) -> Result<Self> {
         let proxy = zbus::proxy::Builder::new(connection)
-            .interface("org.gnome.Mutter.RemoteDesktop")?
-            .path("/org/gnome/Mutter/RemoteDesktop")?
-            .destination("org.gnome.Mutter.RemoteDesktop")?
+            .interface("org.gnome.Mutter.RemoteDesktop")
+            .path("/org/gnome/Mutter/RemoteDesktop")
+            .destination("org.gnome.Mutter.RemoteDesktop")
             .build()
             .await
             .context("Failed to create Mutter RemoteDesktop proxy")?;
@@ -83,9 +80,9 @@ pub struct MutterRemoteDesktopSession<'a> {
 impl MutterRemoteDesktopSession<'_> {
     pub async fn new(connection: &Connection, session_path: OwnedObjectPath) -> Result<Self> {
         let proxy = zbus::proxy::Builder::new(connection)
-            .interface("org.gnome.Mutter.RemoteDesktop.Session")?
-            .path(session_path)?
-            .destination("org.gnome.Mutter.RemoteDesktop")?
+            .interface("org.gnome.Mutter.RemoteDesktop.Session")
+            .path(session_path)
+            .destination("org.gnome.Mutter.RemoteDesktop")
             .build()
             .await
             .context("Failed to create RemoteDesktop Session proxy")?;
@@ -127,7 +124,7 @@ impl MutterRemoteDesktopSession<'_> {
     /// The returned FD is a Unix socket for the EI protocol.
     pub async fn connect_to_eis(
         &self,
-        options: HashMap<String, Value<'_>>,
+        options: HashMap<String, Variant<'_>>,
     ) -> Result<std::os::fd::OwnedFd> {
         let reply = self
             .proxy
@@ -136,7 +133,7 @@ impl MutterRemoteDesktopSession<'_> {
             .context("ConnectToEIS call failed")?;
 
         let body = reply.body();
-        let fd: zvariant::OwnedFd = body
+        let fd: zbus::OwnedFd = body
             .deserialize()
             .context("Failed to deserialize ConnectToEIS FD")?;
 
@@ -328,7 +325,7 @@ impl MutterRemoteDesktopSession<'_> {
     /// Enable clipboard sharing
     ///
     /// Options can include supported MIME types
-    pub async fn enable_clipboard(&self, options: HashMap<String, Value<'_>>) -> Result<()> {
+    pub async fn enable_clipboard(&self, options: HashMap<String, Variant<'_>>) -> Result<()> {
         self.proxy
             .call_method("EnableClipboard", &(options,))
             .await
@@ -348,7 +345,7 @@ impl MutterRemoteDesktopSession<'_> {
     }
 
     /// Advertise clipboard content (set selection ownership)
-    pub async fn set_selection(&self, options: HashMap<String, Value<'_>>) -> Result<()> {
+    pub async fn set_selection(&self, options: HashMap<String, Variant<'_>>) -> Result<()> {
         self.proxy
             .call_method("SetSelection", &(options,))
             .await
@@ -366,7 +363,7 @@ impl MutterRemoteDesktopSession<'_> {
             .context("Failed to call SelectionWrite")?;
 
         let body = reply.body();
-        let fd: zvariant::OwnedFd = body
+        let fd: zbus::OwnedFd = body
             .deserialize()
             .context("Failed to deserialize SelectionWrite FD")?;
 
@@ -392,7 +389,7 @@ impl MutterRemoteDesktopSession<'_> {
             .context("Failed to call SelectionRead")?;
 
         let body = reply.body();
-        let fd: zvariant::OwnedFd = body
+        let fd: zbus::OwnedFd = body
             .deserialize()
             .context("Failed to deserialize SelectionRead FD")?;
 
@@ -422,7 +419,7 @@ impl MutterRemoteDesktopSession<'_> {
     // === Keymap ===
 
     /// Set the keyboard keymap
-    pub async fn set_keymap(&self, options: HashMap<String, Value<'_>>) -> Result<()> {
+    pub async fn set_keymap(&self, options: HashMap<String, Variant<'_>>) -> Result<()> {
         self.proxy
             .call_method("SetKeymap", &(options,))
             .await

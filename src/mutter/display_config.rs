@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result, anyhow};
 use tracing::debug;
-use zbus::zvariant::OwnedValue;
+use zbus::OwnedVariant;
 
 /// `(connector, vendor, product, serial)`.
 type MonitorSpec = (String, String, String, String);
@@ -26,11 +26,11 @@ type Mode = (
     f64,
     f64,
     Vec<f64>,
-    HashMap<String, OwnedValue>,
+    HashMap<String, OwnedVariant>,
 );
 
 /// `(spec, modes, properties)`.
-type Monitor = (MonitorSpec, Vec<Mode>, HashMap<String, OwnedValue>);
+type Monitor = (MonitorSpec, Vec<Mode>, HashMap<String, OwnedVariant>);
 
 /// `(x, y, scale, transform, primary, monitors, properties)`.
 type LogicalMonitor = (
@@ -40,7 +40,7 @@ type LogicalMonitor = (
     u32,
     bool,
     Vec<MonitorSpec>,
-    HashMap<String, OwnedValue>,
+    HashMap<String, OwnedVariant>,
 );
 
 /// `(serial, monitors, logical_monitors, properties)`.
@@ -48,7 +48,7 @@ type CurrentState = (
     u32,
     Vec<Monitor>,
     Vec<LogicalMonitor>,
-    HashMap<String, OwnedValue>,
+    HashMap<String, OwnedVariant>,
 );
 
 /// A capture area in stage coordinates.
@@ -171,6 +171,51 @@ pub async fn area_moved(
 /// Area capture stands in for exactly one monitor, so the multi-monitor case
 /// has to be recognised before choosing it rather than discovered afterwards.
 pub async fn logical_monitor_count(connection: &zbus::Connection) -> Result<usize> {
+    let (_serial, _monitors, logical_monitors, _props) = current_state(connection).await?;
+    Ok(logical_monitors.len())
+}
+
+/// The connector of the monitor the user made primary, in Mutter's own naming.
+///
+/// `RecordMonitor` takes Mutter's name for a connector, which isn't always the
+/// kernel's: sysfs says `HDMI-A-1` where Mutter says `HDMI-1`.
+pub async fn primary_monitor_connector(connection: &zbus::Connection) -> Result<Option<String>> {
+    let (_serial, _monitors, logical_monitors, _props) = current_state(connection).await?;
+    Ok(primary_connector(&logical_monitors))
+}
+
+/// The scale of the only logical monitor, when there is just one and it carries
+/// `connector`. `None` with several: Their streams share a layout in logical
+/// coordinates that a single scale doesn't describe.
+pub async fn lone_monitor_scale(
+    connection: &zbus::Connection,
+    connector: &str,
+) -> Result<Option<f64>> {
+    let (_serial, _monitors, logical_monitors, _props) = current_state(connection).await?;
+    Ok(lone_scale(&logical_monitors, connector))
+}
+
+fn lone_scale(logical_monitors: &[LogicalMonitor], connector: &str) -> Option<f64> {
+    let [only] = logical_monitors else {
+        return None;
+    };
+    only.5
+        .iter()
+        .any(|spec| spec.0 == connector)
+        .then_some(only.2)
+        .filter(|scale| *scale > 0.0)
+}
+
+fn primary_connector(logical_monitors: &[LogicalMonitor]) -> Option<String> {
+    logical_monitors
+        .iter()
+        .find(|lm| lm.4)
+        .or_else(|| logical_monitors.first())
+        .and_then(|lm| lm.5.first())
+        .map(|spec| spec.0.clone())
+}
+
+async fn current_state(connection: &zbus::Connection) -> Result<CurrentState> {
     let proxy = zbus::Proxy::new(
         connection,
         "org.gnome.Mutter.DisplayConfig",
@@ -184,11 +229,69 @@ pub async fn logical_monitor_count(connection: &zbus::Connection) -> Result<usiz
         .call_method("GetCurrentState", &())
         .await
         .context("Failed to call GetCurrentState")?;
-    let (_serial, _monitors, logical_monitors, _props): CurrentState =
-        reply
-            .body()
-            .deserialize()
-            .context("Failed to deserialize GetCurrentState")?;
+    reply
+        .body()
+        .deserialize()
+        .context("Failed to deserialize GetCurrentState")
+}
 
-    Ok(logical_monitors.len())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn logical(primary: bool, connectors: &[&str]) -> LogicalMonitor {
+        let specs = connectors
+            .iter()
+            .map(|name| {
+                (
+                    (*name).to_string(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                )
+            })
+            .collect();
+        (0, 0, 1.0, 0, primary, specs, HashMap::new())
+    }
+
+    #[test]
+    fn a_lone_monitor_gives_its_scale() {
+        let mut monitor = logical(true, &["Meta-0"]);
+        monitor.2 = 2.0;
+        assert_eq!(lone_scale(&[monitor], "Meta-0"), Some(2.0));
+    }
+
+    #[test]
+    fn several_monitors_or_another_connector_give_no_scale() {
+        let monitors = [logical(true, &["DP-1"]), logical(false, &["HDMI-1"])];
+        assert_eq!(lone_scale(&monitors, "DP-1"), None);
+        assert_eq!(lone_scale(&monitors[..1], "HDMI-1"), None);
+        assert_eq!(lone_scale(&[], "DP-1"), None);
+    }
+
+    #[test]
+    fn the_monitor_marked_primary_wins_over_the_order_reported() {
+        let monitors = [
+            logical(false, &["Virtual-2"]),
+            logical(true, &["Virtual-1"]),
+        ];
+        assert_eq!(primary_connector(&monitors).as_deref(), Some("Virtual-1"));
+    }
+
+    #[test]
+    fn with_none_marked_primary_the_first_logical_monitor_answers() {
+        let monitors = [logical(false, &["DP-1"]), logical(false, &["HDMI-1"])];
+        assert_eq!(primary_connector(&monitors).as_deref(), Some("DP-1"));
+    }
+
+    #[test]
+    fn a_mirrored_primary_gives_its_first_connector() {
+        let monitors = [logical(true, &["DP-1", "HDMI-1"])];
+        assert_eq!(primary_connector(&monitors).as_deref(), Some("DP-1"));
+    }
+
+    #[test]
+    fn no_logical_monitors_give_no_connector() {
+        assert_eq!(primary_connector(&[]), None);
+    }
 }

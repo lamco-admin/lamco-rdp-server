@@ -46,7 +46,7 @@ struct MutterEisInput {
     /// RemoteDesktop session object path (the EIS endpoint). Interior-mutable
     /// so the channel can be re-pointed at a freshly re-established session
     /// under the `PerConnection` lifecycle (see `rebind`).
-    rd_session_path: Arc<tokio::sync::RwLock<zbus::zvariant::OwnedObjectPath>>,
+    rd_session_path: Arc<tokio::sync::RwLock<zbus::OwnedObjectPath>>,
     /// EIS protocol context — `None` until activated; replaced on reconnect.
     context: Arc<tokio::sync::RwLock<Option<reis::ei::Context>>>,
     /// EIS connection handle — held for the channel's lifetime. Dropping it
@@ -56,18 +56,23 @@ struct MutterEisInput {
     devices: Arc<super::eis_common::EisDevices>,
     /// Whether the channel is currently activated.
     activated: AtomicBool,
+    /// The task reading what the compositor sends after the setup burst.
+    event_pump: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
     /// Serializes concurrent (re)activation attempts.
     activating: AtomicBool,
     /// Shared health reporter (set on the handle after construction).
     health_reporter: Arc<std::sync::OnceLock<HealthReporter>>,
+    /// Whether touch input is on, so the seat's touchscreen is bound.
+    touch: bool,
 }
 
 #[cfg(feature = "libei")]
 impl MutterEisInput {
     fn new(
         dbus_connection: zbus::Connection,
-        rd_session_path: zbus::zvariant::OwnedObjectPath,
+        rd_session_path: zbus::OwnedObjectPath,
         health_reporter: Arc<std::sync::OnceLock<HealthReporter>>,
+        touch: bool,
     ) -> Self {
         Self {
             dbus_connection,
@@ -76,8 +81,10 @@ impl MutterEisInput {
             connection: Arc::new(tokio::sync::Mutex::new(None)),
             devices: Arc::new(super::eis_common::EisDevices::new(0)),
             activated: AtomicBool::new(false),
+            event_pump: std::sync::Mutex::new(None),
             activating: AtomicBool::new(false),
             health_reporter,
+            touch,
         }
     }
 
@@ -94,6 +101,7 @@ impl MutterEisInput {
     /// Tear down the current EIS channel and activate a fresh one.
     async fn reconnect(&self) -> Result<()> {
         self.activated.store(false, Ordering::Release);
+        self.stop_event_pump();
         self.devices.clear().await;
         *self.context.write().await = None;
         *self.connection.lock().await = None;
@@ -104,16 +112,30 @@ impl MutterEisInput {
     /// and drop the stale channel so the next injection re-activates against the
     /// new session. Used by the `PerConnection` lifecycle when the compositor's
     /// old session was closed on the previous client's disconnect.
-    async fn rebind(&self, new_rd_session_path: zbus::zvariant::OwnedObjectPath) {
+    async fn rebind(&self, new_rd_session_path: zbus::OwnedObjectPath) {
         info!(
             new_rd_session = %new_rd_session_path.as_str(),
             "[mutter-eis] Rebinding EIS to re-established RemoteDesktop session"
         );
         *self.rd_session_path.write().await = new_rd_session_path;
         self.activated.store(false, Ordering::Release);
+        self.stop_event_pump();
         self.devices.clear().await;
         *self.context.write().await = None;
         *self.connection.lock().await = None;
+    }
+
+    /// Stops reading the connection being replaced. The pump holds its socket
+    /// open, so a stale one would outlive the session it belongs to.
+    fn stop_event_pump(&self) {
+        if let Some(pump) = self
+            .event_pump
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            pump.abort();
+        }
     }
 
     /// Activate (or revive) the EIS channel: ConnectToEIS, handshake, and drain
@@ -148,6 +170,7 @@ impl MutterEisInput {
                 return Ok(());
             }
             warn!("[mutter-eis] socket dead on reactivation — reconnecting");
+            self.stop_event_pump();
             self.devices.clear().await;
             self.activated.store(false, Ordering::Release);
         }
@@ -219,11 +242,11 @@ impl MutterEisInput {
         *self.connection.lock().await = Some(handshake.connection);
 
         // Drain the device-setup burst. The compositor sends seat + device
-        // events back-to-back, then goes quiet; we stop reading once it does
-        // (matching the libei strategy). The connection/context stay in the
-        // struct, so the write side remains open for injection afterwards.
-        let seat_caps: tokio::sync::Mutex<std::collections::HashMap<String, u64>> =
-            tokio::sync::Mutex::new(std::collections::HashMap::new());
+        // events back-to-back, then goes quiet; the pump below takes over from
+        // there. The connection/context stay in the struct, so the write side
+        // remains open for injection.
+        let seat_caps: Arc<tokio::sync::Mutex<std::collections::HashMap<String, u64>>> =
+            Arc::default();
         loop {
             match tokio::time::timeout(std::time::Duration::from_secs(3), events.next()).await {
                 Ok(Some(Ok(PendingRequestResult::Request(event)))) => {
@@ -237,8 +260,15 @@ impl MutterEisInput {
                     );
                     let ctx_read = self.context.read().await;
                     if let Some(ref ctx) = *ctx_read {
-                        handle_eis_event(event, ctx, &self.connection, &self.devices, &seat_caps)
-                            .await?;
+                        handle_eis_event(
+                            event,
+                            ctx,
+                            &self.connection,
+                            &self.devices,
+                            &seat_caps,
+                            self.touch,
+                        )
+                        .await?;
                     }
                     if sync_barrier_reached {
                         debug!("[mutter-eis] setup sync barrier reached — device burst drained");
@@ -267,6 +297,24 @@ impl MutterEisInput {
                 }
             }
         }
+
+        // Mutter replaces its absolute pointer device whenever a viewport changes:
+        // a virtual monitor resized or rescaled, a monitor reconfigured. Unread,
+        // that leaves injection aimed at a destroyed device with no sign of it,
+        // and the replacement never starts emulating.
+        let pump = tokio::spawn(pump_eis_events(
+            events,
+            Arc::clone(&self.context),
+            Arc::clone(&self.connection),
+            Arc::clone(&self.devices),
+            seat_caps,
+            self.touch,
+        ));
+        self.stop_event_pump();
+        *self
+            .event_pump
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pump.abort_handle());
 
         self.activated.store(true, Ordering::Release);
         info!("[mutter-eis] EIS ready for input injection");
@@ -371,14 +419,17 @@ impl MutterEisInput {
         y: f64,
         offset: Option<(f64, f64)>,
     ) -> Result<()> {
+        let scale =
+            super::eis_common::stream_scale(&self.devices.pointer_absolute, self.devices.as_ref())
+                .await;
         eis_inject!(
             self,
             "pointer-abs",
             super::eis_common::eis_pointer_motion_absolute(
                 self.context.as_ref(),
                 self.devices.as_ref(),
-                x,
-                y,
+                x / scale,
+                y / scale,
                 offset
             )
         )
@@ -482,6 +533,8 @@ impl MutterEisInput {
     }
 
     async fn touch_down(&self, slot: u32, x: f64, y: f64) -> Result<()> {
+        let scale =
+            super::eis_common::stream_scale(&self.devices.touch, self.devices.as_ref()).await;
         eis_inject!(
             self,
             "touch-down",
@@ -489,13 +542,15 @@ impl MutterEisInput {
                 self.context.as_ref(),
                 self.devices.as_ref(),
                 slot,
-                x,
-                y
+                x / scale,
+                y / scale
             )
         )
     }
 
     async fn touch_motion(&self, slot: u32, x: f64, y: f64) -> Result<()> {
+        let scale =
+            super::eis_common::stream_scale(&self.devices.touch, self.devices.as_ref()).await;
         eis_inject!(
             self,
             "touch-motion",
@@ -503,8 +558,8 @@ impl MutterEisInput {
                 self.context.as_ref(),
                 self.devices.as_ref(),
                 slot,
-                x,
-                y
+                x / scale,
+                y / scale
             )
         )
     }
@@ -542,6 +597,8 @@ pub struct MutterSessionHandleImpl {
     record_mode: crate::mutter::session_manager::RecordMode,
     /// Whether a headless virtual monitor is marked as part of the platform.
     virtual_is_platform: bool,
+    /// How the capture carries the pointer, for this session and any re-established one.
+    capture_cursor: crate::session::strategy::CursorMode,
     /// Set while we deliberately close the session in `release_after_client`, so
     /// the Closed-signal listener logs an expected teardown rather than an
     /// unexpected compositor kill.
@@ -662,6 +719,9 @@ impl MutterSessionHandleImpl {
             // holds the client-connected state, make the healthy/degraded call
             // rather than asserting failure severity from here.
             warn!("Mutter {which} session Closed signal received without a deliberate release");
+            // GNOME closes every session as the screen locks; find that out before the health
+            // monitor would take the close for a stop at the computer.
+            let _ = crate::session::desktop_lock::classify_close().await;
             if let Some(r) = health_reporter.get() {
                 r.report(HealthEvent::SessionClosed {
                     reason: reason.into(),
@@ -712,12 +772,28 @@ impl SessionHandle for MutterSessionHandleImpl {
                 height: s.height,
                 position_x: s.position_x,
                 position_y: s.position_y,
+                pipewire_serial: None,
             })
             .collect()
     }
 
     fn session_type(&self) -> SessionType {
         SessionType::MutterDirect
+    }
+
+    fn capture_cursor_mode(&self) -> Option<crate::session::strategy::CursorMode> {
+        Some(self.capture_cursor)
+    }
+
+    // With a connector we record a real monitor (RecordMonitor or RecordArea)
+    // whose size the compositor owns; only RecordVirtual can be resized.
+    fn supports_client_resize(&self) -> bool {
+        self.monitor_connector.is_none()
+    }
+
+    /// A virtual monitor is sized by the stream, so a resize needs no mode change.
+    fn capture_follows_resize_itself(&self) -> bool {
+        self.monitor_connector.is_none()
     }
 
     fn is_session_valid(&self) -> bool {
@@ -1143,15 +1219,16 @@ impl SessionHandle for MutterSessionHandleImpl {
         // The previous session was closed on the last disconnect (deliberate
         // release, or a compositor idle-reap that beat us to it). Create a fresh
         // RemoteDesktop + ScreenCast session and rebind input + capture to it.
+        // On the connection the first session was made on, which the clipboard listeners and
+        // the release below use: Mutter answers a session only to its creator.
         info!("[mutter-lifecycle] Re-establishing Mutter session for incoming client");
-        let manager = MutterSession::new()
-            .await
-            .context("Failed to create Mutter session manager for re-establishment")?;
+        let manager = MutterSession::on_connection(self.connection.clone());
         let mut fresh = manager
             .create_session(
                 self.monitor_connector.as_deref(),
                 self.record_mode,
                 self.virtual_is_platform,
+                self.capture_cursor,
             )
             .await
             .context("Failed to re-establish Mutter session")?;
@@ -1167,6 +1244,7 @@ impl SessionHandle for MutterSessionHandleImpl {
                 height: s.height,
                 position_x: s.position_x,
                 position_y: s.position_y,
+                pipewire_serial: None,
             })
             .collect();
 
@@ -1232,14 +1310,15 @@ impl SessionHandle for MutterSessionHandleImpl {
             )
         };
 
-        // Stop is best-effort: the RDP disconnect often tears the session down
-        // before we get here (Mutter then rejects Stop with "Failed to call
-        // Stop"), which is expected — the goal (session gone) is met, and the
-        // next connect re-establishes regardless.
+        // Stop is best-effort: Mutter rejects it for a session it has already
+        // closed (an idle-reap that got there first), and the goal, the session
+        // gone, is met either way. It also rejects a Stop from any connection but
+        // the session's creator, which is why every session is made on
+        // `self.connection`.
         match crate::mutter::MutterScreenCastSession::new(&self.connection, sc_path).await {
             Ok(sc) => {
                 if let Err(e) = sc.stop().await {
-                    debug!("[mutter-lifecycle] ScreenCast stop best-effort (already closing): {e}");
+                    debug!("[mutter-lifecycle] ScreenCast stop refused (already closed?): {e}");
                 }
             }
             Err(e) => debug!("[mutter-lifecycle] ScreenCast proxy for release failed: {e}"),
@@ -1247,9 +1326,7 @@ impl SessionHandle for MutterSessionHandleImpl {
         match crate::mutter::MutterRemoteDesktopSession::new(&self.connection, rd_path).await {
             Ok(rd) => {
                 if let Err(e) = rd.stop().await {
-                    debug!(
-                        "[mutter-lifecycle] RemoteDesktop stop best-effort (already closing): {e}"
-                    );
+                    debug!("[mutter-lifecycle] RemoteDesktop stop refused (already closed?): {e}");
                 }
             }
             Err(e) => debug!("[mutter-lifecycle] RemoteDesktop proxy for release failed: {e}"),
@@ -1269,6 +1346,15 @@ pub struct MutterDirectStrategy {
     record_mode: crate::mutter::session_manager::RecordMode,
     /// Whether a headless virtual monitor is marked as part of the platform.
     virtual_is_platform: bool,
+    /// Whether touch input is on (`input.enable_touch`), so the EIS seat's
+    /// touchscreen is bound.
+    #[cfg_attr(
+        not(feature = "libei"),
+        expect(dead_code, reason = "only the EIS input channel reads it")
+    )]
+    touch: bool,
+    /// How the capture carries the pointer.
+    capture_cursor: crate::session::strategy::CursorMode,
 }
 
 impl MutterDirectStrategy {
@@ -1277,7 +1363,23 @@ impl MutterDirectStrategy {
             monitor_connector,
             record_mode: crate::mutter::session_manager::RecordMode::default(),
             virtual_is_platform: false,
+            touch: false,
+            capture_cursor: crate::session::strategy::CursorMode::Metadata,
         }
+    }
+
+    /// How the capture carries the pointer (`CursorMode::from_settings`).
+    #[must_use]
+    pub fn with_capture_cursor(mut self, mode: crate::session::strategy::CursorMode) -> Self {
+        self.capture_cursor = mode;
+        self
+    }
+
+    /// Bind the EIS seat's touchscreen, for touch input.
+    #[must_use]
+    pub fn with_touch(mut self, touch: bool) -> Self {
+        self.touch = touch;
+        self
     }
 
     /// Set how a monitor is recorded (see `RecordMode`).
@@ -1332,6 +1434,11 @@ impl SessionStrategy for MutterDirectStrategy {
                 "Mutter Direct API not available in Flatpak (sandbox blocks D-Bus access)"
             ));
         }
+        if std::env::var_os("SNAP_NAME").is_some() {
+            return Err(anyhow!(
+                "Mutter Direct API not available in a Snap (AppArmor denies its D-Bus API)"
+            ));
+        }
 
         let manager = MutterSession::new()
             .await
@@ -1342,6 +1449,7 @@ impl SessionStrategy for MutterDirectStrategy {
                 self.monitor_connector.as_deref(),
                 self.record_mode,
                 self.virtual_is_platform,
+                self.capture_cursor,
             )
             .await
             .context("Failed to create Mutter session")?;
@@ -1371,6 +1479,7 @@ impl SessionStrategy for MutterDirectStrategy {
             mutter_handle.connection.clone(),
             mutter_handle.remote_desktop_session.clone(),
             Arc::clone(&health_reporter),
+            self.touch,
         ));
 
         if mutter_handle.clipboard.is_some() {
@@ -1388,6 +1497,7 @@ impl SessionStrategy for MutterDirectStrategy {
             monitor_connector: self.monitor_connector.clone(),
             record_mode: self.record_mode,
             virtual_is_platform: self.virtual_is_platform,
+            capture_cursor: self.capture_cursor,
             deliberate_close: Arc::new(AtomicBool::new(false)),
             listener_tasks: std::sync::Mutex::new(Vec::new()),
             lifecycle: tokio::sync::Mutex::new(()),
@@ -1409,12 +1519,53 @@ impl SessionStrategy for MutterDirectStrategy {
 // === EIS device-setup event handling (behind libei feature) ===
 
 #[cfg(feature = "libei")]
+/// Handles what the compositor sends after the setup burst, until the connection
+/// ends. A dead connection is noticed by the next injection, which reconnects.
+async fn pump_eis_events(
+    mut events: super::eis_stream::EisEventStream,
+    context: Arc<tokio::sync::RwLock<Option<reis::ei::Context>>>,
+    connection: Arc<tokio::sync::Mutex<Option<reis::ei::Connection>>>,
+    devices: Arc<super::eis_common::EisDevices>,
+    seat_caps: Arc<tokio::sync::Mutex<std::collections::HashMap<String, u64>>>,
+    touch: bool,
+) {
+    use reis::PendingRequestResult;
+
+    while let Some(item) = events.next().await {
+        match item {
+            Ok(PendingRequestResult::Request(event)) => {
+                let context = context.read().await;
+                let Some(ref context) = *context else {
+                    return;
+                };
+                if let Err(e) =
+                    handle_eis_event(event, context, &connection, &devices, &seat_caps, touch).await
+                {
+                    warn!("[mutter-eis] Failed to handle an EIS event: {e:#}");
+                }
+            }
+            Ok(PendingRequestResult::ParseError(msg)) => {
+                warn!("[mutter-eis] parse error: {msg}");
+            }
+            Ok(PendingRequestResult::InvalidObject(id)) => {
+                debug!("[mutter-eis] invalid object: {id}");
+            }
+            Err(e) => {
+                debug!("[mutter-eis] event stream error: {e}");
+                return;
+            }
+        }
+    }
+    debug!("[mutter-eis] event stream ended");
+}
+
 async fn handle_eis_event(
     event: reis::ei::Event,
     context: &reis::ei::Context,
     connection: &tokio::sync::Mutex<Option<reis::ei::Connection>>,
     devices: &super::eis_common::EisDevices,
     seat_caps: &tokio::sync::Mutex<std::collections::HashMap<String, u64>>,
+    touch: bool,
 ) -> Result<()> {
     use reis::ei;
 
@@ -1442,7 +1593,7 @@ async fn handle_eis_event(
             }
             ei::seat::Event::Done => {
                 let caps = seat_caps.lock().await;
-                let bind_mask = caps.values().fold(0u64, |a, b| a | b);
+                let bind_mask = super::eis_common::seat_bind_mask(&caps, touch);
                 seat.bind(bind_mask);
                 if let Some(ref conn) = *connection.lock().await {
                     conn.sync(1);
@@ -1461,11 +1612,46 @@ async fn handle_eis_event(
             _ => {}
         },
 
+        // Frames carry the serial of the last server event, whichever event that was.
+        ei::Event::Keyboard(_, ei::keyboard::Event::Modifiers { serial, .. }) => {
+            *devices.last_serial.lock().await = serial;
+        }
+
+        ei::Event::Device(device, ei::device::Event::Destroyed { serial }) => {
+            *devices.last_serial.lock().await = serial;
+            let removed = devices.remove_device(&device).await;
+            debug!(
+                "[mutter-eis] Device '{}' destroyed by the compositor",
+                removed.and_then(|d| d.name).as_deref().unwrap_or("unknown")
+            );
+        }
+
         ei::Event::Device(device, request) => {
             let mut devs = devices.all.lock().await;
             let data = devs.entry(device.clone()).or_default();
 
             match request {
+                ei::device::Event::Region {
+                    offset_x,
+                    offset_y,
+                    width,
+                    hight,
+                    scale,
+                } => {
+                    debug!(
+                        "[mutter-eis] Device region: {width}x{hight} at ({offset_x},{offset_y}) scale={scale}"
+                    );
+                    data.regions.push(super::eis_common::DeviceRegion {
+                        x: offset_x,
+                        y: offset_y,
+                        width,
+                        height: hight,
+                        scale,
+                    });
+                }
+                ei::device::Event::Paused { serial } => {
+                    *devices.last_serial.lock().await = serial;
+                }
                 ei::device::Event::Name { name } => {
                     data.name = Some(name);
                 }

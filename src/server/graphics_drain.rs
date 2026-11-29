@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use ironrdp_server::DisplayUpdate;
 use tokio::sync::mpsc;
-use tracing::{debug, info, trace, warn};
+use tracing::{debug, info, trace};
 
 use crate::server::event_multiplexer::GraphicsFrame;
 
@@ -101,9 +101,13 @@ pub(super) fn start_graphics_drain_task(
             // Send already-converted IronBitmapUpdate directly (no double conversion!)
             let update = DisplayUpdate::Bitmap(latest_frame.iron_bitmap);
 
-            if let Err(e) = update_sender.lock().await.send(update).await {
-                warn!("Failed to send display update: {}", e);
-                return;
+            // IronRDP drops the receiver when a session ends or is reactivated,
+            // and `updates()` swaps in a new sender for the next one. The frame
+            // meant for the old session is dropped; exiting here instead left
+            // every later session without bitmap updates.
+            if update_sender.lock().await.send(update).await.is_err() {
+                debug!("Display update receiver closed (session ended); dropping the frame");
+                continue;
             }
 
             stats.frames_sent += 1;

@@ -194,7 +194,7 @@ impl KlipperMonitor {
             .await;
 
         if let Ok(msg) = result
-            && let Ok(variant) = msg.body().deserialize::<zbus::zvariant::OwnedValue>()
+            && let Ok(variant) = msg.body().deserialize::<zbus::OwnedVariant>()
             && let Ok(version) = String::try_from(variant)
         {
             return Some(version);

@@ -27,14 +27,17 @@
 )]
 
 pub mod audio;
+pub mod build_info;
 pub mod capabilities;
 pub mod clipboard;
 pub mod compositor;
 pub mod config;
 pub mod cursor;
 pub mod damage;
+pub mod framebuffer;
 pub mod health;
-pub mod multimon;
+pub mod login;
+pub mod multicodec;
 pub mod performance;
 pub mod protocol;
 pub mod rdp;
@@ -49,6 +52,12 @@ pub mod transport;
 /// D-Bus management interface for GUI ↔ server communication.
 /// Session bus for native/Flatpak, system bus for system services.
 pub mod dbus;
+
+/// What the server waits on before it can listen, for the GUI and systemd (bug 49).
+pub mod startup_notice;
+
+/// Desktop notifications through the Notification portal (Snap and Flatpak).
+pub mod notify;
 
 /// EGFX graphics pipeline — H.264 video encoding over RDP Dynamic Virtual Channels.
 /// Requires the `h264` feature.
@@ -103,8 +112,8 @@ pub mod video {
 pub mod input {
     pub use lamco_rdp_input::{
         CoordinateTransformer, InputError, InputTranslator, KeyModifiers, KeyboardEvent,
-        KeyboardEventType, KeyboardHandler, LinuxInputEvent, MonitorInfo, MouseButton, MouseEvent,
-        MouseHandler, RdpInputEvent, Result as InputResult, TouchContactFlags, TouchEvent,
-        TouchHandler,
+        KeyboardEventType, KeyboardHandler, LinuxInputEvent, MonitorInfo, MonitorPoint,
+        MouseButton, MouseEvent, MouseHandler, RdpInputEvent, Result as InputResult,
+        TouchContactFlags, TouchEvent, TouchHandler,
     };
 }

@@ -17,6 +17,14 @@ endif
 %:
 	dh $@
 
+# The socket is the alternative to the service, for a server started when a client connects.
+# debhelper enables every user unit it installs, and with both enabled the service is handed the
+# socket at every login and runs as if started by a client (on-connect), so only the service is
+# enabled (Ubuntu 26.04, 2026-11-22).
+override_dh_installsystemduser:
+	dh_installsystemduser -plamco-rdp-server app-io.lamco.rdp-server.service
+	dh_installsystemduser -plamco-rdp-server --no-enable app-io.lamco.rdp-server.socket
+
 override_dh_auto_build:
 	for dir in vendor/*/; do \
 		if [ -f "$$dir/.cargo-checksum.json" ]; then \
@@ -25,14 +33,16 @@ override_dh_auto_build:
 	done
 	CARGO_PROFILE_RELEASE_LTO=thin \
 	CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4 \
-	cargo build --release --frozen $(CARGO_TARGET_ARG) --features "default,vaapi,gui,vsock,websocket"
+	cargo build --release --frozen $(CARGO_TARGET_ARG) --features "default,vaapi,nvenc,vulkan-video,gui,vsock,websocket"
 
 override_dh_auto_install:
 	# --- lamco-rdp-server binary package (Wayland desktop sharing) ---
 	install -Dm755 $(CARGO_OUT)/lamco-rdp-server debian/lamco-rdp-server/usr/bin/lamco-rdp-server
 	install -Dm755 $(CARGO_OUT)/lamco-rdp-server-gui debian/lamco-rdp-server/usr/bin/lamco-rdp-server-gui
 	install -Dm644 packaging/systemd/app-io.lamco.rdp-server.service debian/lamco-rdp-server/usr/lib/systemd/user/app-io.lamco.rdp-server.service
+	install -Dm644 packaging/systemd/app-io.lamco.rdp-server.socket debian/lamco-rdp-server/usr/lib/systemd/user/app-io.lamco.rdp-server.socket
 	install -dm755 debian/lamco-rdp-server/etc/lamco-rdp-server
+	install -Dm644 packaging/pam/lamco-rdp-server debian/lamco-rdp-server/etc/pam.d/lamco-rdp-server
 	install -Dm644 data/io.lamco.rdp-server.desktop debian/lamco-rdp-server/usr/share/applications/io.lamco.rdp-server.desktop
 	install -Dm644 data/io.lamco.rdp-server.metainfo.xml debian/lamco-rdp-server/usr/share/metainfo/io.lamco.rdp-server.metainfo.xml
 	install -Dm644 data/icons/io.lamco.rdp-server.svg debian/lamco-rdp-server/usr/share/icons/hicolor/scalable/apps/io.lamco.rdp-server.svg

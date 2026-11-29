@@ -11,7 +11,7 @@ Name:           lamco-rdp-server
 # io.lamco.rdp-server instead of the empty string, which is what portal
 # restore-token scoping keys on.
 %global unitname app-io.lamco.rdp-server
-Version:        1.4.5
+Version:        1.4.6
 Release:        1%{?dist}
 Summary:        Wayland RDP server for Linux desktop sharing with GUI
 
@@ -19,15 +19,12 @@ License:        BUSL-1.1
 URL:            https://www.lamco.ai/products/lamco-rdp-server/
 Source0:        %{name}-%{version}.tar.xz
 
-# Vendored cros-libva 0.0.13 missing fields added in libva >= 2.22
-Patch0:         cros-libva-vp9-compat.patch
-
 # Disable debuginfo — we override RUSTFLAGS to strip symbols (OOM workaround)
 %global debug_package %{nil}
 
-# Rust toolchain (MSRV 1.94: edition 2024 plus the IronRDP 0.17 floor)
-BuildRequires:  rust >= 1.94
-BuildRequires:  cargo >= 1.94
+# Rust toolchain (MSRV 1.95; edition 2024 and the IronRDP 0.17 floor need 1.94)
+BuildRequires:  rust >= 1.95
+BuildRequires:  cargo >= 1.95
 
 # System libraries
 BuildRequires:  pkgconfig
@@ -50,9 +47,14 @@ BuildRequires:  pkgconfig(dbus-1)
 
 # VA-API (hardware encoding)
 BuildRequires:  pkgconfig(libva) >= 1.20.0
+# GBM: the encoder engine maps imported GPU buffers through libgbm.
+BuildRequires:  pkgconfig(gbm)
 
 # PAM (authentication)
 BuildRequires:  pam-devel
+%if 0%{?suse_version}
+%{!?_pam_vendordir:%global _pam_vendordir %{_prefix}/lib/pam.d}
+%endif
 
 # OpenSSL (TLS)
 BuildRequires:  pkgconfig(openssl)
@@ -82,6 +84,21 @@ Recommends:     mesa-va-drivers
 # vainfo (libva-utils) lets the server detect the GPU H.264 encoder at
 # startup; without it VA-API is undetected and encoding silently uses software.
 Recommends:     libva-utils
+# The Vulkan loader, for Vulkan Video encoding. NVENC needs only NVIDIA's
+# driver, whose libraries the server loads when it finds them.
+%if 0%{?suse_version}
+Recommends:     libvulkan1
+%else
+Recommends:     vulkan-loader
+%endif
+# OpenH264 for software H.264. Weak, because Fedora ships it from Cisco's
+# repo and openSUSE from its own, and the server loads it at runtime (ABI 7
+# or 8); without it no H.264 is sent unless a GPU encoder is present.
+%if 0%{?suse_version}
+Recommends:     (libopenh264-8 or libopenh264-7)
+%else
+Recommends:     openh264
+%endif
 
 
 %description
@@ -118,7 +135,7 @@ export RUSTFLAGS="-Copt-level=3 -Ccodegen-units=16 -Cstrip=symbols"
 # vsock + websocket activate the AF_VSOCK (Hyper-V Enhanced
 # Session Mode) and WebSocket+RDCleanPath transport listeners introduced
 # in v1.4.4 — pure Rust additions, no extra system-library BuildRequires.
-cargo build --release --offline --features "default,vaapi,gui,vsock,websocket"
+cargo build --release --offline --features "default,vaapi,nvenc,vulkan-video,gui,vsock,websocket"
 
 %install
 install -Dm755 target/release/%{name} %{buildroot}%{_bindir}/%{name}
@@ -127,8 +144,18 @@ install -Dm755 target/release/%{name}-gui %{buildroot}%{_bindir}/%{name}-gui
 # Config directory (server creates default config on first run)
 install -dm755 %{buildroot}%{_sysconfdir}/%{name}
 
+# PAM service (auth_method = "pam", the default). Without it PAM falls back to
+# /etc/pam.d/other, which denies everyone. openSUSE has no system-auth and
+# keeps packaged PAM files in the vendor directory, so it gets its own stack.
+%if 0%{?suse_version}
+install -Dm644 packaging/pam/%{name}.suse %{buildroot}%{_pam_vendordir}/%{name}
+%else
+install -Dm644 packaging/pam/%{name}.fedora %{buildroot}%{_sysconfdir}/pam.d/%{name}
+%endif
+
 # Systemd user service
 install -Dm644 packaging/systemd/%{unitname}.service %{buildroot}%{_userunitdir}/%{unitname}.service
+install -Dm644 packaging/systemd/%{unitname}.socket %{buildroot}%{_userunitdir}/%{unitname}.socket
 
 # Desktop integration (from data/ directory in source)
 install -Dm644 data/io.lamco.rdp-server.desktop %{buildroot}%{_datadir}/applications/io.lamco.rdp-server.desktop
@@ -178,13 +205,28 @@ exit 0
 %{_bindir}/%{name}
 %{_bindir}/%{name}-gui
 %dir %{_sysconfdir}/%{name}
+%if 0%{?suse_version}
+%{_pam_vendordir}/%{name}
+%else
+%config(noreplace) %{_sysconfdir}/pam.d/%{name}
+%endif
 %{_userunitdir}/%{unitname}.service
+%{_userunitdir}/%{unitname}.socket
 %{_datadir}/applications/io.lamco.rdp-server.desktop
 %{_datadir}/metainfo/io.lamco.rdp-server.metainfo.xml
 %{_datadir}/icons/hicolor/scalable/apps/io.lamco.rdp-server.svg
 %{_datadir}/icons/hicolor/*/apps/io.lamco.rdp-server.png
 
 %changelog
+* Sun Nov 29 2026 Greg Lamberson <greg@lamco.io> - 1.4.6-1
+- New upstream release 1.4.6
+- License: this version's Change Date is 2029-12-01
+- Clients sign in by default (PAM; the Flatpak and Snap use NLA and need a password set first)
+- The server listens while it waits for the desktop's permission, reopens a lost desktop session with the client connected, and keeps remote access through a GNOME screen lock
+- Hardware H.264 (VA-API, NVENC, Vulkan Video) on by default with a picture every client decodes; adaptive bitrate on by default
+- Clients without H.264 get RemoteFX Progressive instead of raw pixels; sound catches up with the picture
+- The graphics move to the UDP side channel when the client offers it, and the log says so
+- COSMIC through its RemoteDesktop portal; mouse wheel direction corrected; a one-monitor client sees the primary output
 * Wed Sep 02 2026 Greg Lamberson <greg@lamco.io> - 1.4.5-1
 - New upstream release 1.4.5
 - Community Edition sandboxes: the GUI can start the server (D-Bus name grant, non-fatal registration)

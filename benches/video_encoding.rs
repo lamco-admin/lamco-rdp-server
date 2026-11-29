@@ -1,7 +1,7 @@
 //! Video Encoding Benchmarks
 //!
 //! Measures AVC444 H.264 encoding performance at various resolutions.
-//! Requires the `h264` feature to be enabled.
+//! Built only with the `h264` feature (`required-features` in Cargo.toml).
 
 #![expect(
     clippy::unwrap_used,
@@ -10,7 +10,6 @@
 use std::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-#[cfg(feature = "h264")]
 use lamco_rdp_server::egfx::{Avc444Encoder, EncoderConfig};
 
 /// Generate test BGRA data with varying content
@@ -32,7 +31,6 @@ fn generate_bgra_frame(width: usize, height: usize, frame_num: u32) -> Vec<u8> {
 }
 
 /// Benchmark AVC444 encoder creation (initialization cost)
-#[cfg(feature = "h264")]
 fn bench_encoder_creation(c: &mut Criterion) {
     let mut group = c.benchmark_group("avc444_encoder_init");
 
@@ -60,7 +58,6 @@ fn bench_encoder_creation(c: &mut Criterion) {
 }
 
 /// Benchmark single frame encoding (keyframe)
-#[cfg(feature = "h264")]
 fn bench_encode_single_frame(c: &mut Criterion) {
     let mut group = c.benchmark_group("avc444_encode_frame");
     group.sample_size(30); // Reduce samples for expensive operations
@@ -105,7 +102,6 @@ fn bench_encode_single_frame(c: &mut Criterion) {
 }
 
 /// Benchmark P-frame encoding (after initial keyframe)
-#[cfg(feature = "h264")]
 fn bench_encode_p_frames(c: &mut Criterion) {
     let mut group = c.benchmark_group("avc444_encode_p_frame");
     group.sample_size(50);
@@ -162,7 +158,6 @@ fn bench_encode_p_frames(c: &mut Criterion) {
 }
 
 /// Benchmark sustained encoding (30 frame sequence)
-#[cfg(feature = "h264")]
 fn bench_encode_sequence(c: &mut Criterion) {
     let mut group = c.benchmark_group("avc444_encode_sequence");
     group.sample_size(10); // Expensive operation
@@ -210,7 +205,6 @@ fn bench_encode_sequence(c: &mut Criterion) {
 }
 
 /// Benchmark encoder with different bitrate configurations
-#[cfg(feature = "h264")]
 fn bench_bitrate_impact(c: &mut Criterion) {
     let mut group = c.benchmark_group("avc444_bitrate_impact");
     group.sample_size(20);
@@ -242,22 +236,6 @@ fn bench_bitrate_impact(c: &mut Criterion) {
 
     group.finish();
 }
-
-// Placeholder for when h264 feature is not enabled
-#[cfg(not(feature = "h264"))]
-fn bench_encoder_creation(_c: &mut Criterion) {}
-
-#[cfg(not(feature = "h264"))]
-fn bench_encode_single_frame(_c: &mut Criterion) {}
-
-#[cfg(not(feature = "h264"))]
-fn bench_encode_p_frames(_c: &mut Criterion) {}
-
-#[cfg(not(feature = "h264"))]
-fn bench_encode_sequence(_c: &mut Criterion) {}
-
-#[cfg(not(feature = "h264"))]
-fn bench_bitrate_impact(_c: &mut Criterion) {}
 
 criterion_group!(
     benches,

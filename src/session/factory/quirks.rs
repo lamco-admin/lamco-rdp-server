@@ -75,14 +75,6 @@ pub enum InitQuirk {
     /// Affected: All Portal-based strategies
     RequiresSecureTokenStorage,
 
-    /// wlr-screencopy blocked by Flatpak sandbox.
-    ///
-    /// The wlr-screencopy protocol requires direct Wayland socket access,
-    /// which is blocked by Flatpak's sandbox.
-    ///
-    /// Affected: Flatpak deployments on wlroots compositors
-    WlrScreencopyBlockedBySandbox,
-
     /// PAM authentication blocked by Flatpak sandbox.
     ///
     /// PAM requires access to /etc/pam.d/ and PAM libraries, which are
@@ -119,7 +111,6 @@ impl InitQuirk {
             Self::MutterEisAvailable => "Mutter EIS Available",
             Self::MutterClipboardAvailable => "Mutter Clipboard Available",
             Self::RequiresSecureTokenStorage => "Requires Secure Token Storage",
-            Self::WlrScreencopyBlockedBySandbox => "wlr-screencopy Blocked",
             Self::PamBlockedBySandbox => "PAM Blocked",
             Self::KdePortalClipboardThreadingBug => "KDE Portal Clipboard Bug 515465",
         }
@@ -133,7 +124,6 @@ impl InitQuirk {
             Self::MutterEisAvailable => "EIS input available (GNOME 46+)",
             Self::MutterClipboardAvailable => "Native clipboard via Mutter",
             Self::RequiresSecureTokenStorage => "Store restore tokens securely",
-            Self::WlrScreencopyBlockedBySandbox => "Flatpak blocks wlr-screencopy",
             Self::PamBlockedBySandbox => "Flatpak blocks PAM authentication",
             Self::KdePortalClipboardThreadingBug => {
                 "Portal Clipboard crashes (threading bugs, fixed in 6.6+)"
@@ -174,7 +164,6 @@ impl InitQuirkRegistry {
         if matches!(deployment, DeploymentContext::Flatpak) {
             // Flatpak-specific quirks
             quirks.push(InitQuirk::SingleClipboardProxy);
-            quirks.push(InitQuirk::WlrScreencopyBlockedBySandbox);
             quirks.push(InitQuirk::PamBlockedBySandbox);
         }
 

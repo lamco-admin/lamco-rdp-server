@@ -9,12 +9,19 @@
 use std::{collections::HashMap, time::Duration};
 
 use tokio::sync::mpsc;
-use zbus::{Connection, proxy, zvariant::OwnedValue};
+use zbus::{Connection, OwnedVariant, proxy};
 
-use super::server_process::{LogLevel, ServerLogLine};
+use super::{
+    server_process::{LogLevel, ServerLogLine},
+    state::CapabilityDegradation,
+};
 
 /// D-Bus service name (session bus)
 const SERVICE_NAME: &str = "io.lamco.RdpServer";
+
+/// Wire shape of one capability degradation over D-Bus:
+/// `(subsystem, feature, reason, fallback, user_impact)`.
+type DegradationTuple = (String, String, String, String, String);
 
 /// Proxy for the Manager interface
 ///
@@ -28,6 +35,9 @@ pub(crate) trait Manager {
     // Properties
     #[zbus(property)]
     fn version(&self) -> zbus::Result<String>;
+
+    #[zbus(property)]
+    fn build_info(&self) -> zbus::Result<std::collections::HashMap<String, String>>;
 
     #[zbus(property)]
     fn status(&self) -> zbus::Result<String>;
@@ -45,7 +55,11 @@ pub(crate) trait Manager {
     fn uptime(&self) -> zbus::Result<u64>;
 
     // Methods
-    fn get_capabilities(&self) -> zbus::Result<HashMap<String, OwnedValue>>;
+    fn get_capabilities(&self) -> zbus::Result<HashMap<String, OwnedVariant>>;
+
+    /// Active capability degradations, each `(subsystem, feature, reason,
+    /// fallback, user_impact)`.
+    fn get_capability_degradations(&self) -> zbus::Result<Vec<DegradationTuple>>;
 
     fn get_service_registry(&self) -> zbus::Result<Vec<(String, String, u32)>>;
 
@@ -55,7 +69,7 @@ pub(crate) trait Manager {
 
     fn reload_config(&self) -> zbus::Result<(bool, String)>;
 
-    fn get_statistics(&self) -> zbus::Result<HashMap<String, OwnedValue>>;
+    fn get_statistics(&self) -> zbus::Result<HashMap<String, OwnedVariant>>;
 
     fn get_connections(&self) -> zbus::Result<Vec<(String, String, String, u64)>>;
 
@@ -83,6 +97,8 @@ pub(crate) trait Manager {
         damage_source: &str,
         sensor_count: u32,
         bitrate_kbps: u32,
+        bandwidth_kbps_raw: u32,
+        bandwidth_kbps_filtered: u32,
         health_video: &str,
         health_input: &str,
         health_clipboard: &str,
@@ -169,6 +185,15 @@ impl DbusClient {
         self.log_sender = Some(sender);
     }
 
+    /// The running server's build. An older server, without the property, gives an error.
+    pub async fn build_info(&self) -> Result<crate::build_info::BuildInfo, String> {
+        self.proxy
+            .build_info()
+            .await
+            .map(|map| crate::build_info::BuildInfo::from_map(&map))
+            .map_err(|e| format!("Failed to get build info: {e}"))
+    }
+
     pub async fn version(&self) -> Result<String, String> {
         self.proxy
             .version()
@@ -184,7 +209,12 @@ impl DbusClient {
     }
 
     pub async fn is_running(&self) -> bool {
-        matches!(self.status().await.as_deref(), Ok("running"))
+        // A server waiting for the desktop's permission, or for a client to sign in before it
+        // asks, already listens.
+        matches!(
+            self.status().await.as_deref(),
+            Ok("running" | "waiting" | "listening")
+        )
     }
 
     pub async fn address(&self) -> Result<String, String> {
@@ -301,6 +331,20 @@ impl DbusClient {
             .collect())
     }
 
+    /// Get active capability degradations from the running server.
+    pub async fn get_capability_degradations(&self) -> Result<Vec<CapabilityDegradation>, String> {
+        let degradations = self
+            .proxy
+            .get_capability_degradations()
+            .await
+            .map_err(|e| format!("Failed to get capability degradations: {e}"))?;
+
+        Ok(degradations
+            .into_iter()
+            .map(CapabilityDegradation::from)
+            .collect())
+    }
+
     /// Check if D-Bus service is currently active (name owned on the bus).
     ///
     /// Uses GetNameOwner which does NOT trigger bus activation - it only
@@ -368,15 +412,15 @@ pub struct ServiceInfo {
     pub level: u32,
 }
 
-/// Helper to extract u64 from OwnedValue HashMap
-fn extract_u64(map: &HashMap<String, OwnedValue>, key: &str) -> u64 {
+/// Helper to extract u64 from OwnedVariant HashMap
+fn extract_u64(map: &HashMap<String, OwnedVariant>, key: &str) -> u64 {
     map.get(key)
         .and_then(|v| v.downcast_ref::<u64>().ok())
         .unwrap_or(0)
 }
 
-/// Helper to extract f64 from OwnedValue HashMap
-fn extract_f64(map: &HashMap<String, OwnedValue>, key: &str) -> f64 {
+/// Helper to extract f64 from OwnedVariant HashMap
+fn extract_f64(map: &HashMap<String, OwnedVariant>, key: &str) -> f64 {
     map.get(key)
         .and_then(|v| v.downcast_ref::<f64>().ok())
         .unwrap_or(0.0)

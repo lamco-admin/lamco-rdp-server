@@ -71,7 +71,7 @@ impl LamcoCliprdrFactory {
 
     /// Start the event bridge task
     ///
-    /// This task polls the ClipboardEventReceiver and forwards RDP backend events
+    /// This task waits on the ClipboardEventReceiver and forwards RDP backend events
     /// to the ClipboardManager's internal event queue, converting between the
     /// ironrdp clipboard types and lamco clipboard types.
     fn start_event_bridge(
@@ -84,161 +84,156 @@ impl LamcoCliprdrFactory {
             info!("🔗 RDP clipboard event bridge task started");
 
             loop {
-                // Poll for events (ClipboardEventReceiver uses try_recv, not async recv)
-                if let Some(rdp_event) = receiver.try_recv() {
-                    let mgr = clipboard_manager.lock().await;
-                    let manager_tx = mgr.event_sender();
-                    drop(mgr);
+                let rdp_event = receiver.recv().await;
+                let mgr = clipboard_manager.lock().await;
+                let manager_tx = mgr.event_sender();
+                drop(mgr);
 
-                    match rdp_event {
-                        ClipboardEvent::RemoteCopy { formats } => {
-                            info!(
-                                "🔗 Bridge: RDP RemoteCopy ({} formats) → ClipboardManager",
-                                formats.len()
-                            );
+                match rdp_event {
+                    ClipboardEvent::RemoteCopy { formats } => {
+                        info!(
+                            "🔗 Bridge: RDP RemoteCopy ({} formats) → ClipboardManager",
+                            formats.len()
+                        );
 
-                            let converted: Vec<ClipboardFormat> = formats
-                                .iter()
-                                .map(|f| {
-                                    // ClipboardFormatName has a .value() method to get the inner string
-                                    let name_str = f.name().map(|n| {
-                                        let val = n.value().to_string();
-                                        info!("📝 Format name: {:?} -> value: {}", n, val);
-                                        val
-                                    });
-                                    ClipboardFormat {
-                                        id: f.id().value(),
-                                        name: name_str,
-                                    }
-                                })
-                                .collect();
+                        let converted: Vec<ClipboardFormat> = formats
+                            .iter()
+                            .map(|f| {
+                                // ClipboardFormatName has a .value() method to get the inner string
+                                let name_str = f.name().map(|n| {
+                                    let val = n.value().to_string();
+                                    info!("📝 Format name: {:?} -> value: {}", n, val);
+                                    val
+                                });
+                                ClipboardFormat {
+                                    id: f.id().value(),
+                                    name: name_str,
+                                }
+                            })
+                            .collect();
 
-                            let _ = manager_tx
-                                .send(crate::clipboard::ClipboardEvent::RdpFormatList(converted))
-                                .await;
-                        }
+                        let _ = manager_tx
+                            .send(crate::clipboard::ClipboardEvent::RdpFormatList(converted))
+                            .await;
+                    }
 
-                        ClipboardEvent::FormatDataRequest { format_id } => {
-                            info!(
-                                "🔗 Bridge: RDP FormatDataRequest (format {}) → ClipboardManager",
-                                format_id.value()
-                            );
-                            let _ = manager_tx
-                                .send(crate::clipboard::ClipboardEvent::RdpDataRequest(
-                                    format_id.value(),
-                                    None,
-                                ))
-                                .await;
-                        }
+                    ClipboardEvent::FormatDataRequest { format_id } => {
+                        info!(
+                            "🔗 Bridge: RDP FormatDataRequest (format {}) → ClipboardManager",
+                            format_id.value()
+                        );
+                        let _ = manager_tx
+                            .send(crate::clipboard::ClipboardEvent::RdpDataRequest(
+                                format_id.value(),
+                                None,
+                            ))
+                            .await;
+                    }
 
-                        ClipboardEvent::FormatDataResponse { data, is_error } => {
-                            if is_error {
-                                // Error response is expected when client doesn't have the format
-                                debug!(
-                                    "🔗 Bridge: RDP FormatDataResponse (format unavailable) → ClipboardManager"
-                                );
-                                let _ = manager_tx
-                                    .send(crate::clipboard::ClipboardEvent::RdpDataError)
-                                    .await;
-                            } else {
-                                info!(
-                                    "🔗 Bridge: RDP FormatDataResponse ({} bytes) → ClipboardManager",
-                                    data.len()
-                                );
-                                let _ = manager_tx
-                                    .send(crate::clipboard::ClipboardEvent::RdpDataResponse(data))
-                                    .await;
-                            }
-                        }
-
-                        ClipboardEvent::FileContentsRequest {
-                            stream_id,
-                            index,
-                            position,
-                            size,
-                            is_size_request,
-                        } => {
-                            info!(
-                                "🔗 Bridge: RDP FileContentsRequest (stream={}, index={}, pos={}, size={}, size_req={}) → ClipboardManager",
-                                stream_id, index, position, size, is_size_request
+                    ClipboardEvent::FormatDataResponse { data, is_error } => {
+                        if is_error {
+                            // Error response is expected when client doesn't have the format
+                            debug!(
+                                "🔗 Bridge: RDP FormatDataResponse (format unavailable) → ClipboardManager"
                             );
                             let _ = manager_tx
-                                .send(crate::clipboard::ClipboardEvent::RdpFileContentsRequest {
-                                    stream_id,
-                                    list_index: index,
-                                    position,
-                                    size,
-                                    is_size_request,
-                                })
+                                .send(crate::clipboard::ClipboardEvent::RdpDataError)
                                 .await;
-                        }
-
-                        ClipboardEvent::FileContentsResponse {
-                            stream_id,
-                            data,
-                            is_error,
-                        } => {
-                            if is_error {
-                                info!(
-                                    "🔗 Bridge: RDP FileContentsResponse ERROR (stream={}) → ClipboardManager",
-                                    stream_id
-                                );
-                            } else {
-                                info!(
-                                    "🔗 Bridge: RDP FileContentsResponse (stream={}, {} bytes) → ClipboardManager",
-                                    stream_id,
-                                    data.len()
-                                );
-                            }
-                            let _ = manager_tx
-                                .send(crate::clipboard::ClipboardEvent::RdpFileContentsResponse {
-                                    stream_id,
-                                    data,
-                                    is_error,
-                                })
-                                .await;
-                        }
-
-                        ClipboardEvent::Ready => {
-                            info!("🔗 Bridge: RDP clipboard Ready → ClipboardManager");
-                            let _ = manager_tx
-                                .send(crate::clipboard::ClipboardEvent::RdpReady)
-                                .await;
-                        }
-
-                        ClipboardEvent::RequestFormatList => {
-                            // This is essentially the same as Ready - re-announce Linux clipboard
+                        } else {
                             info!(
-                                "🔗 Bridge: RDP RequestFormatList → ClipboardManager (treating as Ready)"
+                                "🔗 Bridge: RDP FormatDataResponse ({} bytes) → ClipboardManager",
+                                data.len()
                             );
                             let _ = manager_tx
-                                .send(crate::clipboard::ClipboardEvent::RdpReady)
+                                .send(crate::clipboard::ClipboardEvent::RdpDataResponse(data))
                                 .await;
-                        }
-
-                        ClipboardEvent::RemoteFileList {
-                            files,
-                            clip_data_id,
-                        } => {
-                            info!(
-                                "🔗 Bridge: RDP RemoteFileList ({} files) → ClipboardManager",
-                                files.len()
-                            );
-                            let _ = manager_tx
-                                .send(crate::clipboard::ClipboardEvent::RdpRemoteFileList {
-                                    files,
-                                    clip_data_id,
-                                })
-                                .await;
-                        }
-
-                        _ => {
-                            // Other events (NegotiatedCapabilities, Lock, Unlock) not critical yet
                         }
                     }
-                } else {
-                    // No events available, sleep briefly to avoid busy loop
-                    tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+
+                    ClipboardEvent::FileContentsRequest {
+                        stream_id,
+                        index,
+                        position,
+                        size,
+                        is_size_request,
+                    } => {
+                        info!(
+                            "🔗 Bridge: RDP FileContentsRequest (stream={}, index={}, pos={}, size={}, size_req={}) → ClipboardManager",
+                            stream_id, index, position, size, is_size_request
+                        );
+                        let _ = manager_tx
+                            .send(crate::clipboard::ClipboardEvent::RdpFileContentsRequest {
+                                stream_id,
+                                list_index: index,
+                                position,
+                                size,
+                                is_size_request,
+                            })
+                            .await;
+                    }
+
+                    ClipboardEvent::FileContentsResponse {
+                        stream_id,
+                        data,
+                        is_error,
+                    } => {
+                        if is_error {
+                            info!(
+                                "🔗 Bridge: RDP FileContentsResponse ERROR (stream={}) → ClipboardManager",
+                                stream_id
+                            );
+                        } else {
+                            info!(
+                                "🔗 Bridge: RDP FileContentsResponse (stream={}, {} bytes) → ClipboardManager",
+                                stream_id,
+                                data.len()
+                            );
+                        }
+                        let _ = manager_tx
+                            .send(crate::clipboard::ClipboardEvent::RdpFileContentsResponse {
+                                stream_id,
+                                data,
+                                is_error,
+                            })
+                            .await;
+                    }
+
+                    ClipboardEvent::Ready => {
+                        info!("🔗 Bridge: RDP clipboard Ready → ClipboardManager");
+                        let _ = manager_tx
+                            .send(crate::clipboard::ClipboardEvent::RdpReady)
+                            .await;
+                    }
+
+                    ClipboardEvent::RequestFormatList => {
+                        // This is essentially the same as Ready - re-announce Linux clipboard
+                        info!(
+                            "🔗 Bridge: RDP RequestFormatList → ClipboardManager (treating as Ready)"
+                        );
+                        let _ = manager_tx
+                            .send(crate::clipboard::ClipboardEvent::RdpReady)
+                            .await;
+                    }
+
+                    ClipboardEvent::RemoteFileList {
+                        files,
+                        clip_data_id,
+                    } => {
+                        info!(
+                            "🔗 Bridge: RDP RemoteFileList ({} files) → ClipboardManager",
+                            files.len()
+                        );
+                        let _ = manager_tx
+                            .send(crate::clipboard::ClipboardEvent::RdpRemoteFileList {
+                                files,
+                                clip_data_id,
+                            })
+                            .await;
+                    }
+
+                    _ => {
+                        // Other events (NegotiatedCapabilities, Lock, Unlock) not critical yet
+                    }
                 }
             }
         });

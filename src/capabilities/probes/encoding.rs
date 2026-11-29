@@ -3,10 +3,17 @@
 //! Detects available video encoders including hardware (VA-API, NVENC) and
 //! software (OpenH264) options.
 
-use std::{path::Path, time::Instant};
+use std::{
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
+};
 
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
+
+const INTEL_PCI_VENDOR: u32 = 0x8086;
+const AMD_PCI_VENDOR: u32 = 0x1002;
 
 use super::environment::run_command;
 use crate::capabilities::{fallback::AttemptResult, state::ServiceLevel};
@@ -163,7 +170,12 @@ impl EncodingProbe {
         // cause, and its fix, rather than a generic "not found".
         let mut render_node_present = false;
         let mut vainfo_missing = false;
-        let mut driver_lacks_h264 = false;
+        // The GPU vendor and driver of the first device whose driver lacks H.264 encode, so the
+        // advice can name the package that has it.
+        let mut driver_lacks_h264: Option<(Option<u32>, String)> = None;
+        // Install advice only helps where VA-API encode can exist: an Intel or
+        // AMD GPU. A virtual GPU (virtio, QXL, bochs) has none whatever is installed.
+        let mut encode_capable_gpu = false;
 
         for i in 128..=135 {
             let device = format!("/dev/dri/renderD{i}");
@@ -171,6 +183,10 @@ impl EncodingProbe {
                 continue;
             }
             render_node_present = true;
+            encode_capable_gpu |= matches!(
+                Self::render_node_vendor(i),
+                Some(INTEL_PCI_VENDOR | AMD_PCI_VENDOR)
+            );
 
             match run_command("vainfo", &["--display", "drm", "--device", &device]) {
                 Ok(output) => {
@@ -198,7 +214,9 @@ impl EncodingProbe {
                     }
 
                     // vainfo ran but this device exposes no H.264 encode entrypoint.
-                    driver_lacks_h264 = true;
+                    if driver_lacks_h264.is_none() {
+                        driver_lacks_h264 = Some((Self::render_node_vendor(i), driver.clone()));
+                    }
                     debug!("VA-API on {device} (driver: {driver}) has no H.264 encode entrypoint");
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -213,25 +231,65 @@ impl EncodingProbe {
             }
         }
 
-        // Emit one categorized startup line naming the actual blocker and its
-        // fix. Startup-only, so it adds nothing to per-frame log volume.
-        let reason = if vainfo_missing {
-            warn!(
-                "GPU render node present but 'vainfo' (libva-utils) is not installed, so the \
-                 VA-API hardware encoder cannot be detected; using software encoding. Install \
-                 libva-utils to enable detection."
-            );
-            "vainfo (libva-utils) not installed"
-        } else if driver_lacks_h264 {
-            warn!(
-                "VA-API is present but the driver exposes no H.264 encode entrypoint; using \
-                 software encoding. On Fedora, install mesa-va-drivers-freeworld (RPM Fusion) \
-                 to enable GPU H.264 encoding."
-            );
-            "VA-API driver has no H.264 encode entrypoint"
-        } else if !render_node_present {
-            info!("No GPU render node (/dev/dri/renderD12x) found; using software encoding.");
+        // Emit one categorized line naming the actual blocker and its fix. The
+        // probe runs more than once per start (capabilities, then compositor
+        // probing), so only the first run says it.
+        static REASON_LOGGED: AtomicBool = AtomicBool::new(false);
+        let first = !REASON_LOGGED.swap(true, Ordering::Relaxed);
+        let reason = if !render_node_present {
+            if first {
+                info!("No GPU render node (/dev/dri/renderD12x) found; using software encoding.");
+            }
             "no GPU render node present"
+        } else if !encode_capable_gpu {
+            if first {
+                // Not "using software encoding": NVENC and Vulkan Video are tried when a client
+                // connects, and on ubu26-gnome-129 (virtio-gpu display, RTX 4060) NVENC encoded
+                // the whole session after this line had said software (2026-11-28).
+                info!(
+                    "The GPU render node is a virtual or unsupported GPU with no VA-API encode. \
+                     A client still gets NVENC or Vulkan Video where the build and GPU have them, \
+                     and software encoding otherwise."
+                );
+            }
+            "no VA-API encode on this GPU"
+        } else if vainfo_missing {
+            if first {
+                // Not "using software encoding": The encoder opens VA-API itself when a client
+                // connects, whatever this probe could see. On COSMIC with an Intel Arc function
+                // and no vainfo it encoded on the GPU after this line had said it wouldn't
+                // (2026-11-27).
+                warn!(
+                    "A GPU that may encode H.264 is present, but 'vainfo' (libva-utils) is not \
+                     installed, so the server can't tell at start whether it does. The encoder \
+                     still tries VA-API when a client connects and uses software encoding if \
+                     that fails. Install libva-utils to have the answer at start."
+                );
+            }
+            "vainfo (libva-utils) not installed"
+        } else if let Some((vendor, driver)) = driver_lacks_h264 {
+            if first {
+                // Fedora builds both drivers without H.264 and HEVC; RPM Fusion has the full ones.
+                // Fedora's libva-intel-media-driver 26.3.5 lists only AV1 on an Arc Pro B60, where
+                // RPM Fusion's intel-media-driver lists H.264 and HEVC encode (2026-11-17).
+                let fedora_fix = match vendor {
+                    Some(INTEL_PCI_VENDOR) => {
+                        " On Fedora, replace libva-intel-media-driver with intel-media-driver from \
+                         RPM Fusion: dnf swap libva-intel-media-driver intel-media-driver \
+                         --allowerasing."
+                    }
+                    Some(AMD_PCI_VENDOR) => {
+                        " On Fedora, install mesa-va-drivers-freeworld from RPM Fusion."
+                    }
+                    _ => "",
+                };
+                warn!(
+                    "VA-API is present but the driver ({driver}) exposes no H.264 encode \
+                     entrypoint. A client still gets NVENC or Vulkan Video where the build and \
+                     GPU have them, and software encoding otherwise.{fedora_fix}"
+                );
+            }
+            "VA-API driver has no H.264 encode entrypoint"
         } else {
             "No VA-API devices with H.264 encoding support found"
         };
@@ -247,15 +305,23 @@ impl EncodingProbe {
         )
     }
 
+    /// PCI vendor of the GPU behind `/dev/dri/renderD{node}`, from sysfs.
+    fn render_node_vendor(node: u32) -> Option<u32> {
+        let vendor =
+            std::fs::read_to_string(format!("/sys/class/drm/renderD{node}/device/vendor")).ok()?;
+        u32::from_str_radix(vendor.trim().trim_start_matches("0x"), 16).ok()
+    }
+
     fn parse_vaapi_driver(output: &str) -> String {
-        for line in output.lines() {
-            if (line.contains("Driver version:") || line.contains("vainfo:"))
-                && let Some(driver) = line.split(':').nth(1)
-            {
-                return driver.trim().to_string();
-            }
-        }
-        "unknown".to_string()
+        // The line reads "vainfo: Driver version: Intel iHD driver ... - 26.2.4 ()"; the
+        // driver name itself can contain colons, so split on the label, not on ':'.
+        output
+            .lines()
+            .find_map(|line| line.split_once("Driver version:"))
+            .map_or_else(
+                || "unknown".to_string(),
+                |(_, driver)| driver.trim().to_string(),
+            )
     }
 
     fn parse_vaapi_caps(output: &str) -> EncoderCapabilities {
@@ -380,9 +446,8 @@ impl EncodingProbe {
         {
             // Runtime verification: actually load the library, don't just check the feature flag.
             // The library is cached in OnceLock for reuse at encoder creation time.
-            match crate::egfx::encoder::load_openh264_api() {
-                Ok(api) => {
-                    let caps_str = format!("{}", api.capabilities);
+            match crate::egfx::encoder::openh264_runtime() {
+                Ok(caps_str) => {
                     info!("OpenH264 runtime library verified: {caps_str}");
                     (
                         Some(EncoderBackend {
@@ -437,5 +502,26 @@ impl EncodingProbe {
                 },
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vaapi_driver_name_comes_from_the_driver_version_line() {
+        let vainfo = "Trying display: drm\n\
+                      vainfo: VA-API version: 1.24 (libva 2.24.0)\n\
+                      vainfo: Driver version: Intel iHD driver for Intel(R) Gen Graphics - 26.2.4 ()\n\
+                      vainfo: Supported profile and entrypoints\n";
+        assert_eq!(
+            EncodingProbe::parse_vaapi_driver(vainfo),
+            "Intel iHD driver for Intel(R) Gen Graphics - 26.2.4 ()"
+        );
+        assert_eq!(
+            EncodingProbe::parse_vaapi_driver("vainfo: VA-API version: 1.24\n"),
+            "unknown"
+        );
     }
 }

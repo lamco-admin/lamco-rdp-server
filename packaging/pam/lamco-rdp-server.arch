@@ -1,0 +1,10 @@
+#%PAM-1.0
+# PAM configuration for lamco-rdp-server on Arch Linux
+#
+# Installed to /etc/pam.d/lamco-rdp-server. Arch has no common-auth; remote
+# logins (sshd and the like) go through system-remote-login, which adds
+# faillock and nologin handling on top of system-auth.
+# The server opens no PAM session and changes no passwords, so only the
+# auth and account stacks are used.
+auth      include   system-remote-login
+account   include   system-remote-login

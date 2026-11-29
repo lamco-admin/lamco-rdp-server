@@ -123,6 +123,10 @@ pub struct AcceptedConnection {
     /// invoke. Defaults to `Standard` for backward compatibility with the
     /// listeners that existed before Phase 3b.
     pub mode: AcceptorMode,
+    /// The server address the client reached, where the transport has one.
+    /// IronRDP binds the UDP multitransport socket to it, so its replies
+    /// leave from the address the client sends to.
+    pub local: Option<SocketAddr>,
 }
 
 impl AcceptedConnection {
@@ -133,6 +137,7 @@ impl AcceptedConnection {
             peer,
             stream,
             mode: AcceptorMode::Standard,
+            local: None,
         }
     }
 }
@@ -166,6 +171,19 @@ pub trait Listener: Send {
     async fn accept(&mut self) -> Result<Option<AcceptedConnection>, TransportError>;
 }
 
+/// Whether `addr` can be bound the way [`TcpListenerImpl::bind`] and the RDP server bind it
+/// (SO_REUSEADDR, dual-stack for `[::]`). The socket is closed again at once, before it listens.
+/// On Linux SO_REUSEADDR still refuses a port another socket is listening on.
+pub fn probe_bind(addr: SocketAddr) -> std::io::Result<()> {
+    let domain = socket2::Domain::for_address(addr);
+    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    if addr.is_ipv6() {
+        socket.set_only_v6(false)?;
+    }
+    socket.set_reuse_address(true)?;
+    socket.bind(&addr.into())
+}
+
 /// TCP listener with SO_REUSEADDR and IPv6 dual-stack support.
 ///
 /// Ports the socket-creation logic that previously lived inline in
@@ -188,9 +206,18 @@ impl TcpListenerImpl {
             SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()
                 .context("Failed to create IPv4 TCP socket")
                 .map_err(TransportError::Handshake)?,
-            SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()
-                .context("Failed to create IPv6 TCP socket")
-                .map_err(TransportError::Handshake)?,
+            SocketAddr::V6(_) => {
+                let socket = tokio::net::TcpSocket::new_v6()
+                    .context("Failed to create IPv6 TCP socket")
+                    .map_err(TransportError::Handshake)?;
+                // [::] must take IPv4 clients too, whatever the host's
+                // net.ipv6.bindv6only says.
+                socket2::SockRef::from(&socket)
+                    .set_only_v6(false)
+                    .context("Failed to clear IPV6_V6ONLY")
+                    .map_err(TransportError::Handshake)?;
+                socket
+            }
         };
 
         socket
@@ -241,6 +268,11 @@ impl TcpListenerImpl {
         );
         Ok(Self { listener })
     }
+
+    /// The address the listener is bound to.
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.listener.local_addr().ok()
+    }
 }
 
 #[async_trait::async_trait]
@@ -251,10 +283,34 @@ impl Listener for TcpListenerImpl {
 
     async fn accept(&mut self) -> Result<Option<AcceptedConnection>, TransportError> {
         let (stream, peer) = self.listener.accept().await?;
-        Ok(Some(AcceptedConnection::standard(
-            PeerAddr::Tcp(peer),
-            Box::new(stream),
-        )))
+        tune_session_socket(&stream, peer);
+        let local = stream.local_addr().ok();
+        Ok(Some(AcceptedConnection {
+            local,
+            ..AcceptedConnection::standard(PeerAddr::Tcp(peer), Box::new(stream))
+        }))
+    }
+}
+
+/// RDP traffic is small latency-sensitive writes (input echoes, cursor
+/// updates), so Nagle is off. Keepalive and TCP_USER_TIMEOUT notice within
+/// about 30 s a client that vanished without closing (a dropped network, a
+/// suspended laptop), which frees the single session slot; otherwise that
+/// takes the kernel's default of two hours or more.
+fn tune_session_socket(stream: &tokio::net::TcpStream, peer: SocketAddr) {
+    if let Err(e) = stream.set_nodelay(true) {
+        warn!(%peer, error = %e, "Could not set TCP_NODELAY; input may lag");
+    }
+    let socket = socket2::SockRef::from(stream);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(std::time::Duration::from_secs(10))
+        .with_interval(std::time::Duration::from_secs(5))
+        .with_retries(4);
+    if let Err(e) = socket.set_tcp_keepalive(&keepalive) {
+        warn!(%peer, error = %e, "Could not enable TCP keepalive");
+    }
+    if let Err(e) = socket.set_tcp_user_timeout(Some(std::time::Duration::from_secs(30))) {
+        warn!(%peer, error = %e, "Could not set TCP_USER_TIMEOUT");
     }
 }
 
@@ -450,6 +506,17 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn probe_bind_refuses_a_port_in_use() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = held.local_addr().unwrap();
+        assert!(probe_bind(addr).is_err());
+        drop(held);
+        assert!(probe_bind(addr).is_ok());
+        // The probe itself leaves nothing behind.
+        assert!(probe_bind(addr).is_ok());
+    }
+
     #[tokio::test]
     async fn peer_addr_tcp_display_matches_socket_addr() {
         let addr: SocketAddr = "192.168.1.5:3389".parse().unwrap();
@@ -490,6 +557,23 @@ mod tests {
 
         let client_recv = connect_task.await.unwrap();
         assert_eq!(&client_recv, b"world");
+    }
+
+    #[tokio::test]
+    async fn ipv6_wildcard_bind_accepts_ipv4_clients() {
+        let bind_addr: SocketAddr = "[::]:0".parse().unwrap();
+        let Ok(mut listener) = TcpListenerImpl::bind(bind_addr).await else {
+            // Host without IPv6 (some CI containers); nothing to check.
+            return;
+        };
+        let port = listener.listener.local_addr().unwrap().port();
+
+        let connect_task =
+            tokio::spawn(async move { TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await });
+
+        let accepted = listener.accept().await.unwrap().unwrap();
+        assert!(matches!(accepted.peer, PeerAddr::Tcp(_)));
+        connect_task.await.unwrap().unwrap();
     }
 
     #[tokio::test]

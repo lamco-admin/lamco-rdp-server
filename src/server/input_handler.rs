@@ -87,10 +87,14 @@ use ironrdp_server::{
 use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, error, info, trace, warn};
 
+use super::pipeline_decisions;
 use crate::input::{
     CoordinateTransformer, InputError, KeyboardHandler, MonitorInfo, MouseButton, MouseHandler,
     TouchContactFlags, TouchEvent as LamcoTouchEvent, TouchHandler,
 };
+
+/// AINPUT wheel values are RDP wheel units scaled by this (16.16 fixed point).
+const AINPUT_WHEEL_SCALE: i32 = 0x10000;
 
 /// Map a Unicode code point to an evdev keycode and whether Shift is needed.
 /// Covers printable ASCII (0x20-0x7E) on US QWERTY layout.
@@ -266,6 +270,36 @@ fn input_injection_err(e: impl std::fmt::Display) -> InputError {
     InputError::PortalError(format!("Input injection error: {e}"))
 }
 
+/// The output a position on the stream canvas falls on, and the position within
+/// that output: what every session strategy takes with a stream id. A position
+/// the canvas cannot place stays on the stream the handler was given.
+fn locate_on_output(
+    transformer: &CoordinateTransformer,
+    fallback_stream_id: u32,
+    x: f64,
+    y: f64,
+) -> (u32, f64, f64) {
+    transformer
+        .locate_in_monitor(x, y)
+        .map_or((fallback_stream_id, x, y), |point| {
+            (point.monitor_id, point.x, point.y)
+        })
+}
+
+async fn inject_pointer_position(
+    session_handle: &Arc<dyn crate::session::SessionHandle>,
+    transformer: &CoordinateTransformer,
+    fallback_stream_id: u32,
+    x: f64,
+    y: f64,
+) -> Result<(), InputError> {
+    let (stream_id, x, y) = locate_on_output(transformer, fallback_stream_id, x, y);
+    session_handle
+        .notify_pointer_motion_absolute(stream_id, x, y)
+        .await
+        .map_err(input_injection_err)
+}
+
 /// Map an IronRDP mouse button to the evdev `BTN_*` code the session
 /// backends expect and to our own [`MouseButton`] for handler state tracking.
 fn map_iron_button(button: IronMouseButton) -> (MouseButton, i32) {
@@ -393,11 +427,17 @@ pub struct LamcoInputHandler {
     /// Touch contact state tracker (MS-RDPEI), shared with the RDPEI DVC handler
     pub touch_handler: Arc<Mutex<TouchHandler>>,
 
-    /// Primary stream node ID for input injection (PipeWire node ID)
-    primary_stream_id: u32,
+    /// Primary stream node ID for input injection (PipeWire node ID). Shared, because a server
+    /// that starts before its desktop session learns the node only when the capture is attached.
+    primary_stream_id: Arc<std::sync::atomic::AtomicU32>,
 
     /// Input event queue sender (for multiplexer - bounded with drop policy)
     input_tx: mpsc::Sender<InputEvent>,
+
+    /// When the client last moved or clicked its pointer. The display
+    /// handler holds back PointerPosition while this is recent: the client
+    /// already draws that cursor itself, and a late echo drags it back.
+    pub last_client_pointer: Arc<std::sync::Mutex<Option<Instant>>>,
 }
 
 impl LamcoInputHandler {
@@ -408,6 +448,7 @@ impl LamcoInputHandler {
         input_tx: mpsc::Sender<InputEvent>,
         mut input_rx: mpsc::Receiver<InputEvent>,
         mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
+        frame_gate: lamco_pipewire::FrameGate,
     ) -> Result<Self, InputError> {
         let keyboard_handler = Arc::new(Mutex::new(KeyboardHandler::new()));
         let mouse_handler = Arc::new(Mutex::new(MouseHandler::new()));
@@ -422,6 +463,8 @@ impl LamcoInputHandler {
 
         // Start input batching task (10ms windows for responsive typing)
         // Receives from multiplexer input queue, batches, and sends to Portal
+        let primary_stream_id = Arc::new(std::sync::atomic::AtomicU32::new(primary_stream_id));
+        let primary_stream = Arc::clone(&primary_stream_id);
         let session_handle_clone = Arc::clone(&session_handle);
         let keyboard_clone = Arc::clone(&keyboard_handler);
         let mouse_clone = Arc::clone(&mouse_handler);
@@ -441,9 +484,42 @@ impl LamcoInputHandler {
             let consecutive_kbd_errors = AtomicU64::new(0);
             let consecutive_touch_errors = AtomicU64::new(0);
 
+            // Sustained injection failure (any of kbd/mouse/touch — they all
+            // share the one underlying EIS connection, so whichever trips
+            // first fixes all three) triggers an attempt to recover the
+            // input session via the existing, idempotent, re-entrancy-safe
+            // `activate_input()` — a no-op on strategies that don't need it,
+            // a dead-socket check-and-reconnect on libei/mutter_direct. This
+            // is what actually clears a KWin-style "EIS socket silently
+            // died, RDP session otherwise fine" failure without requiring a
+            // full server restart.
+            let mut last_recovery_attempt: Option<Instant> = None;
+            let mut maybe_recover_input_session = |count: u64| {
+                if pipeline_decisions::should_attempt_injection_recovery(
+                    count,
+                    last_recovery_attempt.map(|t: Instant| t.elapsed()),
+                ) {
+                    last_recovery_attempt = Some(Instant::now());
+                    warn!(
+                        "Sustained injection failures ({count} consecutive) — attempting to recover the input session"
+                    );
+                    let recovery_handle = Arc::clone(&session_handle_clone);
+                    tokio::spawn(async move {
+                        match recovery_handle.activate_input().await {
+                            Ok(()) => info!("Input session recovery succeeded"),
+                            Err(e) => warn!("Input session recovery attempt failed: {e}"),
+                        }
+                    });
+                }
+            };
+
             loop {
                 tokio::select! {
                     Some(event) = input_rx.recv() => {
+                        // Whatever the client just did is about to change the screen:
+                        // take every captured frame again, so the first change isn't
+                        // waiting on an idle sample.
+                        frame_gate.open();
                         match event {
                             InputEvent::Keyboard(kbd) => {
                                 trace!("📥 Input queue: received keyboard event");
@@ -460,7 +536,10 @@ impl LamcoInputHandler {
                         }
                     }
 
-                    () = tokio::time::sleep_until(tokio::time::Instant::from_std(last_flush + batch_interval)) => {
+                    // Armed only while something is queued: an always-on 10 ms tick
+                    // woke the server 100 times a second with nothing to flush.
+                    () = tokio::time::sleep_until(tokio::time::Instant::from_std(last_flush + batch_interval)),
+                        if !(keyboard_batch.is_empty() && mouse_batch.is_empty() && touch_batch.is_empty()) => {
                         // Discard a queued batch instead of attempting it against a
                         // session the compositor has already torn down (PerConnection
                         // backends re-establish per client; there's a window between
@@ -477,6 +556,15 @@ impl LamcoInputHandler {
                                 mouse_batch.clear();
                                 touch_batch.clear();
                             }
+                            last_flush = Instant::now();
+                            continue;
+                        }
+                        // The desktop's permission has no input device: The portal would
+                        // refuse each of these, and each refusal was a warning.
+                        if session_handle_clone.input_granted() == Some(false) {
+                            keyboard_batch.clear();
+                            mouse_batch.clear();
+                            touch_batch.clear();
                             last_flush = Instant::now();
                             continue;
                         }
@@ -497,6 +585,7 @@ impl LamcoInputHandler {
                                 } else if count.is_power_of_two() {
                                     warn!("Keyboard injection failed ({count} consecutive): {e}");
                                 }
+                                maybe_recover_input_session(count);
                             } else {
                                 let prev = consecutive_kbd_errors.swap(0, Ordering::Relaxed);
                                 if prev > 1 {
@@ -523,7 +612,7 @@ impl LamcoInputHandler {
                                 &mouse_clone,
                                 &coord_clone,
                                 mouse_event,
-                                primary_stream_id
+                                primary_stream.load(Ordering::Acquire)
                             ).await {
                                 let count = consecutive_mouse_errors.fetch_add(1, Ordering::Relaxed) + 1;
                                 if count == 1 {
@@ -531,6 +620,7 @@ impl LamcoInputHandler {
                                 } else if count.is_power_of_two() {
                                     warn!("Mouse injection failed ({count} consecutive): {e}");
                                 }
+                                maybe_recover_input_session(count);
                             } else {
                                 let prev = consecutive_mouse_errors.swap(0, Ordering::Relaxed);
                                 if prev > 1 {
@@ -544,7 +634,9 @@ impl LamcoInputHandler {
                         // immediately via the trait's default passthrough).
                         if coalesced_nonempty
                             && let Err(e) = session_handle_clone.commit_input_batch().await {
+                                let count = consecutive_mouse_errors.fetch_add(1, Ordering::Relaxed) + 1;
                                 warn!("Mouse input batch commit failed: {e}");
+                                maybe_recover_input_session(count);
                             }
 
                         // Process touch batch. Never coalesced: each PDU can
@@ -559,7 +651,7 @@ impl LamcoInputHandler {
                                 &touch_clone,
                                 &coord_clone,
                                 touch_pdu,
-                                primary_stream_id
+                                primary_stream.load(Ordering::Acquire)
                             ).await {
                                 let count = consecutive_touch_errors.fetch_add(1, Ordering::Relaxed) + 1;
                                 if count == 1 {
@@ -567,6 +659,7 @@ impl LamcoInputHandler {
                                 } else if count.is_power_of_two() {
                                     warn!("Touch injection failed ({count} consecutive): {e}");
                                 }
+                                maybe_recover_input_session(count);
                             } else {
                                 let prev = consecutive_touch_errors.swap(0, Ordering::Relaxed);
                                 if prev > 1 {
@@ -607,6 +700,7 @@ impl LamcoInputHandler {
             touch_handler,
             primary_stream_id,
             input_tx,
+            last_client_pointer: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -624,6 +718,34 @@ impl LamcoInputHandler {
     /// connection on-demand.
     pub async fn activate_input(&self) -> anyhow::Result<()> {
         self.session_handle.activate_input().await
+    }
+
+    /// Warp the pointer to an absolute position within a capture stream's
+    /// own coordinate space, bypassing the normal RDP-client input path
+    /// entirely.
+    ///
+    /// Used by orientation self-calibration (`orientation_calibration.rs`)
+    /// to command a known cursor position at connection time and then
+    /// locate it in the raw captured buffer, without waiting for or
+    /// depending on real client input. `x`/`y` are stream-relative pixels —
+    /// the same interpretation every `SessionHandle` implementation already
+    /// gives this call for normal mouse control (Mutter's own
+    /// `NotifyPointerMotionAbsolute(stream, x, y)` D-Bus method takes a
+    /// stream identifier for exactly this reason).
+    pub async fn warp_pointer_absolute(
+        &self,
+        stream_id: u32,
+        x: f64,
+        y: f64,
+    ) -> anyhow::Result<()> {
+        self.session_handle
+            .notify_pointer_motion_absolute(stream_id, x, y)
+            .await
+    }
+
+    /// How the capture delivers the cursor, when the session knows.
+    pub fn capture_cursor_mode(&self) -> Option<crate::session::strategy::CursorMode> {
+        self.session_handle.capture_cursor_mode()
     }
 
     /// Notify input handler that client reconnected
@@ -654,6 +776,19 @@ impl LamcoInputHandler {
         info!("✅ Input handler ready for reconnected client");
     }
 
+    /// The outputs input goes to, once the desktop session's capture is attached: Their pointer
+    /// mapping and the primary output's node.
+    pub async fn attach_outputs(
+        &self,
+        monitors: Vec<MonitorInfo>,
+        primary_stream_id: u32,
+    ) -> Result<(), InputError> {
+        self.update_monitors(monitors).await?;
+        self.primary_stream_id
+            .store(primary_stream_id, Ordering::Release);
+        Ok(())
+    }
+
     /// Update coordinate transformer when monitor configuration changes
     ///
     /// This should be called when the RDP client requests a different resolution
@@ -663,6 +798,14 @@ impl LamcoInputHandler {
         *transformer = CoordinateTransformer::new(monitors)?;
         debug!("Updated monitor configuration");
         Ok(())
+    }
+
+    /// Refresh the session strategy's own stream position/size cache (see
+    /// `SessionHandle::update_streams`) after a resize. Strategies without
+    /// such a cache no-op.
+    pub async fn update_streams(&self, streams: Vec<crate::session::strategy::StreamInfo>) {
+        self.session_handle.update_streams(streams).await;
+        debug!("Updated session strategy stream cache");
     }
 
     /// Handle keyboard event implementation (static for batching task)
@@ -861,10 +1004,14 @@ impl LamcoInputHandler {
                     }
                 };
 
-                session_handle
-                    .notify_pointer_motion_absolute(stream_id, stream_x, stream_y)
-                    .await
-                    .map_err(input_injection_err)?;
+                inject_pointer_position(
+                    session_handle,
+                    &transformer,
+                    stream_id,
+                    stream_x,
+                    stream_y,
+                )
+                .await?;
             }
 
             IronMouseEvent::RelMove { x, y } => {
@@ -882,10 +1029,14 @@ impl LamcoInputHandler {
                 };
 
                 // We converted relative to absolute already
-                session_handle
-                    .notify_pointer_motion_absolute(stream_id, stream_x, stream_y)
-                    .await
-                    .map_err(input_injection_err)?;
+                inject_pointer_position(
+                    session_handle,
+                    &transformer,
+                    stream_id,
+                    stream_x,
+                    stream_y,
+                )
+                .await?;
             }
 
             IronMouseEvent::Button {
@@ -928,10 +1079,14 @@ impl LamcoInputHandler {
                     }
                 };
                 if let Some((stream_x, stream_y)) = position {
-                    session_handle
-                        .notify_pointer_motion_absolute(stream_id, stream_x, stream_y)
-                        .await
-                        .map_err(input_injection_err)?;
+                    inject_pointer_position(
+                        session_handle,
+                        &transformer,
+                        stream_id,
+                        stream_x,
+                        stream_y,
+                    )
+                    .await?;
                 }
 
                 // Staged, not committed here -- flushed as one atomic frame
@@ -986,10 +1141,14 @@ impl LamcoInputHandler {
                     }
                 };
                 if let Some((stream_x, stream_y)) = position {
-                    session_handle
-                        .notify_pointer_motion_absolute(stream_id, stream_x, stream_y)
-                        .await
-                        .map_err(input_injection_err)?;
+                    inject_pointer_position(
+                        session_handle,
+                        &transformer,
+                        stream_id,
+                        stream_x,
+                        stream_y,
+                    )
+                    .await?;
                 }
 
                 session_handle
@@ -1003,25 +1162,42 @@ impl LamcoInputHandler {
                 // EIS strategies emit true scroll_discrete, others fall back to
                 // the continuous conversion in the trait default. Staged, not
                 // committed -- see the Button arm's comment above.
-                mouse.handle_scroll(0, value as i32)?;
+                //
+                // RDP counts wheel-forward (scroll up) as positive, while libei,
+                // wl_pointer and the RemoteDesktop portal count scroll down as
+                // positive, so the vertical axis flips here, once, for every
+                // strategy. RDP's horizontal convention (positive = right)
+                // already matches theirs.
+                let dy = -i32::from(value);
+                trace!(value, dy, "RDP vertical wheel");
+                mouse.handle_scroll(0, dy)?;
                 session_handle
-                    .stage_pointer_axis_discrete(0, value as i32)
+                    .stage_pointer_axis_discrete(0, dy)
                     .await
                     .map_err(input_injection_err)?;
             }
 
             IronMouseEvent::HorizontalScroll { value } => {
-                mouse.handle_scroll(value as i32, 0)?;
+                let dx = i32::from(value);
+                trace!(value, dx, "RDP horizontal wheel");
+                mouse.handle_scroll(dx, 0)?;
                 session_handle
-                    .stage_pointer_axis_discrete(value as i32, 0)
+                    .stage_pointer_axis_discrete(dx, 0)
                     .await
                     .map_err(input_injection_err)?;
             }
 
             IronMouseEvent::Scroll { x, y } => {
-                mouse.handle_scroll(x, y)?;
+                // FreeRDP's AINPUT channel carries the wheel as RDP units in
+                // 16.16 fixed point (client/common/client.c); unscaled, one
+                // notch replays as 65536 detents. Same sign convention as the
+                // RDP wheel, so the vertical axis flips as above.
+                let dx = x / AINPUT_WHEEL_SCALE;
+                let dy = -(y / AINPUT_WHEEL_SCALE);
+                trace!(x, y, dx, dy, "AINPUT wheel");
+                mouse.handle_scroll(dx, dy)?;
                 session_handle
-                    .stage_pointer_axis_discrete(x, y)
+                    .stage_pointer_axis_discrete(dx, dy)
                     .await
                     .map_err(input_injection_err)?;
             }
@@ -1058,12 +1234,14 @@ impl LamcoInputHandler {
 
                 match event {
                     Some(LamcoTouchEvent::Down { slot, x, y }) => {
+                        let (stream_id, x, y) = locate_on_output(&transformer, stream_id, x, y);
                         session_handle
                             .notify_touch_down(stream_id, slot, x, y)
                             .await
                             .map_err(input_injection_err)?;
                     }
                     Some(LamcoTouchEvent::Motion { slot, x, y }) => {
+                        let (stream_id, x, y) = locate_on_output(&transformer, stream_id, x, y);
                         session_handle
                             .notify_touch_motion(stream_id, slot, x, y)
                             .await
@@ -1101,6 +1279,11 @@ fn touch_contact_flags_from_iron(flags: IronTouchFlags) -> TouchContactFlags {
 
 impl RdpServerInputHandler for LamcoInputHandler {
     fn keyboard(&mut self, event: IronKeyboardEvent) {
+        let gate = crate::login::gate();
+        if !gate.is_open() {
+            gate.keyboard(&event);
+            return;
+        }
         trace!("⌨️  Input multiplexer: routing keyboard to queue");
         if let Err(e) = self.input_tx.try_send(InputEvent::Keyboard(event)) {
             error!("Failed to queue keyboard event for batching: {}", e);
@@ -1108,7 +1291,15 @@ impl RdpServerInputHandler for LamcoInputHandler {
     }
 
     fn mouse(&mut self, event: IronMouseEvent) {
+        let gate = crate::login::gate();
+        if !gate.is_open() {
+            gate.mouse(&event);
+            return;
+        }
         trace!("🖱️  Input multiplexer: routing mouse to queue");
+        if let Ok(mut at) = self.last_client_pointer.lock() {
+            *at = Some(Instant::now());
+        }
         // Position events (Move/RelMove) are coalesce-safe: if the channel
         // is full the dropped event will be effectively replaced by the
         // next arriving position. Buttons and scrolls cannot be dropped
@@ -1136,8 +1327,9 @@ impl Clone for LamcoInputHandler {
             mouse_handler: Arc::clone(&self.mouse_handler),
             coordinate_transformer: Arc::clone(&self.coordinate_transformer),
             touch_handler: Arc::clone(&self.touch_handler),
-            primary_stream_id: self.primary_stream_id,
+            primary_stream_id: Arc::clone(&self.primary_stream_id),
             input_tx: self.input_tx.clone(),
+            last_client_pointer: Arc::clone(&self.last_client_pointer),
         }
     }
 }
@@ -1175,16 +1367,59 @@ fn klid_to_layout_str(klid: u32) -> &'static str {
 /// already gets), so it needs no connection-identity bookkeeping of its own.
 pub struct KeyboardLayoutConnectionHandler {
     keyboard_handler: Arc<Mutex<KeyboardHandler>>,
+    client_monitors: Arc<std::sync::atomic::AtomicUsize>,
+    client_scale_request: Arc<std::sync::atomic::AtomicU32>,
+    client_capture: crate::audio::ClientCapture,
 }
 
 impl KeyboardLayoutConnectionHandler {
-    pub fn new(keyboard_handler: Arc<Mutex<KeyboardHandler>>) -> Self {
-        Self { keyboard_handler }
+    /// `client_monitors` receives the number of monitors each connection's
+    /// client announces, for the display handler to read when it settles the
+    /// desktop size, and `client_capture` whether it offered its microphone,
+    /// for the AUDIN handler.
+    pub fn new(
+        keyboard_handler: Arc<Mutex<KeyboardHandler>>,
+        client_monitors: Arc<std::sync::atomic::AtomicUsize>,
+        client_scale_request: Arc<std::sync::atomic::AtomicU32>,
+        client_capture: crate::audio::ClientCapture,
+    ) -> Self {
+        Self {
+            keyboard_handler,
+            client_monitors,
+            client_scale_request,
+            client_capture,
+        }
     }
 }
 
 impl ironrdp_server::ConnectionHandler for KeyboardLayoutConnectionHandler {
     fn on_connection_info(&mut self, info: &ironrdp_server::ConnectionInfo) {
+        info!(
+            peer = ?info.peer_addr,
+            keyboard_layout = format_args!("{:#06x}", info.keyboard_layout),
+            keyboard_type = ?info.keyboard_type,
+            keyboard_subtype = info.keyboard_subtype,
+            ime = ?info.ime_file_name,
+            desktop_scale = ?info.desktop_scale_factor,
+            device_scale = ?info.device_scale_factor,
+            performance = ?info.performance_flags,
+            monitors = info.client_monitors.len(),
+            "Client connection"
+        );
+        crate::login::gate().set_keyboard_layout(info.keyboard_layout);
+        crate::login::gate().connection_identified(info.auto_reconnect);
+        self.client_monitors.store(
+            info.client_monitors.len(),
+            std::sync::atomic::Ordering::Release,
+        );
+        if let Some(percent) = super::pipeline_decisions::client_scale_percent(
+            info.desktop_scale_factor,
+            info.device_scale_factor,
+        ) {
+            self.client_scale_request
+                .store(percent, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.client_capture.record(info.client_info_flags);
         let layout = klid_to_layout_str(info.keyboard_layout);
         match self.keyboard_handler.try_lock() {
             Ok(mut kbd) => {
@@ -1210,11 +1445,92 @@ impl ironrdp_server::ConnectionHandler for KeyboardLayoutConnectionHandler {
 
 #[cfg(test)]
 mod tests {
+    use super::{CoordinateTransformer, MonitorInfo, locate_on_output};
+
+    fn output(node_id: u32, x: u32, width: u32, primary: bool) -> MonitorInfo {
+        MonitorInfo {
+            id: node_id,
+            name: format!("Monitor {node_id}"),
+            x: x as i32,
+            y: 0,
+            width,
+            height: 800,
+            dpi: 96.0,
+            scale_factor: 1.0,
+            stream_x: x,
+            stream_y: 0,
+            stream_width: width,
+            stream_height: 800,
+            is_primary: primary,
+        }
+    }
+
+    #[test]
+    fn a_click_on_the_second_output_goes_to_its_stream_at_the_position_within_it() {
+        let mut transformer = CoordinateTransformer::new(vec![
+            output(71, 0, 1280, true),
+            output(72, 1280, 1280, false),
+        ])
+        .unwrap();
+        transformer.set_sub_pixel_enabled(false);
+
+        let (x, y) = transformer.rdp_to_stream(1280 + 300, 200).unwrap();
+        assert_eq!(locate_on_output(&transformer, 71, x, y), (72, 300.0, 200.0));
+
+        let (x, y) = transformer.rdp_to_stream(300, 200).unwrap();
+        assert_eq!(locate_on_output(&transformer, 71, x, y), (71, 300.0, 200.0));
+    }
 
     #[test]
     fn test_input_handler_clone() {
         // Verify clone compiles and works
         // Full tests require portal mocking
+    }
+
+    #[test]
+    fn connection_handler_records_how_many_monitors_the_client_announced() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU32, AtomicUsize, Ordering},
+        };
+
+        use ironrdp_pdu::gcc::{KeyboardType, Monitor, MonitorFlags};
+        use ironrdp_server::{ConnectionHandler, ConnectionInfo};
+
+        use super::{KeyboardHandler, KeyboardLayoutConnectionHandler};
+
+        let count = Arc::new(AtomicUsize::new(7));
+        let scale = Arc::new(AtomicU32::new(0));
+        let keyboard = Arc::new(tokio::sync::Mutex::new(KeyboardHandler::new()));
+        let mut handler = KeyboardLayoutConnectionHandler::new(
+            keyboard,
+            Arc::clone(&count),
+            Arc::clone(&scale),
+            crate::audio::ClientCapture::default(),
+        );
+
+        let mut info = ConnectionInfo::new(0x0409, KeyboardType(4), String::new());
+        let monitor = |left, flags| Monitor {
+            left,
+            top: 0,
+            right: left + 1279,
+            bottom: 799,
+            flags,
+        };
+        info.client_monitors = vec![
+            monitor(0, MonitorFlags::PRIMARY),
+            monitor(1280, MonitorFlags::empty()),
+        ];
+        info.desktop_scale_factor = Some(150);
+        info.device_scale_factor = Some(100);
+        handler.on_connection_info(&info);
+        assert_eq!(count.load(Ordering::Acquire), 2);
+        assert_eq!(scale.load(Ordering::Relaxed), 150);
+
+        // A client that announced no monitors replaces the earlier count.
+        info.client_monitors.clear();
+        handler.on_connection_info(&info);
+        assert_eq!(count.load(Ordering::Acquire), 0);
     }
 
     #[test]

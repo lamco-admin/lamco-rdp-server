@@ -1,5 +1,6 @@
 #!/bin/bash
-# Desktop-launch wrapper for the strictly-confined GUI (command-chain).
+# Desktop-launch wrapper for the strictly-confined apps (command-chain): the GUI and, since the server
+# needs the same Wayland socket and PipeWire paths, the server too.
 #
 # The snapd `wayland` plug only grants AppArmor access to the HOST socket
 # (/run/user/<uid>/wayland-N); it does NOT place a socket in the per-snap
@@ -21,12 +22,19 @@ if [ -n "$XDG_RUNTIME_DIR" ] && [ -z "$DISABLE_WAYLAND" ]; then
     fi
 fi
 
-# 2) XKB keymap data for libxkbcommon (winit keyboard init). Requires the
+# 2) PipeWire: libpipewire finds its socket under XDG_RUNTIME_DIR, which snap run points at the per-snap
+#    directory, where there's none. The host socket (/run/user/<uid>/pipewire-0) is reachable once the
+#    `pipewire` interface is connected, so point libpipewire at the host runtime directory.
+if [ -n "$XDG_RUNTIME_DIR" ] && [ -z "${PIPEWIRE_RUNTIME_DIR:-}" ]; then
+    export PIPEWIRE_RUNTIME_DIR="${XDG_RUNTIME_DIR%/*}"
+fi
+
+# 3) XKB keymap data for libxkbcommon (winit keyboard init). Requires the
 #    xkb-data stage-package, which provides /usr/share/X11/xkb.
 export XKB_CONFIG_ROOT="$SNAP/usr/share/X11/xkb"
 export XLOCALEDIR="$SNAP/usr/share/X11/locale"
 
-# 3) Fonts: point fontconfig at the snap's staged config so text renders.
+# 4) Fonts: point fontconfig at the snap's staged config so text renders.
 export FONTCONFIG_PATH="$SNAP/etc/fonts"
 export FONTCONFIG_FILE="$SNAP/etc/fonts/fonts.conf"
 

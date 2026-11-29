@@ -11,8 +11,9 @@
 //! `docs/decisions/H264-CODEC-STRATEGY.md` and `docs/OPENH264-SETUP.md`.
 
 /// Attribution required by the Cisco OpenH264 binary license (condition 3),
-/// shown wherever the end user controls the H.264 codec.
-pub const OPENH264_ATTRIBUTION: &str = "OpenH264 Video Codec provided by Cisco Systems, Inc.";
+/// shown wherever the end user controls the H.264 codec. Owned by the engine,
+/// whose loader logs it when the binary is opened.
+pub use lamco_encoder_engine::OPENH264_ATTRIBUTION;
 
 /// Where the user obtains Cisco's OpenH264 binary (Cisco's own release list).
 pub const OPENH264_RELEASES_URL: &str = "https://github.com/cisco/openh264/releases";

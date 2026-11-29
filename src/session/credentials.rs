@@ -16,6 +16,9 @@ pub enum DeploymentContext {
     Native,
     /// Flatpak sandbox (restricted)
     Flatpak,
+    /// Snap under strict confinement: AppArmor denies the private Mutter
+    /// D-Bus API, so like Flatpak it goes through the portals
+    Snap,
     /// systemd user service
     SystemdUser {
         /// loginctl enable-linger active
@@ -32,6 +35,7 @@ impl std::fmt::Display for DeploymentContext {
         match self {
             Self::Native => write!(f, "Native Package"),
             Self::Flatpak => write!(f, "Flatpak"),
+            Self::Snap => write!(f, "Snap"),
             Self::SystemdUser { linger_enabled } => {
                 write!(f, "systemd User Service (linger: {linger_enabled})")
             }
@@ -115,6 +119,13 @@ pub fn detect_deployment_context() -> DeploymentContext {
     if Path::new("/.flatpak-info").exists() {
         info!("Detected Flatpak deployment");
         return DeploymentContext::Flatpak;
+    }
+
+    // snapd sets these for every app and service it runs, services included,
+    // so this comes before the systemd check.
+    if std::env::var_os("SNAP_NAME").is_some() && std::env::var_os("SNAP").is_some() {
+        info!("Detected Snap deployment");
+        return DeploymentContext::Snap;
     }
 
     // systemd sets INVOCATION_ID for all units
@@ -246,7 +257,7 @@ async fn detect_flatpak_credential_storage() -> (CredentialStorageMethod, Encryp
     }
 
     // Priority 2: Encrypted file in app data directory
-    // Location: ~/.var/app/org.lamco.RdpServer/data/lamco-rdp-server/
+    // Location: ~/.var/app/io.lamco.rdp-server/data/lamco-rdp-server/
     info!("Flatpak: Using encrypted file storage (Secret Portal unavailable)");
     (
         CredentialStorageMethod::EncryptedFile,
@@ -288,25 +299,29 @@ async fn detect_secret_service() -> Result<SecretServiceBackend> {
         .await
         .context("Failed to create D-Bus proxy")?;
 
-    let names = proxy
-        .list_names()
-        .await
-        .context("Failed to list D-Bus names")?;
+    // Ask for each name (NameHasOwner) instead of listing them all (ListNames), which the Snap's AppArmor
+    // profile refuses.
+    let has = |name: &'static str| {
+        let proxy = &proxy;
+        async move {
+            match zbus::names::BusName::try_from(name) {
+                Ok(bus_name) => proxy.name_has_owner(bus_name).await.unwrap_or(false),
+                Err(_) => false,
+            }
+        }
+    };
 
-    if !names
-        .iter()
-        .any(|n| n.as_str() == "org.freedesktop.secrets")
-    {
+    if !has("org.freedesktop.secrets").await {
         return Err(anyhow!("Secret Service not available on D-Bus"));
     }
 
-    if names.iter().any(|n| n.starts_with("org.gnome.keyring")) {
+    if has("org.gnome.keyring").await {
         debug!("Detected GNOME Keyring");
         Ok(SecretServiceBackend::GnomeKeyring)
-    } else if names.iter().any(|n| n.starts_with("org.kde.kwalletd")) {
+    } else if has("org.kde.kwalletd6").await || has("org.kde.kwalletd5").await {
         debug!("Detected KDE Wallet");
         Ok(SecretServiceBackend::KWallet)
-    } else if names.iter().any(|n| n.as_str().contains("keepassxc")) {
+    } else if has("org.keepassxc.KeePassXC.MainWindow").await {
         debug!("Detected KeePassXC");
         Ok(SecretServiceBackend::KeePassXC)
     } else {
@@ -332,6 +347,10 @@ async fn check_secret_service_unlocked() -> bool {
 async fn check_flatpak_secret_portal_available() -> bool {
     debug!("Checking for Flatpak Secret Portal...");
 
+    // The Secret portal is an interface of the portal frontend (org.freedesktop.portal.Desktop), not a
+    // bus name of its own, so look for the interface there: the frontend exports it only when a backend
+    // (gnome-keyring, KWallet's ksecretd, oo7) implements it. This used to look for a bus name
+    // org.freedesktop.portal.Secret, which never exists, so the portal was never used.
     let connection = match zbus::Connection::session().await {
         Ok(conn) => conn,
         Err(e) => {
@@ -339,25 +358,30 @@ async fn check_flatpak_secret_portal_available() -> bool {
             return false;
         }
     };
-
-    let proxy = match zbus::fdo::DBusProxy::new(&connection).await {
+    let proxy = match zbus::fdo::PropertiesProxy::new(
+        &connection,
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+    )
+    .await
+    {
         Ok(p) => p,
         Err(e) => {
-            debug!("Failed to create D-Bus proxy: {}", e);
+            debug!("Failed to create portal properties proxy: {}", e);
             return false;
         }
     };
-
-    match proxy.list_names().await {
-        Ok(names) => {
-            let available = names
-                .iter()
-                .any(|n| n.as_str() == "org.freedesktop.portal.Secret");
-            debug!("Flatpak Secret Portal available: {}", available);
-            available
+    let Ok(interface) = zbus::names::InterfaceName::try_from("org.freedesktop.portal.Secret")
+    else {
+        return false;
+    };
+    match proxy.get(interface, "version").await {
+        Ok(version) => {
+            debug!("Flatpak Secret Portal available (version {:?})", version);
+            true
         }
         Err(e) => {
-            debug!("Failed to list D-Bus names: {}", e);
+            debug!("Flatpak Secret Portal not available: {}", e);
             false
         }
     }
@@ -375,6 +399,7 @@ mod tests {
             deployment,
             DeploymentContext::Native
                 | DeploymentContext::Flatpak
+                | DeploymentContext::Snap
                 | DeploymentContext::SystemdUser { .. }
                 | DeploymentContext::SystemdSystem
                 | DeploymentContext::InitD

@@ -17,6 +17,12 @@ use anyhow::{Context, Result, anyhow};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
+/// How a spawned server ended: its exit code, or none when a signal ended it.
+#[derive(Debug, Clone, Copy)]
+pub struct ServerExit {
+    pub code: Option<i32>,
+}
+
 /// Server process handle for lifecycle management
 pub struct ServerProcess {
     child: Child,
@@ -164,6 +170,20 @@ impl ServerProcess {
         &self.address
     }
 
+    /// How the child ended, once it has, reaping it; `None` while it runs.
+    ///
+    /// `is_running` can't see this: an exited child stays a zombie, and
+    /// `kill(pid, 0)` succeeds on a zombie until someone waits for it.
+    pub fn exited(&mut self) -> Option<ServerExit> {
+        match self.child.try_wait() {
+            Ok(Some(status)) => Some(ServerExit {
+                code: status.code(),
+            }),
+            Ok(None) => None,
+            Err(_) => (!self.is_running()).then_some(ServerExit { code: None }),
+        }
+    }
+
     pub fn is_running(&self) -> bool {
         // Check via kill(pid, 0) which is a true read-only probe:
         // returns Ok if the process exists, ESRCH if it doesn't.
@@ -247,7 +267,7 @@ impl ServerProcess {
         {
             debug!("Failed to remove temp config: {}", e);
         }
-        remove_pid_file();
+        crate::runtime::pidfile::remove_if_pid(&pid_file_path(), self.pid);
     }
 }
 
@@ -280,16 +300,6 @@ fn write_pid_file(pid: u32) {
         warn!("Failed to write PID file {:?}: {}", path, e);
     } else {
         debug!("PID file written: {:?} (PID: {})", path, pid);
-    }
-}
-
-/// Remove PID file on shutdown
-fn remove_pid_file() {
-    let path = pid_file_path();
-    if path.exists()
-        && let Err(e) = std::fs::remove_file(&path)
-    {
-        debug!("Failed to remove PID file: {}", e);
     }
 }
 
@@ -406,16 +416,12 @@ fn find_server_binary() -> Result<PathBuf> {
 /// Only effective in Flatpak — the portal only works for sandboxed apps.
 /// GNOME 43+ kills unregistered background processes, so this prevents
 /// the server from being terminated when the user closes the GUI.
-pub async fn register_background_portal() {
-    use ashpd::desktop::background::Background;
-
-    match Background::request()
-        .reason("RDP server needs to continue accepting connections")
-        .auto_start(false)
-        .dbus_activatable(false)
-        .send()
-        .await
-    {
+///
+/// `start_at_login` restates the start at login the user chose: the portal
+/// replaces its autostart entry on every request, so a request without it
+/// would remove one the user set.
+pub async fn register_background_portal(start_at_login: bool) {
+    match background_request(start_at_login).await {
         Ok(request) => match request.response() {
             Ok(response) => {
                 if response.run_in_background() {
@@ -434,6 +440,90 @@ pub async fn register_background_portal() {
             debug!("Background portal registration failed: {}", e);
             debug!("Server will rely on process orphaning (works on most DEs)");
         }
+    }
+}
+
+/// The Background portal request, with the command the portal's autostart entry runs.
+async fn background_request(
+    auto_start: bool,
+) -> ashpd::Result<ashpd::desktop::Request<ashpd::desktop::background::Background>> {
+    ashpd::desktop::background::Background::request()
+        .reason("RDP server needs to continue accepting connections")
+        .auto_start(auto_start)
+        .command(AUTOSTART_COMMAND)
+        .dbus_activatable(false)
+        .send()
+        .await
+}
+
+/// How the server starts at login: without a window, owning its D-Bus name, so the GUI finds it.
+const AUTOSTART_COMMAND: [&str; 2] = ["lamco-rdp-server", "--dbus-service"];
+
+/// The desktop file snapd's autostart looks for, named by the server app's `autostart:` key in
+/// snapcraft.yaml.
+const SNAP_AUTOSTART_FILE: &str = "lamco-rdp-server-autostart.desktop";
+
+/// Arranges for the server to start when the user logs in, or stops it doing so. Returns the state
+/// now in force, or why it couldn't be arranged.
+///
+/// Each package has its own way. The Flatpak asks the Background portal, which writes the autostart
+/// entry outside the sandbox. The Snap writes the desktop file snapd's autostart runs. A native
+/// install enables its systemd user unit, which the packages install.
+pub async fn set_start_at_login(enable: bool) -> Result<bool, String> {
+    if crate::config::is_flatpak() {
+        let request = background_request(enable)
+            .await
+            .map_err(|e| format!("The Background portal refused the request: {e}"))?;
+        let response = request
+            .response()
+            .map_err(|e| format!("The Background portal refused the request: {e}"))?;
+        if enable && !response.auto_start() {
+            return Err("The desktop didn't allow the server to start at login".to_string());
+        }
+        return Ok(response.auto_start());
+    }
+
+    if crate::config::is_snap() {
+        let data = std::env::var_os("SNAP_USER_DATA").ok_or_else(|| {
+            "SNAP_USER_DATA isn't set, so the Snap's autostart can't be found".to_string()
+        })?;
+        let dir = PathBuf::from(data).join(".config/autostart");
+        let file = dir.join(SNAP_AUTOSTART_FILE);
+        if enable {
+            std::fs::create_dir_all(&dir)
+                .and_then(|()| {
+                    std::fs::write(
+                        &file,
+                        format!(
+                            "[Desktop Entry]\nType=Application\nName=Lamco RDP Server\n\
+                             Comment=Starts the RDP server at login\nExec={}\nNoDisplay=true\n",
+                            AUTOSTART_COMMAND.join(" ")
+                        ),
+                    )
+                })
+                .map_err(|e| format!("Couldn't write {}: {e}", file.display()))?;
+        } else if let Err(e) = std::fs::remove_file(&file)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("Couldn't remove {}: {e}", file.display()));
+        }
+        return Ok(enable);
+    }
+
+    let verb = if enable { "enable" } else { "disable" };
+    let output = tokio::process::Command::new("systemctl")
+        .args(["--user", verb, "lamco-rdp-server.service"])
+        .output()
+        .await
+        .map_err(|e| format!("Couldn't run systemctl: {e}"))?;
+    if output.status.success() {
+        Ok(enable)
+    } else {
+        Err(format!(
+            "systemctl --user {verb} lamco-rdp-server.service failed: {}. The user unit comes with \
+             the distribution packages; an install without it can't start at login this way.",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
     }
 }
 

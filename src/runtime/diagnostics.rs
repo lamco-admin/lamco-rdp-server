@@ -143,6 +143,33 @@ pub fn detect_compositor() -> Option<String> {
     None
 }
 
+/// The portal backends, most specific first: COSMIC and the wlroots desktops also run the GTK
+/// backend beside their own.
+const PORTAL_BACKENDS: [(&str, &str); 6] = [
+    ("xdg-desktop-portal-cosmic", "COSMIC"),
+    ("xdg-desktop-portal-gnome", "GNOME"),
+    ("xdg-desktop-portal-kde", "KDE"),
+    ("xdg-desktop-portal-hyprland", "Hyprland"),
+    ("xdg-desktop-portal-wlr", "wlroots"),
+    ("xdg-desktop-portal-gtk", "GTK"),
+];
+
+/// Which portal backend is running, from `ps -eo args` output. The command line is read, not
+/// the process name: The kernel cuts a process name to 15 characters, and every backend's
+/// starts with the same 19, so matching names found none of them and the answer came from
+/// which files were installed ("GNOME" on COSMIC, where GNOME's backend is installed too).
+fn backend_among_processes(ps_args: &str) -> Option<&'static str> {
+    let running: Vec<&str> = ps_args
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(|exe| exe.rsplit('/').next().unwrap_or(exe))
+        .collect();
+    PORTAL_BACKENDS
+        .iter()
+        .find(|(name, _)| running.contains(name))
+        .map(|(_, label)| *label)
+}
+
 /// Detect Portal backend by checking which portal process is running.
 ///
 /// Multiple backends can be installed simultaneously (e.g., both
@@ -151,25 +178,12 @@ pub fn detect_compositor() -> Option<String> {
 /// Falls back to file existence if no process is found.
 pub fn detect_portal_backend() -> Option<String> {
     // Check running processes first — this is the authoritative signal
-    let process_names = [
-        ("xdg-desktop-portal-gnome", "GNOME"),
-        ("xdg-desktop-portal-kde", "KDE"),
-        ("xdg-desktop-portal-wlr", "wlroots"),
-        ("xdg-desktop-portal-hyprland", "Hyprland"),
-        ("xdg-desktop-portal-cosmic", "COSMIC"),
-        ("xdg-desktop-portal-gtk", "GTK"),
-    ];
-
     if let Ok(output) = std::process::Command::new("ps")
-        .args(["-eo", "comm"])
+        .args(["-eo", "args"])
         .output()
+        && let Some(label) = backend_among_processes(&String::from_utf8_lossy(&output.stdout))
     {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        for (proc_name, label) in &process_names {
-            if stdout.lines().any(|line| line.trim() == *proc_name) {
-                return Some(label.to_string());
-            }
-        }
+        return Some(label.to_string());
     }
 
     // Fallback: check installed binaries (less reliable — multiple may exist)
@@ -260,6 +274,19 @@ pub fn log_startup_diagnostics() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_running_portal_backend_is_named_from_its_command_line() {
+        let cosmic = "/usr/libexec/xdg-desktop-portal\n/usr/libexec/xdg-desktop-portal-gtk\n\
+                      /usr/libexec/xdg-desktop-portal-cosmic\ncosmic-comp\n";
+        assert_eq!(backend_among_processes(cosmic), Some("COSMIC"));
+        let kde = "/usr/lib/x86_64-linux-gnu/libexec/xdg-desktop-portal-kde --replace\n";
+        assert_eq!(backend_among_processes(kde), Some("KDE"));
+        assert_eq!(
+            backend_among_processes("/usr/libexec/xdg-desktop-portal\nbash\n"),
+            None
+        );
+    }
 
     #[test]
     fn test_system_info_gather() {

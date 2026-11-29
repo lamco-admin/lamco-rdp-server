@@ -21,6 +21,11 @@ pub fn view_status_tab(state: &AppState) -> Element<'_, Message> {
         // Section header
         widgets::section_header("Status & Monitoring"),
         space().height(16.0),
+        // About this build
+        widgets::subsection_header("About This Build"),
+        space().height(8.0),
+        view_build_details(state),
+        space().height(20.0),
         // Server Status section
         widgets::subsection_header("Server Status"),
         space().height(8.0),
@@ -32,15 +37,21 @@ pub fn view_status_tab(state: &AppState) -> Element<'_, Message> {
         widgets::toggle_with_help(
             "Notify on Server Errors",
             state.config.notifications.on_error,
-            "Desktop notification when the server reports an error (Flatpak portal notifications)",
+            "Desktop notification when the server reports an error (Snap and Flatpak)",
             Message::NotificationsOnErrorToggled,
         ),
         space().height(8.0),
-        widgets::toggle_with_help(
+        widgets::not_used_toggle(
             "Notify on Certificate Expiry",
             state.config.notifications.on_cert_expiry,
-            "Desktop notification when the TLS certificate is nearing expiry",
-            Message::NotificationsOnCertExpiryToggled,
+            widgets::NOT_USED,
+        ),
+        space().height(8.0),
+        widgets::toggle_with_help(
+            "Notify on Client Connections",
+            state.config.notifications.on_connect,
+            "Desktop notification when a client connects to this desktop and when it leaves (Snap and Flatpak)",
+            Message::NotificationsOnConnectToggled,
         ),
         space().height(20.0),
     ]
@@ -235,6 +246,23 @@ fn view_live_performance(state: &AppState) -> Element<'_, Message> {
         col = col.push(space().height(4.0)).push(row3_el);
     }
 
+    // Fourth row: bandwidth estimate — only meaningful once adaptation has
+    // accepted at least one sample. Shows both figures so the smoothing is
+    // visibly doing its job instead of being invisible plumbing (the raw
+    // sample alone is noisy by design — see BandwidthEstimator).
+    if metrics.adaptation_enabled && metrics.bandwidth_kbps_filtered > 0 {
+        col = col.push(space().height(4.0)).push(
+            row![
+                text(format!(
+                    "Bandwidth: {} kbps (last sample: {})",
+                    metrics.bandwidth_kbps_filtered, metrics.bandwidth_kbps_raw
+                ))
+                .width(Length::FillPortion(1)),
+            ]
+            .spacing(16),
+        );
+    }
+
     col.into()
 }
 
@@ -243,6 +271,11 @@ fn view_server_status(state: &AppState) -> Element<'_, Message> {
         ServerStatus::Unknown => ("Unknown", theme::colors::TEXT_MUTED, false),
         ServerStatus::Stopped => ("Stopped", theme::colors::ERROR, false),
         ServerStatus::Starting => ("Starting...", theme::colors::WARNING, false),
+        ServerStatus::Running { .. } if state.login_disabled => (
+            "Running, sign-in disabled (restart to re-enable)",
+            theme::colors::ERROR,
+            true,
+        ),
         ServerStatus::Running { .. } => ("Running", theme::colors::SUCCESS, true),
         ServerStatus::Error(_) => ("Error", theme::colors::ERROR, false),
     };
@@ -424,6 +457,10 @@ fn view_capabilities_section(state: &AppState) -> Element<'_, Message> {
 
                 space().height(16.0),
 
+                view_capability_degradations_section(state),
+
+                space().height(16.0),
+
                 // Service Registry subsection
                 text(format!("Service Registry ({} Services)", caps.services.len())).size(14),
                 space().height(8.0),
@@ -480,6 +517,8 @@ fn view_capabilities_section(state: &AppState) -> Element<'_, Message> {
                     .on_press(Message::RefreshCapabilities)
                     .padding([8, 16])
                     .style(theme::primary_button_style),
+                space().height(16.0),
+                view_capability_degradations_section(state),
             ]
             .spacing(4)
             .padding(16),
@@ -487,6 +526,45 @@ fn view_capabilities_section(state: &AppState) -> Element<'_, Message> {
         .style(theme::section_container_style)
         .into()
     }
+}
+
+/// Live capability degradations, fetched from the running server over
+/// D-Bus. Distinct from the "Platform Quirks" list above: quirks come from
+/// a fresh, standalone detection pass against the server binary, while
+/// these reflect the actual running session's capability state right now.
+/// Renders nothing when there's nothing degraded or no server connected
+/// over D-Bus, so it doesn't add visual noise to the common case.
+fn view_capability_degradations_section(state: &AppState) -> Element<'_, Message> {
+    if state.capability_degradations.is_empty() {
+        return space().height(0.0).into();
+    }
+
+    let mut elements: Vec<Element<'_, Message>> = vec![Element::from(
+        text("Capability Degradations (live):").size(14),
+    )];
+    elements.extend(state.capability_degradations.iter().map(|d| {
+        Element::from(
+            text(format!(
+                "  • [{}] {}: {} — fallback: {}",
+                d.subsystem, d.feature, d.reason, d.fallback
+            ))
+            .size(12)
+            .style(|_theme: &iced::Theme| text::Style {
+                color: Some(theme::colors::WARNING),
+            }),
+        )
+    }));
+
+    container(column(elements).spacing(2).padding(12))
+        .style(|_theme| container::Style {
+            background: Some(iced::Background::Color(theme::colors::SURFACE_DARK)),
+            border: iced::Border {
+                radius: 4.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .into()
 }
 
 /// Helper for labeled values
@@ -679,4 +757,69 @@ fn view_log_viewer(state: &AppState) -> Element<'_, Message> {
     ]
     .spacing(4)
     .into()
+}
+
+/// The GUI's and the running server's builds in full.
+fn view_build_details(state: &AppState) -> Element<'_, Message> {
+    let gui = crate::build_info::BuildInfo::current();
+    let mut details = column![build_block("This GUI", &gui)].spacing(12);
+    details = match (&state.server_build, &state.server_build_note) {
+        (Some(server), _) => details.push(build_block("Running server", server)),
+        (None, Some(note)) => details.push(build_note(format!(
+            "Running server: Build not known, because {note}."
+        ))),
+        (None, None) => details.push(build_note("Running server: Not running.".to_string())),
+    };
+    details.into()
+}
+
+fn build_block<'a>(title: &'a str, build: &crate::build_info::BuildInfo) -> Element<'a, Message> {
+    let row_of = |label: &'static str, value: String| {
+        row![
+            text(label)
+                .size(12)
+                .width(Length::Fixed(110.0))
+                .style(|_theme| text::Style {
+                    color: Some(theme::colors::TEXT_MUTED),
+                }),
+            text(value).size(12),
+        ]
+        .spacing(8)
+    };
+    let mut block = column![
+        text(title).size(13),
+        row_of("Release", build.version.clone()),
+        row_of(
+            "Commit",
+            if build.dirty {
+                format!("{} (built with uncommitted changes)", build.commit)
+            } else {
+                build.commit.clone()
+            }
+        ),
+        row_of(
+            "From release",
+            match build.commits_past_release() {
+                Some((tag, 0)) => format!("{tag} exactly"),
+                Some((tag, n)) => format!("{n} commit(s) after {tag}"),
+                None => "Not known".to_string(),
+            }
+        ),
+        row_of("Built", build.built.clone()),
+        row_of("Installed as", build.package.clone()),
+    ]
+    .spacing(2);
+    if let Some(edition) = &build.edition {
+        block = block.push(row_of("Edition", edition.clone()));
+    }
+    block.into()
+}
+
+fn build_note<'a>(note: String) -> Element<'a, Message> {
+    text(note)
+        .size(12)
+        .style(|_theme| text::Style {
+            color: Some(theme::colors::TEXT_MUTED),
+        })
+        .into()
 }

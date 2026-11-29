@@ -117,10 +117,6 @@ impl HealthSensor for PipeWireSensor {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::float_cmp,
-    reason = "tests assert exact float values converted from integer sensor counters"
-)]
 mod tests {
     use super::*;
 

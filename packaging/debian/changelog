@@ -1,3 +1,25 @@
+lamco-rdp-server (1.4.6-1) unstable; urgency=medium
+
+  * New upstream release 1.4.6
+  * License: this version's Change Date is 2029-12-01, and debian/copyright
+    carries the current license text (it had the text from before the
+    2026-06-10 revision)
+  * Clients sign in by default (security.auth_method = "pam"); set
+    auth_method = "none" to serve without a sign-in
+  * The server listens while it waits for the desktop's permission, tells
+    the client what it waits for, reopens a lost desktop session with the
+    client still connected, and keeps remote access through a GNOME lock
+  * Hardware H.264 encoding (VA-API, NVENC, Vulkan Video) on by default,
+    with a picture every client decodes; adaptive bitrate on by default
+  * Clients that can't decode H.264 get RemoteFX Progressive instead of raw
+    pixels; the client's sound catches up with the picture
+  * The graphics move to the UDP side channel (MS-RDPEMT) when the client
+    offers it, and the log says when they do
+  * COSMIC through its RemoteDesktop portal; mouse wheel direction
+    corrected; a one-monitor client on several outputs sees the primary one
+
+ -- Greg Lamberson <greg@lamco.io>  Sun, 29 Nov 2026 00:00:00 -0600
+
 lamco-rdp-server (1.4.5-1) unstable; urgency=medium
 
   * New upstream release 1.4.5

@@ -134,11 +134,19 @@ pub struct EgfxSnapshot {
     pub avc420_enabled: bool,
     /// Whether AVC444 (H.264 4:4:4) is negotiated
     pub avc444_enabled: bool,
-    /// Current frame acknowledgement queue depth
+    /// Unprocessed bytes the client reports buffered, from the latest
+    /// FrameAcknowledge (MS-RDPEGFX 2.2.2.13). 0 means the client does not
+    /// report it; FreeRDP always sends 0.
     pub queue_depth: u32,
     /// Total frame acknowledgements received
     pub frame_acks: u64,
-    /// Most recent client decode+render time (microseconds, from QoE)
+    /// Average time from sending a frame to the client acknowledging it, in
+    /// milliseconds: network both ways plus the client's decode, the latency a
+    /// user sees. 0 until the first acknowledgement.
+    #[serde(default)]
+    pub frame_ack_rtt_ms: f32,
+    /// Most recent client decode+render time in microseconds, converted from
+    /// the QoE report's milliseconds (MS-RDPEGFX 2.2.2.21)
     pub client_decode_render_us: Option<u64>,
 }
 
@@ -165,6 +173,17 @@ pub struct EncoderSnapshot {
     pub frames_skipped: u64,
     /// GPU utilization (0-100), if available
     pub gpu_utilization: Option<f32>,
+    /// Current adapted QP, if encoding adaptation has produced one yet.
+    pub current_qp: Option<u32>,
+    /// Whether closed-loop encoding adaptation (QP + bitrate) is enabled.
+    pub adaptive_enabled: bool,
+    /// Latest raw NetworkAutoDetect bandwidth sample (kbps), before
+    /// `BandwidthEstimator` filtering. `None` until a measurement arrives.
+    pub bandwidth_kbps_raw: Option<u32>,
+    /// Current `BandwidthEstimator`-filtered bandwidth ceiling (kbps) —
+    /// what `encoding_adaptation` actually bounds the bitrate to. `None`
+    /// until at least one sample has been accepted.
+    pub bandwidth_kbps_filtered: Option<u32>,
 }
 
 impl Default for EncoderSnapshot {
@@ -180,6 +199,10 @@ impl Default for EncoderSnapshot {
             keyframes_encoded: 0,
             frames_skipped: 0,
             gpu_utilization: None,
+            current_qp: None,
+            adaptive_enabled: false,
+            bandwidth_kbps_raw: None,
+            bandwidth_kbps_filtered: None,
         }
     }
 }

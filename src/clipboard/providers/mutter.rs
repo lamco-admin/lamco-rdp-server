@@ -16,7 +16,7 @@ use tracing::{debug, info, warn};
 use crate::{
     clipboard::{
         error::{ClipboardError, Result},
-        provider::{ClipboardProvider, ClipboardProviderEvent},
+        provider::{ClipboardProvider, ClipboardProviderEvent, OwnerChangeOrigin},
     },
     mutter::clipboard::MutterClipboard,
 };
@@ -133,6 +133,12 @@ impl MutterClipboardProvider {
                         }
                     }
                 };
+                // Whether the last owner seen on this subscription was a local
+                // app with content. Only then is an empty owner change a clear:
+                // Mutter also re-announces "no owner" right after a (re)attach,
+                // and forwarding that as a clear cancels the clipboard the
+                // connecting client has just offered.
+                let mut foreign_owner_with_content = false;
                 loop {
                     tokio::select! {
                         // Session re-established — drop the (now-dead) stream and
@@ -153,13 +159,46 @@ impl MutterClipboardProvider {
                                 }
                                 continue 'outer;
                             };
-                            let mime_types = parse_selection_owner_changed(&msg);
-                            if !mime_types.is_empty() {
-                                debug!("Mutter SelectionOwnerChanged: {} types", mime_types.len());
+                            let OwnerChange { mime_types, session_is_owner } =
+                                parse_selection_owner_changed(&msg);
+                            // Mutter re-emits the current owner on every change and on
+                            // session (re)attach, including when that owner is our own
+                            // SetSelection source. It flags that with session-is-owner,
+                            // using the same is_own_source() check that makes
+                            // SelectionRead refuse with "Tried to read own selection".
+                            // Forwarding it announced the client's own clipboard back to
+                            // the client as VM content; every paste then failed and
+                            // xfreerdp3 retried the CF_UNICODETEXT request indefinitely.
+                            if session_is_owner {
+                                foreign_owner_with_content = false;
+                                debug!(
+                                    "Mutter SelectionOwnerChanged: {} types, session is owner \
+                                     (own SetSelection echo), not forwarding",
+                                    mime_types.len()
+                                );
+                            } else if mime_types.is_empty() && !foreign_owner_with_content {
+                                debug!(
+                                    "Mutter SelectionOwnerChanged: no owner, nothing was \
+                                     offered locally, not forwarding"
+                                );
+                            } else {
+                                // A local app's selection going empty is a clear.
+                                // Forwarded, the remote gets an empty Format List
+                                // and drops what it was still offering (a password
+                                // the local user just cleared, say). Mutter-only:
+                                // on COSMIC an empty selection is routine and on
+                                // KDE it is Klipper's takeover clear, both handled
+                                // in SyncManager.
+                                foreign_owner_with_content = !mime_types.is_empty();
+                                if mime_types.is_empty() {
+                                    debug!("Mutter SelectionOwnerChanged: selection cleared");
+                                } else {
+                                    debug!("Mutter SelectionOwnerChanged: {} types", mime_types.len());
+                                }
                                 if event_tx
                                     .send(ClipboardProviderEvent::SelectionChanged {
                                         mime_types,
-                                        force: true,
+                                        origin: OwnerChangeOrigin::ConfirmedForeign,
                                     })
                                     .is_err()
                                 {
@@ -258,41 +297,62 @@ impl MutterClipboardProvider {
     }
 }
 
-/// Parse MIME types from a Mutter SelectionOwnerChanged D-Bus message.
+/// Payload of a Mutter SelectionOwnerChanged signal.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct OwnerChange {
+    mime_types: Vec<String>,
+    session_is_owner: bool,
+}
+
+/// Parse a Mutter SelectionOwnerChanged D-Bus message.
 ///
-/// The signal body contains options dict with "mime-types" key.
-/// Mutter wraps the string array in a tuple: the GVariant format is `(^as)`,
-/// so the value is a Structure containing an Array of strings.
-fn parse_selection_owner_changed(msg: &zbus::Message) -> Vec<String> {
+/// The signal body is an `a{sv}` options dict with "mime-types" and
+/// "session-is-owner" (org.gnome.Mutter.RemoteDesktop.xml). Mutter wraps the
+/// string array in a tuple: the GVariant format is `(^as)`, so the value is a
+/// Structure containing an Array of strings.
+fn parse_selection_owner_changed(msg: &zbus::Message) -> OwnerChange {
     match msg
         .body()
-        .deserialize::<std::collections::HashMap<String, zbus::zvariant::OwnedValue>>()
+        .deserialize::<std::collections::HashMap<String, zbus::OwnedVariant>>()
     {
-        Ok(options) => {
-            if let Some(value) = options.get("mime-types") {
-                return extract_string_array(value);
-            }
-            Vec::new()
-        }
+        Ok(options) => owner_change_from_options(&options),
         Err(e) => {
             debug!("Failed to parse SelectionOwnerChanged body: {e}");
-            Vec::new()
+            OwnerChange::default()
         }
     }
 }
 
-/// Extract a string array from a zvariant Value.
+fn owner_change_from_options(
+    options: &std::collections::HashMap<String, zbus::OwnedVariant>,
+) -> OwnerChange {
+    let mime_types = options
+        .get("mime-types")
+        .map(|v| extract_string_array(v))
+        .unwrap_or_default();
+    // Absent (older Mutter, or a NULL owner) means not ours.
+    let session_is_owner = options
+        .get("session-is-owner")
+        .and_then(|v| bool::try_from(v).ok())
+        .unwrap_or(false);
+    OwnerChange {
+        mime_types,
+        session_is_owner,
+    }
+}
+
+/// Extract a string array from a zvariant Variant.
 ///
 /// Handles both bare arrays (`as`) and Mutter's tuple-wrapped format (`(as)`).
-fn extract_string_array(value: &zbus::zvariant::Value<'_>) -> Vec<String> {
-    use zbus::zvariant::Value;
+fn extract_string_array(value: &zbus::Variant<'_>) -> Vec<String> {
+    use zbus::Variant;
 
     // Try bare array first (as)
-    if let Value::Array(arr) = value {
+    if let Variant::Array(arr) = value {
         let types: Vec<String> = arr
             .iter()
             .filter_map(|item| {
-                if let Value::Str(s) = item {
+                if let Variant::Str(s) = item {
                     Some(s.to_string())
                 } else {
                     None
@@ -305,7 +365,7 @@ fn extract_string_array(value: &zbus::zvariant::Value<'_>) -> Vec<String> {
     }
 
     // Mutter sends (^as) — a tuple wrapping the string array
-    if let Value::Structure(s) = value {
+    if let Variant::Structure(s) = value {
         for field in s.fields() {
             let types = extract_string_array(field);
             if !types.is_empty() {
@@ -455,5 +515,53 @@ mod tests {
     fn test_provider_compiles() {
         fn assert_provider<T: ClipboardProvider>() {}
         assert_provider::<MutterClipboardProvider>();
+    }
+
+    use std::collections::HashMap;
+
+    use zbus::{OwnedVariant, Structure, Variant};
+
+    // Mutter encodes mime-types as `(^as)`: a one-field tuple around the array.
+    fn mutter_options(
+        mime: &[&str],
+        session_is_owner: Option<bool>,
+    ) -> HashMap<String, OwnedVariant> {
+        let arr: Vec<String> = mime.iter().map(|s| (*s).to_owned()).collect();
+        let tuple = Structure::from((arr,));
+        let mut opts = HashMap::new();
+        opts.insert(
+            "mime-types".to_owned(),
+            OwnedVariant::try_from(Variant::from(tuple)).unwrap(),
+        );
+        if let Some(b) = session_is_owner {
+            opts.insert("session-is-owner".to_owned(), OwnedVariant::from(b));
+        }
+        opts
+    }
+
+    #[test]
+    fn own_setselection_echo_is_flagged() {
+        let change = owner_change_from_options(&mutter_options(
+            &["text/plain;charset=utf-8", "text/plain"],
+            Some(true),
+        ));
+        assert!(change.session_is_owner);
+        assert_eq!(
+            change.mime_types,
+            ["text/plain;charset=utf-8", "text/plain"]
+        );
+    }
+
+    #[test]
+    fn local_copy_is_not_flagged() {
+        let change = owner_change_from_options(&mutter_options(&["text/plain"], Some(false)));
+        assert!(!change.session_is_owner);
+        assert_eq!(change.mime_types, ["text/plain"]);
+    }
+
+    #[test]
+    fn missing_session_is_owner_defaults_to_not_ours() {
+        let change = owner_change_from_options(&mutter_options(&["text/plain"], None));
+        assert!(!change.session_is_owner);
     }
 }

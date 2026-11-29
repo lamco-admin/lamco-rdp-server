@@ -97,10 +97,6 @@ impl HealthSensor for EgfxSensor {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::float_cmp,
-    reason = "tests assert exact float values converted from integer sensor counters"
-)]
 mod tests {
     use super::*;
 

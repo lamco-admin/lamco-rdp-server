@@ -5,8 +5,7 @@
 //! and clipboard access.
 
 use anyhow::{Context, Result};
-use ashpd::desktop::screencast::{CursorMode as AshpdCursorMode, SourceType as AshpdSourceType};
-use tracing::{debug, warn};
+use tracing::{debug, info};
 use zbus::Connection;
 
 /// Cursor rendering mode
@@ -20,16 +19,6 @@ pub enum CursorMode {
     Metadata,
 }
 
-impl From<AshpdCursorMode> for CursorMode {
-    fn from(mode: AshpdCursorMode) -> Self {
-        match mode {
-            AshpdCursorMode::Hidden => Self::Hidden,
-            AshpdCursorMode::Embedded => Self::Embedded,
-            AshpdCursorMode::Metadata => Self::Metadata,
-        }
-    }
-}
-
 /// Source type for screen capture
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceType {
@@ -39,16 +28,6 @@ pub enum SourceType {
     Window,
     /// Capture virtual screen (for multi-monitor)
     Virtual,
-}
-
-impl From<AshpdSourceType> for SourceType {
-    fn from(source: AshpdSourceType) -> Self {
-        match source {
-            AshpdSourceType::Monitor => Self::Monitor,
-            AshpdSourceType::Window => Self::Window,
-            AshpdSourceType::Virtual => Self::Virtual,
-        }
-    }
 }
 
 /// Portal capability information
@@ -153,7 +132,9 @@ impl PortalCapabilities {
                 }
             }
             Err(e) => {
-                warn!("ScreenCast portal not available: {}", e);
+                // A probe result, not a fault: wlroots desktops run without these portals and
+                // capture directly. A session that needs the portal reports its own failure.
+                info!("ScreenCast portal not available: {}", e);
                 self.supports_screencast = false;
             }
         }
@@ -172,7 +153,7 @@ impl PortalCapabilities {
                 debug!("RemoteDesktop portal version: {}", version);
             }
             Err(e) => {
-                warn!("RemoteDesktop portal not available: {}", e);
+                info!("RemoteDesktop portal not available: {}", e);
                 self.supports_remote_desktop = false;
             }
         }
@@ -311,14 +292,14 @@ async fn query_portal_property<T>(
     property: &str,
 ) -> Result<T>
 where
-    T: TryFrom<zbus::zvariant::OwnedValue>,
+    T: TryFrom<zbus::OwnedVariant>,
     T::Error: std::error::Error + Send + Sync + 'static,
 {
     use zbus::names::InterfaceName;
 
     let proxy = zbus::fdo::PropertiesProxy::builder(connection)
-        .destination("org.freedesktop.portal.Desktop")?
-        .path("/org/freedesktop/portal/desktop")?
+        .destination("org.freedesktop.portal.Desktop")
+        .path("/org/freedesktop/portal/desktop")
         .build()
         .await?;
 

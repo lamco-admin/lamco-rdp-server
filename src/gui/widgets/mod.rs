@@ -368,42 +368,26 @@ pub fn horizontal_spacing(width: f32) -> iced::widget::Space {
     space().width(width)
 }
 
-/// Creates a labeled row with a "pending implementation" indicator.
-/// The widget is shown but with muted styling and a note that it needs wiring.
-/// Use for config options that exist in the GUI but aren't yet connected to the server.
-pub fn labeled_row_pending<'a>(
+/// Creates a labeled row with custom pending message.
+/// The note on a setting this version of the server accepts and keeps but doesn't act on.
+pub const NOT_USED: &str = "Not used by this version of the server. Its value is kept in the file.";
+
+/// A setting the server doesn't read yet, shown with its saved value but inert, and labelled so.
+/// Nothing is lost: the value stays in the file. `note` is [`NOT_USED`] or says more.
+pub fn not_used_row<'a>(
     label: &'a str,
     label_width: f32,
     widget: Element<'a, Message>,
+    note: &'a str,
 ) -> Element<'a, Message> {
-    column![
-        row![
-            text(label)
-                .width(Length::Fixed(label_width))
-                .style(|_theme| text::Style {
-                    color: Some(theme::colors::TEXT_MUTED),
-                }),
-            container(widget).style(|_theme| container::Style {
-                // Slightly transparent to indicate disabled state
-                ..Default::default()
-            }),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-        row![
-            space().width(label_width),
-            text("⚠ Not yet wired to server")
-                .size(11)
-                .style(|_theme| text::Style {
-                    color: Some(theme::colors::WARNING.scale_alpha(0.7)),
-                }),
-        ],
-    ]
-    .spacing(2)
-    .into()
+    labeled_row_pending_with_note(label, label_width, widget.map(|_| Message::Noop), note)
 }
 
-/// Creates a labeled row with custom pending message.
+/// A switch the server doesn't read yet; see [`not_used_row`].
+pub fn not_used_toggle<'a>(label: &'a str, value: bool, note: &'a str) -> Element<'a, Message> {
+    toggle_pending_with_note(label, value, |_| Message::Noop, note)
+}
+
 pub fn labeled_row_pending_with_note<'a>(
     label: &'a str,
     label_width: f32,

@@ -210,9 +210,13 @@ impl DetectedSystemClipboardManager {
             }
         };
 
-        match proxy.list_names().await {
-            Ok(names) => {
-                let found = names.iter().any(|name| name.as_str() == service_name);
+        // NameHasOwner, not ListNames: the Snap's AppArmor profile allows only the former.
+        let Ok(bus_name) = zbus::names::BusName::try_from(service_name) else {
+            debug!("    {} isn't a valid bus name", service_name);
+            return false;
+        };
+        match proxy.name_has_owner(bus_name).await {
+            Ok(found) => {
                 if found {
                     debug!("    Service {} found", service_name);
                 } else {
@@ -221,7 +225,7 @@ impl DetectedSystemClipboardManager {
                 found
             }
             Err(e) => {
-                debug!("    Failed to list D-Bus names: {}", e);
+                debug!("    Failed to ask D-Bus for {}: {}", service_name, e);
                 false
             }
         }
@@ -300,20 +304,27 @@ impl DetectedSystemClipboardManager {
     async fn query_plasma_version(connection: &Connection) -> Option<String> {
         debug!("    Querying Plasma version...");
 
-        // Try plasmashell version via D-Bus properties
-        let result = connection
-            .call_method(
+        // Try plasmashell version via D-Bus properties. Bounded like the responsiveness check:
+        // plasmashell can be busy for seconds right after login, and unbounded this call once
+        // held the server's start for 8 s.
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            connection.call_method(
                 Some("org.kde.plasmashell"),
                 "/MainApplication",
                 Some("org.freedesktop.DBus.Properties"),
                 "Get",
                 &("org.qtproject.Qt.QCoreApplication", "applicationVersion"),
-            )
-            .await;
+            ),
+        )
+        .await;
+        if result.is_err() {
+            debug!("    Plasma version query timed out");
+        }
 
-        if let Ok(msg) = result {
+        if let Ok(Ok(msg)) = result {
             // Parse the variant response - D-Bus returns a Variant containing the string
-            if let Ok(variant) = msg.body().deserialize::<zbus::zvariant::OwnedValue>() {
+            if let Ok(variant) = msg.body().deserialize::<zbus::OwnedVariant>() {
                 // Try to extract string from the variant
                 match String::try_from(variant) {
                     Ok(version) => {

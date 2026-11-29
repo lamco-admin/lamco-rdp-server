@@ -1,10 +1,10 @@
 app-id: io.lamco.rdp-server
 runtime: org.freedesktop.Platform
-runtime-version: '25.08'
+runtime-version: '26.08'
 sdk: org.freedesktop.Sdk
 sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable
-  - org.freedesktop.Sdk.Extension.llvm20
+  - org.freedesktop.Sdk.Extension.llvm22
 
 command: lamco-rdp-server-gui
 
@@ -20,6 +20,10 @@ finish-args:
   # the session bus so the GUI can reconnect to it. Without the grant the sandbox
   # D-Bus proxy refuses the name (found 2026-09-02, present since 1.4.4).
   - --own-name=io.lamco.RdpServer
+  # GNOME closes the remote desktop while the screen is locked. logind tells the server the
+  # screen is locked (Session.LockedHint) and unlocks it for a client that signs in
+  # (Session.Unlock); only the user's own session, as loginctl unlock-session does.
+  - --system-talk-name=org.freedesktop.login1
 
 modules:
   - name: libfuse3
@@ -31,19 +35,39 @@ modules:
       - -Dudevrulesdir=/app/lib/udev/rules.d
     sources:
       - type: archive
-        url: https://github.com/libfuse/libfuse/releases/download/fuse-3.16.2/fuse-3.16.2.tar.gz
-        sha256: f797055d9296b275e981f5f62d4e32e089614fc253d1ef2985851025b8a0ce87
+        url: https://github.com/libfuse/libfuse/releases/download/fuse-3.18.3/fuse-3.18.3.tar.gz
+        sha256: bcd19582c5e30f7fe45dd86a5540e998590aa01903afc7ebcbeea6c8ac5421ee
+
+  # vainfo, which the server's start-up probe and the GUI's hardware page run to find the GPU's
+  # H.264 encoder. The runtime doesn't carry it and nothing can be installed into the sandbox, so
+  # without it a start reported no hardware encoder on a GPU that then encoded. Only vainfo is
+  # built; the rest of libva-utils is samples.
+  - name: vainfo
+    buildsystem: simple
+    build-commands:
+      - ./configure --prefix=/app --enable-drm --disable-x11 --disable-wayland --disable-tests
+      - make -C common
+      - make -C vainfo
+      - install -Dm755 vainfo/vainfo /app/bin/vainfo
+      - install -Dm644 COPYING /app/share/licenses/io.lamco.rdp-server/libva-utils-COPYING
+    sources:
+      - type: archive
+        url: https://github.com/intel/libva-utils/releases/download/2.24.0/libva-utils-2.24.0.tar.bz2
+        sha256: 7f066b33f369bdfb5d8f7644d623b4263acc230a438ee380473450d687e3faa8
 
   - name: lamco-rdp-server
     buildsystem: simple
     build-options:
-      append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/llvm20/bin
+      append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/llvm22/bin
       env:
         CARGO_HOME: /run/build/lamco-rdp-server/cargo
         RUST_BACKTRACE: '1'
-        LIBCLANG_PATH: /usr/lib/sdk/llvm20/lib
+        LIBCLANG_PATH: /usr/lib/sdk/llvm22/lib
+        # This Flatpak is a Community Edition (COMMUNITY-EDITION.md); the build records it, and
+        # the server shows the notice once it finds the metainfo's io.lamco.edition marker.
+        LAMCO_EDITION: community
     build-commands:
-      - cargo --offline build --release --no-default-features --features "h264,vaapi,opus-libopus,libei,gui"
+      - cargo --offline build --release --no-default-features --features "h264,vaapi,nvenc,vulkan-video,opus-libopus,libei,gui,wayland,wl-clipboard,portal-generic,metrics-server"
       - install -Dm755 target/release/lamco-rdp-server /app/bin/lamco-rdp-server
       - install -Dm755 target/release/lamco-rdp-server-gui /app/bin/lamco-rdp-server-gui
       - install -Dm644 licenses/OpenH264-BINARY_LICENSE.txt /app/share/licenses/io.lamco.rdp-server/OpenH264-BINARY_LICENSE.txt
@@ -58,5 +82,5 @@ modules:
 
     sources:
       - type: archive
-        url: https://github.com/lamco-admin/lamco-rdp-server/releases/download/v1.4.5/lamco-rdp-server-1.4.5.tar.xz
-        sha256: bf8e481a655b0d69ad770949a31e840b0069166aa87a8f14d38221ef897aa8bd
+        url: https://github.com/lamco-admin/lamco-rdp-server/releases/download/v1.4.6/lamco-rdp-server-1.4.6.tar.xz
+        sha256: 67ef5a65b296f6dfe24feef60925f39f41502f100e1bbe796be053668b341b42

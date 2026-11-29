@@ -75,12 +75,6 @@ pub const UNLIMITED_FRAME_SLOTS: u32 = u32::MAX;
 const RTT_AVG_WINDOW: Duration = Duration::from_millis(500);
 
 /// Encode/ack rate is computed over this window.
-#[expect(
-    clippy::duration_suboptimal_units,
-    reason = "ms is the natural unit for every other timing constant in this module \
-              (RTT_AVG_WINDOW=500ms, avg_rtt initial=50ms, RTT samples in ms); keeping \
-              this in ms preserves a single mental model for flow-control timing."
-)]
 const RATE_WINDOW: Duration = Duration::from_millis(1000);
 
 /// Bound the frame history. At 60fps with 1s RTT we'd track ~60 frames; double
@@ -92,6 +86,14 @@ const MAX_FRAME_HISTORY: usize = 240;
 /// which prevents throttling for a long time. 2 seconds covers all realistic
 /// LAN/WAN cases while bounding the worst-case threshold growth.
 const RTT_CLAMP: Duration = Duration::from_secs(2);
+
+/// How many acknowledgments of frames not yet recorded are remembered. The display loop records a
+/// frame once its send returns, and a client on a LAN can acknowledge it before then (8.5 ms after
+/// the send, with the record made 16 ms after, on a busy 4-vCPU VM on 2026-11-28). Such an ack
+/// found no record and was dropped; the record that followed then counted as unacknowledged for
+/// good, and once it held throttling on, the picture stood still until `check_ack_timeout`. A few
+/// frames' worth is plenty: The record follows its ack within one display loop iteration.
+const EARLY_ACKS_KEPT: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThrottlingState {
@@ -178,6 +180,9 @@ pub struct FlowController {
     /// uses this pure-network RTT instead of a stale FrameAck average. See
     /// `effective_rtt`.
     autodetect_rtt: Option<Arc<AtomicU32>>,
+
+    /// Frame ids the client acknowledged before the frame was recorded (see `EARLY_ACKS_KEPT`).
+    early_acks: VecDeque<u32>,
 }
 
 impl FlowController {
@@ -195,6 +200,7 @@ impl FlowController {
             stats_throttle_entries: 0,
             stats_throttle_exits: 0,
             autodetect_rtt: None,
+            early_acks: VecDeque::with_capacity(EARLY_ACKS_KEPT),
         }
     }
 
@@ -209,10 +215,23 @@ impl FlowController {
     /// machine; may transition Inactive → Active if unacked exceeds threshold.
     pub fn unack_frame(&mut self, frame_id: u32, n_subframes: u32) {
         let now = Instant::now();
+        // Already acknowledged: The round trip isn't known, so it gives no RTT sample.
+        let acked_at = self
+            .early_acks
+            .iter()
+            .position(|&id| id == frame_id)
+            .and_then(|i| self.early_acks.remove(i))
+            .map(|_| {
+                debug!(
+                    frame_id,
+                    "EGFX flow controller: recorded a frame the client had already acknowledged"
+                );
+                now
+            });
         self.frames.push_back(FrameRecord {
             frame_id,
             encoded_at: now,
-            acked_at: None,
+            acked_at,
             n_subframes,
         });
         while self.frames.len() > MAX_FRAME_HISTORY {
@@ -267,6 +286,13 @@ impl FlowController {
         if let Some(rtt) = found_rtt {
             self.rtt_samples.push_back((now, rtt));
             self.update_avg_rtt(now);
+        } else if !self.frames.iter().any(|f| f.frame_id == frame_id)
+            && !self.early_acks.contains(&frame_id)
+        {
+            if self.early_acks.len() == EARLY_ACKS_KEPT {
+                self.early_acks.pop_front();
+            }
+            self.early_acks.push_back(frame_id);
         }
 
         let n_unacked = self.unacked_count();
@@ -316,6 +342,7 @@ impl FlowController {
     pub fn clear_all_unacked(&mut self) {
         self.frames.clear();
         self.rtt_samples.clear();
+        self.early_acks.clear();
         if self.state != ThrottlingState::Inactive {
             info!(
                 from_state = ?self.state,
@@ -360,6 +387,7 @@ impl FlowController {
         );
         self.frames.clear();
         self.rtt_samples.clear();
+        self.early_acks.clear();
         self.state = ThrottlingState::Inactive;
         self.activate_th = self.config.activate_th_floor;
         self.total_frame_slots = UNLIMITED_FRAME_SLOTS;
@@ -405,7 +433,7 @@ impl FlowController {
     /// the NetworkAutoDetect RTT (refreshed independently of frame traffic), so
     /// an idle gap doesn't leave the threshold on a stale average; otherwise the
     /// last known `avg_rtt`.
-    fn effective_rtt(&self) -> Duration {
+    pub fn effective_rtt(&self) -> Duration {
         let frameack_fresh = self
             .rtt_samples
             .back()
@@ -622,5 +650,52 @@ mod tests {
     fn effective_rtt_is_avg_rtt_without_a_handle() {
         let fc = FlowController::new(cfg());
         assert_eq!(fc.effective_rtt(), fc.avg_rtt);
+    }
+
+    #[test]
+    fn an_ack_that_arrives_before_its_frame_is_recorded_still_counts() {
+        let mut fc = FlowController::new(cfg());
+        fc.ack_frame(42);
+        fc.unack_frame(42, 1);
+        assert_eq!(fc.unacked_count(), 0);
+        fc.unack_frame(43, 1);
+        assert_eq!(fc.unacked_count(), 1);
+        assert_eq!(fc.state(), ThrottlingState::Inactive);
+    }
+
+    #[test]
+    fn an_early_ack_doesnt_leave_throttling_on_after_the_rest_are_acked() {
+        // The 2026-11-28 sequence: an early ack, then throttling engages, then every later frame is
+        // acknowledged. Before the fix the early-acked frame stayed unacknowledged, so throttling
+        // held until the ack-stall timeout.
+        // With no RTT sample yet the threshold is 3 (the 50 ms starting estimate).
+        let mut fc = FlowController::new(cfg());
+        fc.ack_frame(10);
+        fc.unack_frame(10, 1);
+        fc.unack_frame(11, 1);
+        fc.unack_frame(12, 1);
+        fc.unack_frame(13, 1);
+        assert_eq!(fc.state(), ThrottlingState::Active);
+        fc.ack_frame(11);
+        fc.ack_frame(12);
+        fc.ack_frame(13);
+        assert_eq!(fc.unacked_count(), 0);
+        assert_eq!(fc.state(), ThrottlingState::Inactive);
+        assert!(!fc.should_throttle());
+    }
+
+    #[test]
+    fn acks_for_frames_never_recorded_are_bounded() {
+        let mut fc = FlowController::new(cfg());
+        for id in 0..(EARLY_ACKS_KEPT as u32 * 4) {
+            fc.ack_frame(id);
+        }
+        assert_eq!(fc.early_acks.len(), EARLY_ACKS_KEPT);
+        fc.unack_frame(0, 1);
+        assert_eq!(
+            fc.unacked_count(),
+            1,
+            "an ack that was forgotten no longer counts"
+        );
     }
 }

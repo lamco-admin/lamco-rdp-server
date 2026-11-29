@@ -91,6 +91,10 @@ impl InputProbe {
 
         let mut strategies = Vec::new();
         let mut fallback_chain = Vec::new();
+        // The compositor's own virtual keyboard and pointer, where this process can see them. A
+        // Flatpak sees them unless the compositor hides them from the sandbox, so this is checked
+        // in every deployment rather than assumed from it.
+        let wlr_input_visible = Self::wlr_input_visible();
 
         match deployment {
             DeploymentType::Flatpak => {
@@ -105,6 +109,17 @@ impl InputProbe {
                     fallback_chain.push(AttemptResult::failure(
                         "libei",
                         "libei feature not available",
+                        std::time::Duration::ZERO,
+                    ));
+                }
+
+                if wlr_input_visible {
+                    strategies.push(InputStrategy {
+                        strategy_type: InputStrategyType::WlrDirect,
+                        service_level: ServiceLevel::Full,
+                    });
+                    fallback_chain.push(AttemptResult::success(
+                        "wlr-direct",
                         std::time::Duration::ZERO,
                     ));
                 }
@@ -128,7 +143,7 @@ impl InputProbe {
                         "Mutter API",
                         std::time::Duration::ZERO,
                     ));
-                } else if compositor == "wlroots" {
+                } else if wlr_input_visible {
                     strategies.push(InputStrategy {
                         strategy_type: InputStrategyType::WlrDirect,
                         service_level: ServiceLevel::Full,
@@ -213,6 +228,14 @@ impl InputProbe {
         }
 
         DeploymentType::Native
+    }
+
+    /// Whether the compositor's virtual keyboard and virtual pointer are among the Wayland
+    /// globals this process sees.
+    fn wlr_input_visible() -> bool {
+        let globals = crate::compositor::visible_wayland_globals();
+        let has = |name: &str| globals.iter().any(|g| g.interface == name);
+        has("zwp_virtual_keyboard_manager_v1") && has("zwlr_virtual_pointer_manager_v1")
     }
 
     fn detect_compositor_type() -> &'static str {

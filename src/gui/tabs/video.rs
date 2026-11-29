@@ -1,6 +1,6 @@
 //! Video Configuration Tab
 //!
-//! Core video settings: FPS, cursor mode, and Wayland capture protocol.
+//! Core video settings: FPS, cursor capture, and Wayland capture protocol.
 //!
 //! Note: Encoder and bitrate settings are in their dedicated tabs:
 //! - Hardware encoding: EGFX -> Hardware Encoding (expert settings)
@@ -48,10 +48,9 @@ pub fn view_video_tab(state: &AppState) -> Element<'_, Message> {
             "5 <-----------------------> 60",
         ),
         space().height(12.0),
-        // Cursor Mode
         widgets::labeled_row_with_help(
-            "Cursor Mode:",
-            150.0,
+            "Capture cursor as:",
+            190.0,
             pick_list(
                 CURSOR_MODES.to_vec(),
                 Some(state.config.video.cursor_mode.as_str()),
@@ -59,7 +58,8 @@ pub fn view_video_tab(state: &AppState) -> Element<'_, Message> {
             )
             .width(Length::Fixed(150.0))
             .into(),
-            "Metadata = client-side (lowest latency)",
+            "How the capture carries the pointer. The Input tab's painted and hidden modes decide \
+             it themselves; where the desktop lacks the mode, the server takes the next it offers.",
         ),
         space().height(24.0),
         // Capture Protocol section

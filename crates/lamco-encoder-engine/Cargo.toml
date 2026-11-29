@@ -1,0 +1,95 @@
+[package]
+name = "lamco-encoder-engine"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+authors = ["Greg Lamberson <greg@lamco.io>"]
+description = "The encoder engine behind the Lamco remote desktop products: H.264 in software and on the GPU, lossless tiles, mixed frames"
+license = "BUSL-1.1"
+repository = "https://github.com/lamco-admin/lamco-rdp-server"
+# Never on crates.io: a workspace crate of the products, exported with their
+# source.
+publish = false
+
+[lib]
+name = "lamco_encoder_engine"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1"
+# The nominal path's mapping of a GPU buffer (map.rs): import on a render
+# node and gbm_bo_map, which is the CPU access a foreign buffer defines.
+gbm = { version = "0.17", default-features = false }
+nix = { version = "0.31", features = ["mman"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tracing = "0.1"
+
+# Codec bitstreams, not PDUs: ClearCodec tiles and the RemoteFX Progressive
+# coefficient coder. Same pin as the products' IronRDP, so the workspace has one
+# copy of each (the [patch] in the workspace root applies to this crate too).
+ironrdp-graphics = { git = "https://github.com/lamco-admin/IronRDP", rev = "7aa4274655ab75fd4ae9ea695c546bfdfe4ed259" }
+ironrdp-pdu = { git = "https://github.com/lamco-admin/IronRDP", rev = "7aa4274655ab75fd4ae9ea695c546bfdfe4ed259" }
+
+# Dynamic loading of Cisco's precompiled OpenH264 binary (patent-covered).
+# NEVER use features = ["source"] in shipped builds: zero patent coverage.
+# See docs/decisions/H264-CODEC-STRATEGY.md in the workspace root.
+# Floor is 0.9.8 because that is the version the encode path is written against:
+# `YUVBuffer::from_bgra8_source` routes to the AVX2 conversion added there, and
+# 0.9.8 also carries the padded-source fix in rgb2yuv.
+openh264 = { version = "0.9.8", optional = true, default-features = false, features = ["libloading"] }
+openh264-sys2 = { version = "0.9.8", default-features = false, features = ["libloading"], optional = true }
+libloading = { version = "0.9", optional = true }
+
+# VA-API: Intel/AMD GPU encoding (ChromeOS bindings). Requires libva-dev 1.20.0+.
+# Pinned to upstream git (not crates.io 0.0.13, stale since 2024-12-06): PR #37
+# added the libva 2.23+ VAEncPictureParameterBufferVP9 struct fields. Move back
+# to a crates.io version once upstream cuts a release past this commit.
+cros-libva = { git = "https://github.com/chromeos/cros-libva", rev = "59384456ac2ae78c0c3e5515f41ef1efd9b802cf", optional = true }
+
+# NVENC: NVIDIA GPU encoding (Video Codec SDK bindings). The lamco-admin fork's
+# feat/dlopen-nvenc branch, pinned by commit so that only an edit here moves
+# it: upstream master (cudarc 0.19), a cherry-pick of PR #30
+# (Session::reconfigure + per-frame encode_pic_flags) and dynamic loading of
+# libnvidia-encode, so a binary built with `nvenc` starts without the NVIDIA
+# driver. Move to upstream directly once these merge there.
+nvidia-video-codec-sdk = { git = "https://github.com/lamco-admin/nvidia-video-codec-sdk", rev = "3d305804bf9c33f326e505e8b1440ba1c2e79818", features = ["dynamic-loading"], optional = true }
+# The CUDA version is named here, so no CUDA toolkit is needed to build: cudarc
+# then takes its bindings for that version instead of asking nvcc, and loads
+# libcuda, which the NVIDIA driver ships, at runtime. 13.1 is the version every
+# NVENC test of this code has run with. Every package builds with `nvenc`, on
+# build hosts that have no toolkit.
+cudarc = { version = "0.19", optional = true, default-features = false, features = ["driver", "dynamic-loading", "cuda-13010"] }
+
+# Vulkan Video: cross-vendor GPU encoding via VK_KHR_video_encode_h264.
+# gpu-video (the renamed vk-video), git-pinned past the stale 0.4.0 release to
+# the last commit that touched it (API overhaul, Mesa decode fixes, encoder
+# validation fixes).
+gpu-video = { git = "https://github.com/software-mansion/smelter", rev = "604595d04f1fa88d4dcb55facb2604ce98d660c9", optional = true, default-features = false, features = ["wgpu"] }
+# The wgpu gpu-video encodes from: its Vulkan layer imports a DMA-BUF as a
+# texture (VULKAN_EXTERNAL_MEMORY_DMA_BUF), and the BGRA to NV12 conversion is
+# a render pass on the same device. ash matches wgpu-hal's, for the render
+# node query behind the inventory's device.
+wgpu = { version = "30.0.1", optional = true, default-features = false, features = ["vulkan", "wgsl"] }
+ash = { version = "0.38", optional = true }
+pollster = { version = "0.4", optional = true }
+
+[dev-dependencies]
+tempfile = "3.8"
+# The import test's log, when RUST_LOG asks for one.
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[features]
+default = []
+# H.264 in software: Cisco's OpenH264 binary, loaded at runtime.
+h264 = ["openh264", "openh264-sys2", "libloading"]
+# Development and testing only: compile OpenH264 from source (no patent coverage).
+h264-source = ["openh264", "openh264-sys2", "libloading", "openh264/source", "openh264-sys2/source"]
+# H.264 on the GPU.
+vaapi = ["cros-libva"]
+nvenc = ["nvidia-video-codec-sdk", "cudarc", "libloading"]
+vulkan-video = ["gpu-video", "wgpu", "ash", "pollster"]
+hardware-encoding = ["vaapi", "nvenc", "vulkan-video"]
+
+[lints]
+workspace = true

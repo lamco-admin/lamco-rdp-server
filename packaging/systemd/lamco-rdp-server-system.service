@@ -26,6 +26,9 @@ StartLimitBurst=5
 
 [Service]
 Type=dbus
+# Lets the server set the unit's status line, e.g. while it waits on the
+# screen-sharing permission dialog and refuses clients.
+NotifyAccess=main
 BusName=io.lamco.RdpServer.System
 
 # Run as dedicated user (create with: sudo useradd -r -s /sbin/nologin lamco-rdp)
@@ -44,6 +47,10 @@ ExecStart=/usr/bin/lamco-rdp-server --dbus-service --system
 # Restart on failure
 Restart=on-failure
 RestartSec=10
+# 69: The desktop offers nothing to capture the screen through; no restart changes that
+# 77: The permission dialog was answered with Cancel; don't raise it again
+# 78: The configuration leaves no way to sign in; a restart fails the same way
+RestartPreventExitStatus=69 77 78
 
 # Environment
 Environment=RUST_LOG=info

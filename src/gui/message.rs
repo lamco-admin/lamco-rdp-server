@@ -6,7 +6,10 @@ use std::path::PathBuf;
 
 use crate::{
     config::Config,
-    gui::state::{DetectedCapabilities, GpuInfo, ServerStatus, Tab, TabCategory, ValidationResult},
+    gui::state::{
+        CapabilityDegradation, DetectedCapabilities, GpuInfo, ServerStatus, Tab, TabCategory,
+        ValidationResult,
+    },
 };
 
 /// Main application message type
@@ -31,6 +34,14 @@ pub enum Message {
     ServerUsePortalsToggled(bool),
     /// View-only mode toggled (video only, no input/clipboard)
     ServerViewOnlyToggled(bool),
+    ServerDesktopOnConnectToggled(bool),
+    ServerReleaseWhenIdleToggled(bool),
+    ServerUnlockOnSignInToggled(bool),
+    ServerPreferNoDialogToggled(bool),
+    /// UDP multitransport sideband toggled
+    ServerUdpTransportToggled(bool),
+    /// UDP multitransport bind address changed (empty = listen address)
+    ServerUdpBindAddrChanged(String),
 
     /// Certificate path changed
     SecurityCertPathChanged(String),
@@ -58,14 +69,28 @@ pub enum Message {
     CertGenCancel,
     /// Certificate generation completed
     CertGenCompleted(Result<(), String>),
-    /// Enable NLA toggled (legacy, kept for backward compat)
-    SecurityEnableNlaToggled(bool),
     /// Security mode changed ("tls", "hybrid", "auto")
     SecurityModeChanged(String),
     /// Auth method changed
     SecurityAuthMethodChanged(String),
     /// Require TLS 1.3 toggled
     SecurityRequireTls13Toggled(bool),
+    /// NLA username typed; empty turns NLA credentials off
+    SecurityNlaUsernameChanged(String),
+    /// NLA password typed (kept only until it's stored)
+    SecurityNlaPasswordInput(String),
+    /// Store the typed NLA password in the secret store
+    SecurityNlaPasswordStore,
+    /// Remove the stored NLA password
+    SecurityNlaPasswordClear,
+    /// Whether a password is stored, after a check, a store or a clear
+    SecurityNlaPasswordStatus(Result<bool, String>),
+    /// Grant or withdraw KDE's pre-authorisation of remote control
+    ServerKdePreauthToggled(bool),
+    /// What the permission store now says about it
+    ServerKdePreauthStatus(Result<bool, String>),
+    /// Secret portal use (Flatpak)
+    SecuritySecretPortalChanged(crate::config::SecretPortalMode),
 
     /// Target FPS changed (slider)
     VideoTargetFpsChanged(u32),
@@ -82,8 +107,6 @@ pub enum Message {
     /// Toggle video pipeline section expanded
     VideoPipelineToggleExpanded,
 
-    // Processor config
-    ProcessorTargetFpsChanged(String),
     ProcessorMaxQueueDepthChanged(String),
     ProcessorAdaptiveQualityToggled(bool),
     ProcessorDamageThresholdChanged(f32),
@@ -118,6 +141,10 @@ pub enum Message {
     ClipboardMaxSizeChanged(String),
     /// Rate limit changed
     ClipboardRateLimitChanged(String),
+    /// Where pasted files are kept
+    ClipboardPastedFilesChanged(crate::config::PastedFileStorage),
+    /// How many hours pasted files are kept (text field)
+    ClipboardPastedFileHoursChanged(String),
     /// Allowed MIME types changed (newline-separated text)
     ClipboardAllowedTypesChanged(String),
     /// Clipboard preset selected
@@ -125,6 +152,10 @@ pub enum Message {
 
     /// Audio enabled toggled
     AudioEnabledToggled(bool),
+    AudioInputEnabledToggled(bool),
+    AudioInputSampleRateChanged(u32),
+    AudioInputChannelsChanged(u8),
+    AudioInputFrameMsChanged(u32),
     /// Audio codec changed
     AudioCodecChanged(String),
     /// Audio sample rate changed
@@ -158,10 +189,13 @@ pub enum Message {
     MonitoringSnapshotIntervalChanged(String),
     /// Prometheus/health HTTP bind address changed
     MonitoringMetricsBindChanged(String),
+    /// Prometheus/health HTTP endpoint switched on or off
+    MonitoringMetricsEndpointToggled(bool),
 
     // Adaptive FPS section toggle
     PerformanceAdaptiveFpsToggleExpanded,
     AdaptiveFpsEnabledToggled(bool),
+    PerformanceHealthAwareBackoffToggled(bool),
     AdaptiveFpsMinFpsChanged(u32),
     AdaptiveFpsMaxFpsChanged(u32),
     AdaptiveFpsHighActivityChanged(f32),
@@ -199,19 +233,38 @@ pub enum Message {
     /// Toggle expert mode
     EgfxToggleExpertMode,
 
-    // Basic EGFX
-    EgfxH264LevelChanged(String),
     EgfxH264BitrateChanged(String),
     EgfxZgfxCompressionChanged(String),
     EgfxMaxFramesInFlightChanged(String),
     EgfxFrameAckTimeoutChanged(String),
     EgfxPeriodicIdrIntervalChanged(String),
     EgfxCodecChanged(String),
+    EgfxH264ContentModeChanged(String),
 
     // Quality parameters
     EgfxQpMinChanged(String),
     EgfxQpMaxChanged(String),
     EgfxQpDefaultChanged(String),
+
+    // Adaptive bitrate (network-aware encoding adaptation)
+    EncodingAdaptationEnabledToggled(bool),
+    EncodingAdaptationMinBitrateChanged(String),
+    MulticodecEnabledToggled(bool),
+    MulticodecH264EnterMsChanged(String),
+    MulticodecH264LeaveMsChanged(String),
+    MulticodecLargeChangePercentChanged(String),
+    MulticodecLosslessTileMaxBytesChanged(String),
+    MulticodecRefreshKbpsChanged(String),
+    MulticodecSettleMsChanged(String),
+    EncodingAdaptationMaxBitrateChanged(String),
+    EncodingAdaptationBandwidthWindowChanged(String),
+    EncodingAdaptationCongestionSignalChanged(String),
+    EncodingAdaptationCongestionPersistenceChanged(String),
+    EncodingAdaptationCongestionRttFloorChanged(String),
+    EncodingAdaptationBandwidthMinSamplesChanged(String),
+    EncodingAdaptationBaseQpChanged(String),
+    EncodingAdaptationMinQpChanged(String),
+    EncodingAdaptationMaxQpChanged(String),
 
     // AVC444 configuration
     EgfxAvc444EnabledToggled(bool),
@@ -245,10 +298,11 @@ pub enum Message {
 
     HardwareEncodingEnabledToggled(bool),
     HardwareEncodingVaapiDeviceChanged(String),
-    HardwareEncodingDmabufZerocopyToggled(bool),
     HardwareEncodingFallbackToSoftwareToggled(bool),
     HardwareEncodingQualityPresetChanged(String),
-    HardwareEncodingPreferNvencToggled(bool),
+    HardwareEncodingBackendMovedUp(usize),
+    HardwareEncodingBackendRemoved(usize),
+    HardwareEncodingBackendAdded(String),
 
     /// Toggle display section expanded
     DisplayToggleExpanded,
@@ -256,6 +310,7 @@ pub enum Message {
     MultimonToggleExpanded,
 
     DisplayAllowResizeToggled(bool),
+    DisplayResizeDrivesOutputModeToggled(bool),
     DisplayAllowedResolutionsChanged(String),
     DisplayDpiAwareToggled(bool),
     DisplayFrameTransformChanged(String),
@@ -296,18 +351,23 @@ pub enum Message {
     BrowseConfigFile,
     /// Config file selected
     ConfigFileSelected(Option<PathBuf>),
-    /// Configuration loaded
-    ConfigLoaded(Result<Config, String>),
+    /// A config file was read for editing (its path and contents)
+    ConfigLoaded(Result<(PathBuf, crate::gui::file_ops::LoadedFile), String>),
     /// Save configuration
     SaveConfig,
     /// Save configuration as
     SaveConfigAs,
-    /// Configuration saved
-    ConfigSaved(Result<(), String>),
+    /// Configuration saved (None when Save As was cancelled)
+    ConfigSaved(Result<Option<crate::gui::file_ops::SavedFile>, String>),
+    /// The file couldn't be read: keep a copy of it and edit the defaults, to save over it
+    StartFromDefaults,
     /// Restore all settings to defaults
     RestoreDefaults,
     /// Defaults restored
     DefaultsRestored(Result<Config, String>),
+
+    /// The running server's build arrived over D-Bus, or why it didn't
+    ServerBuildFetched(Result<crate::build_info::BuildInfo, String>),
 
     /// Start server (tries D-Bus first, falls back to spawn)
     StartServer,
@@ -355,6 +415,9 @@ pub enum Message {
     ExportCapabilities,
     /// Capabilities exported
     CapabilitiesExported(Result<PathBuf, String>),
+    /// Live capability degradations fetched from the running server over
+    /// D-Bus (empty when not connected via D-Bus, or nothing is degraded)
+    CapabilityDegradationsFetched(Vec<CapabilityDegradation>),
 
     /// New log line received
     LogLineReceived(String),
@@ -371,6 +434,7 @@ pub enum Message {
     NotificationsOnErrorToggled(bool),
     /// Notify-on-certificate-expiry toggled
     NotificationsOnCertExpiryToggled(bool),
+    NotificationsOnConnectToggled(bool),
 
     /// Show info message
     ShowInfo(String),
@@ -384,6 +448,9 @@ pub enum Message {
     ToggleExpertMode,
     /// Toggle close behavior (close GUI only vs stop server)
     ToggleCloseStopsServer(bool),
+    ToggleStartAtLogin(bool),
+    /// The outcome of arranging (or removing) the start at login: the state now in force, or why it failed.
+    StartAtLoginApplied(Result<bool, String>),
     /// Window close requested
     WindowCloseRequested,
     /// Confirm discard changes dialog
@@ -405,6 +472,8 @@ pub enum Message {
         damage_source: String,
         sensor_count: u32,
         bitrate_kbps: u32,
+        bandwidth_kbps_raw: u32,
+        bandwidth_kbps_filtered: u32,
         health_video: String,
         health_input: String,
         health_clipboard: String,
@@ -431,30 +500,27 @@ pub enum Message {
 /// Clipboard preset configurations
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardPreset {
-    /// Text only: text/plain, text/html, text/uri-list
+    /// Text only: plain, HTML and rich text, no images or files
     TextOnly,
-    /// Text and images: + image/png, image/jpeg
+    /// Text and images, no files
     TextAndImages,
     /// All types (empty allowed_types = all)
     All,
 }
 
 impl ClipboardPreset {
-    /// Convert preset to MIME type list
+    /// The allowed_types list for the preset. Each entry admits its whole kind (see
+    /// `clipboard::type_filter`), so text/uri-list would let files through and image/png admits
+    /// every image type.
     pub fn to_mime_types(self) -> Vec<String> {
+        let text = ["text/plain", "text/html", "text/rtf"];
         match self {
-            Self::TextOnly => vec![
-                "text/plain".to_string(),
-                "text/html".to_string(),
-                "text/uri-list".to_string(),
-            ],
-            Self::TextAndImages => vec![
-                "text/plain".to_string(),
-                "text/html".to_string(),
-                "text/uri-list".to_string(),
-                "image/png".to_string(),
-                "image/jpeg".to_string(),
-            ],
+            Self::TextOnly => text.iter().map(|t| (*t).to_string()).collect(),
+            Self::TextAndImages => text
+                .iter()
+                .chain(&["image/png"])
+                .map(|t| (*t).to_string())
+                .collect(),
             Self::All => vec![], // Empty = all types allowed
         }
     }
@@ -547,5 +613,25 @@ impl std::fmt::Display for MultimonPreset {
             Self::Quad => write!(f, "Quad Monitors"),
             Self::Custom => write!(f, "Custom"),
         }
+    }
+}
+
+#[cfg(test)]
+mod preset_tests {
+    use super::ClipboardPreset;
+    use crate::clipboard::type_filter::{Kind, TypeFilter};
+
+    #[test]
+    fn presets_admit_only_their_kinds() {
+        let text = TypeFilter::from_allowed_types(&ClipboardPreset::TextOnly.to_mime_types());
+        assert!(text.allows(Kind::Text) && text.allows(Kind::Html) && text.allows(Kind::Rtf));
+        assert!(!text.allows(Kind::Image) && !text.allows(Kind::Files));
+
+        let images =
+            TypeFilter::from_allowed_types(&ClipboardPreset::TextAndImages.to_mime_types());
+        assert!(images.allows(Kind::Text) && images.allows(Kind::Image));
+        assert!(!images.allows(Kind::Files));
+
+        assert!(!TypeFilter::from_allowed_types(&ClipboardPreset::All.to_mime_types()).restricts());
     }
 }

@@ -52,6 +52,10 @@ struct LamcoRdpeiHandler {
 
 impl RdpeiHandler for LamcoRdpeiHandler {
     fn touch(&mut self, pdu: TouchEventPdu) {
+        // Nothing reaches the desktop before the login screen is passed.
+        if !crate::login::gate().is_open() {
+            return;
+        }
         if let Err(e) = self.input_tx.try_send(InputEvent::Touch(pdu)) {
             // Touch frames carry state transitions (DOWN/UP) the per-contact
             // state machine must see in order — unlike a mouse Move, dropping

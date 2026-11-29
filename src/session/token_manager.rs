@@ -22,10 +22,17 @@ use zeroize::Zeroizing;
 
 use super::{
     credentials::{CredentialStorageMethod, detect_deployment_context},
-    flatpak_secret::FlatpakSecrets,
+    flatpak_secret::{FlatpakSecrets, SecretPortalMode},
     secret_service::AsyncSecretServiceClient,
     tpm_store::AsyncTpmCredentialStore,
 };
+
+/// Every name a portal restore token is stored under: The RemoteDesktop strategies share
+/// `default`, the libei strategy keeps its own, and a ScreenCast alone (view-only, and wlr-direct's
+/// video) keeps `screencast-only`. The NLA password lives in the same store under another key and
+/// is deliberately not listed. `--clear-tokens` clears these and only these, so a name missing here
+/// survives it (`screencast-only` did, and the next start restored silently, 2026-11-22).
+pub const RESTORE_TOKEN_NAMES: [&str; 3] = ["default", "libei-default", "screencast-only"];
 
 /// Token metadata for debugging and validation
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,6 +64,14 @@ pub struct Tokens {
 
 impl Tokens {
     pub async fn new(method: CredentialStorageMethod) -> Result<Self> {
+        Self::with_secret_portal(method, SecretPortalMode::Auto).await
+    }
+
+    /// Like [`Tokens::new`], with the configured use of the Flatpak's Secret portal.
+    pub async fn with_secret_portal(
+        method: CredentialStorageMethod,
+        secret_portal: SecretPortalMode,
+    ) -> Result<Self> {
         info!("Initializing Tokens with method: {}", method);
 
         let storage_path = if Path::new("/.flatpak-info").exists() {
@@ -101,17 +116,19 @@ impl Tokens {
         };
 
         let flatpak_manager = match method {
-            CredentialStorageMethod::FlatpakSecretPortal => match FlatpakSecrets::new().await {
-                Ok(manager) => {
-                    info!("Flatpak secret manager initialized");
-                    Some(manager)
+            CredentialStorageMethod::FlatpakSecretPortal => {
+                match FlatpakSecrets::new(secret_portal).await {
+                    Ok(manager) => {
+                        info!("Flatpak secret manager initialized");
+                        Some(manager)
+                    }
+                    Err(e) => {
+                        warn!("Failed to initialize Flatpak secret manager: {}", e);
+                        warn!("Falling back to encrypted file storage");
+                        None
+                    }
                 }
-                Err(e) => {
-                    warn!("Failed to initialize Flatpak secret manager: {}", e);
-                    warn!("Falling back to encrypted file storage");
-                    None
-                }
-            },
+            }
             _ => None,
         };
 
@@ -129,6 +146,22 @@ impl Tokens {
             },
             _ => None,
         };
+
+        // The Secret portal's secret can arrive after startup, once the keyring is unlocked. Tokens
+        // saved until then use the machine key; re-encrypt them with the portal's key when it comes.
+        if let Some(portal) = flatpak_manager
+            .as_ref()
+            .and_then(FlatpakSecrets::pending_portal_secret)
+        {
+            let dir = storage_path.clone();
+            tokio::spawn(async move {
+                let Some(key) = portal.wait_for_key().await else {
+                    return;
+                };
+                info!("The keyring was unlocked: restore tokens now use the Secret portal's key");
+                rekey_token_files(&dir, &key);
+            });
+        }
 
         Ok(Self {
             storage_method: method,
@@ -159,12 +192,28 @@ impl Tokens {
                         ("type".to_string(), "portal-restore-token".to_string()),
                     ];
 
-                    client
+                    match client
                         .store_secret(key, token_zeroized.to_string(), attrs)
                         .await
-                        .context("Failed to store token in Secret Service")?;
-
-                    info!("Token stored in {} successfully", self.storage_method);
+                    {
+                        Ok(()) => info!("Token stored in {} successfully", self.storage_method),
+                        Err(e) if crate::session::secret_service::is_locked_error(&e) => {
+                            info!(
+                                "{} is locked; storing the restore token in the encrypted file",
+                                self.storage_method
+                            );
+                            self.save_token_to_file(session_id, &token_zeroized).await?;
+                        }
+                        Err(e) => {
+                            // A locked keyring can't be written without a prompt nobody
+                            // answers. The encrypted file is the fallback load_token reads.
+                            warn!(
+                                "Couldn't store the token in {}: {e:#}; using the encrypted file",
+                                self.storage_method
+                            );
+                            self.save_token_to_file(session_id, &token_zeroized).await?;
+                        }
+                    }
                 } else {
                     // Fallback to file
                     warn!("Secret Service client not initialized, using encrypted file");
@@ -245,8 +294,16 @@ impl Tokens {
                             Some(token)
                         }
                         Err(e) if Self::is_not_found_error(&e) => {
-                            debug!("Token not found in Secret Service");
-                            None
+                            // A token saved while the keyring was locked is in the file.
+                            debug!("Token not found in Secret Service, checking the file");
+                            self.load_token_from_file(session_id).await?
+                        }
+                        Err(e) if crate::session::secret_service::is_locked_error(&e) => {
+                            info!(
+                                "{} is locked; reading the restore token from the encrypted file",
+                                self.storage_method
+                            );
+                            self.load_token_from_file(session_id).await?
                         }
                         Err(e) => {
                             warn!("Error loading from Secret Service: {}", e);
@@ -328,14 +385,15 @@ impl Tokens {
             CredentialStorageMethod::GnomeKeyring
             | CredentialStorageMethod::KWallet
             | CredentialStorageMethod::KeePassXC => {
+                // The file copy goes first, so a keyring that can't be reached (locked,
+                // or timed out) doesn't leave a token behind that load_token still finds.
+                self.delete_token_file(session_id)?;
                 if let Some(ref client) = self.secret_service {
                     client
                         .delete_secret(key)
                         .await
                         .context("Failed to delete from Secret Service")?;
                 }
-                // Also delete file backup if exists
-                self.delete_token_file(session_id)?;
             }
 
             CredentialStorageMethod::FlatpakSecretPortal => {
@@ -373,20 +431,39 @@ impl Tokens {
         Ok(())
     }
 
+    /// Names from [`RESTORE_TOKEN_NAMES`] whose token is in the encrypted file, which holds it whenever the
+    /// configured store couldn't (a locked keyring among them).
+    pub fn restore_tokens_in_file(&self) -> Vec<&'static str> {
+        RESTORE_TOKEN_NAMES
+            .into_iter()
+            .filter(|name| self.storage_path.join(format!("{name}.token")).exists())
+            .collect()
+    }
+
+    /// Names from [`RESTORE_TOKEN_NAMES`] that currently hold a token.
+    pub async fn stored_restore_tokens(&self) -> Result<Vec<&'static str>> {
+        let mut stored = Vec::new();
+        for name in RESTORE_TOKEN_NAMES {
+            if self.load_token(name).await?.is_some() {
+                stored.push(name);
+            }
+        }
+        Ok(stored)
+    }
+
+    /// Deletes every stored portal restore token and returns the names removed.
+    pub async fn clear_restore_tokens(&self) -> Result<Vec<&'static str>> {
+        let stored = self.stored_restore_tokens().await?;
+        for name in &stored {
+            self.delete_token(name).await?;
+        }
+        Ok(stored)
+    }
+
     async fn save_token_to_file(&self, session_id: &str, token: &str) -> Result<()> {
         let encrypted = self.encrypt_token(token)?;
         let path = self.storage_path.join(format!("{session_id}.token"));
-
-        fs::write(&path, &encrypted).context("Failed to write token file")?;
-
-        // Restrict permissions (Unix only)
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = fs::Permissions::from_mode(0o600);
-            fs::set_permissions(&path, perms).context("Failed to set file permissions")?;
-        }
-
+        write_token_file(&path, &encrypted)?;
         debug!("Token written to encrypted file: {:?}", path);
         Ok(())
     }
@@ -400,9 +477,30 @@ impl Tokens {
         }
 
         let encrypted = fs::read(&path).context("Failed to read token file")?;
-        let token = self.decrypt_token(&encrypted)?;
+        // A file this start can't decrypt is a missing token, not a failure. The usual cause: an earlier start
+        // had the Secret portal's key (the keyring was unlocked) and wrote the file with it, and this start
+        // doesn't (the keyring is locked, as automatic login leaves it), so only the machine key is at hand.
+        // The file stays: a later start with the portal key reads it, and a new grant replaces it. This was
+        // fatal, and the Flatpak didn't start at all (RHEL 10, 2026-11-20).
+        let (token, rekey) = match self.decrypt_token(&encrypted) {
+            Ok(decrypted) => decrypted,
+            Err(e) => {
+                warn!(
+                    "The stored restore token can't be decrypted this start ({e:#}). It was probably \
+                     written with the Secret portal's key while the keyring was unlocked, and the keyring is \
+                     locked now. Continuing without it, so the desktop asks for screen-sharing permission again."
+                );
+                return Ok(None);
+            }
+        };
 
         debug!("Token loaded from file: {:?}", path);
+        if rekey {
+            info!("Re-encrypting the stored restore token with the Secret portal's key");
+            if let Err(e) = self.save_token_to_file(session_id, &token).await {
+                warn!("Couldn't re-encrypt the stored restore token: {e:#}");
+            }
+        }
         Ok(Some(token))
     }
 
@@ -421,52 +519,50 @@ impl Tokens {
     }
 
     fn encrypt_token(&self, token: &str) -> Result<Vec<u8>> {
-        use aes_gcm::{
-            Aes256Gcm, Key, Nonce,
-            aead::{Aead, KeyInit, OsRng},
-        };
-
-        let key_bytes = derive_machine_key()?;
-        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key_bytes));
-
-        let mut nonce_bytes = [0u8; 12];
-        use aes_gcm::aead::rand_core::RngCore;
-        OsRng.fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
-
-        let ciphertext = cipher
-            .encrypt(nonce, token.as_bytes())
-            .map_err(|e| anyhow!("Encryption failed: {e}"))?;
-
-        // Prepend nonce to ciphertext for storage
-        let mut result = nonce_bytes.to_vec();
-        result.extend(ciphertext);
-
+        let result = seal(&self.file_key()?, token.as_bytes())?;
         debug!("Token encrypted ({} bytes)", result.len());
         Ok(result)
     }
 
-    fn decrypt_token(&self, data: &[u8]) -> Result<String> {
-        if data.len() < 12 {
-            return Err(anyhow!("Invalid encrypted data (too short)"));
+    /// The key token files are encrypted with.
+    ///
+    /// In the Flatpak, with the Secret portal, a key derived from the portal's per-app secret, which the
+    /// desktop's keyring holds. Otherwise a key derived from /etc/machine-id. That file is world-readable,
+    /// so the machine key only protects a token file copied off the machine without it: against a local
+    /// process the protection is the file's 0600 mode. That's why the file is the last resort after TPM 2.0,
+    /// the Secret Service and the Secret portal.
+    fn file_key(&self) -> Result<[u8; 32]> {
+        match self
+            .flatpak_manager
+            .as_ref()
+            .and_then(FlatpakSecrets::portal_derived_key)
+        {
+            Some(key) => Ok(key),
+            None => derive_machine_key(),
         }
+    }
 
-        use aes_gcm::{
-            Aes256Gcm, Key, Nonce,
-            aead::{Aead, KeyInit},
+    /// Decrypts a token file. Returns the token and whether it was encrypted with the machine key while a
+    /// portal key is now in use, so the caller re-encrypts it with the portal key.
+    fn decrypt_token(&self, data: &[u8]) -> Result<(String, bool)> {
+        let decrypt = |key_bytes: &[u8; 32]| open(key_bytes, data);
+
+        let key_bytes = self.file_key()?;
+        let (plaintext, rekey) = match decrypt(&key_bytes) {
+            Ok(plaintext) => (plaintext, false),
+            Err(e) => {
+                // A file written before the portal key was in use (an earlier release, or a desktop whose
+                // keyring had no Secret portal then) is still readable with the machine key.
+                let machine_key = derive_machine_key()?;
+                if machine_key == key_bytes {
+                    return Err(e);
+                }
+                (decrypt(&machine_key)?, true)
+            }
         };
 
-        let key_bytes = derive_machine_key()?;
-        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key_bytes));
-
-        let nonce = Nonce::from_slice(&data[..12]);
-        let ciphertext = &data[12..];
-
-        let plaintext = cipher
-            .decrypt(nonce, ciphertext)
-            .map_err(|e| anyhow!("Decryption failed: {e}"))?;
-
-        String::from_utf8(plaintext).context("Token contains invalid UTF-8")
+        let token = String::from_utf8(plaintext).context("Token contains invalid UTF-8")?;
+        Ok((token, rekey))
     }
 
     async fn save_token_metadata(&self, session_id: &str) -> Result<()> {
@@ -501,6 +597,80 @@ impl Tokens {
         error_str.contains("not found")
             || error_str.contains("does not exist")
             || error_str.contains("no such")
+    }
+}
+
+/// AES-256-GCM with a random nonce, stored in front of the ciphertext.
+fn seal(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>> {
+    use aes_gcm::{
+        Aes256Gcm, Key, Nonce,
+        aead::{Aead, KeyInit, OsRng, rand_core::RngCore},
+    };
+
+    let mut nonce_bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let ciphertext = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key))
+        .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
+        .map_err(|e| anyhow!("Encryption failed: {e}"))?;
+    let mut result = nonce_bytes.to_vec();
+    result.extend(ciphertext);
+    Ok(result)
+}
+
+/// Reverses [`seal`].
+fn open(key: &[u8; 32], data: &[u8]) -> Result<Vec<u8>> {
+    use aes_gcm::{
+        Aes256Gcm, Key, Nonce,
+        aead::{Aead, KeyInit},
+    };
+
+    if data.len() < 12 {
+        return Err(anyhow!("Invalid encrypted data (too short)"));
+    }
+    Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key))
+        .decrypt(Nonce::from_slice(&data[..12]), &data[12..])
+        .map_err(|e| anyhow!("Decryption failed: {e}"))
+}
+
+fn write_token_file(path: &Path, encrypted: &[u8]) -> Result<()> {
+    fs::write(path, encrypted).context("Failed to write token file")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .context("Failed to set file permissions")?;
+    }
+    Ok(())
+}
+
+/// Re-encrypts with `portal_key` every token file in `dir` that the machine key opens. Files
+/// already under the portal key (or unreadable) are left alone. A save racing this can leave a
+/// file under the machine key; the next load reads it with the machine key and re-encrypts it.
+fn rekey_token_files(dir: &Path, portal_key: &[u8; 32]) {
+    let machine_key = match derive_machine_key() {
+        Ok(key) => key,
+        Err(e) => {
+            warn!("Couldn't derive the machine key to re-encrypt restore tokens: {e:#}");
+            return;
+        }
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for path in entries.flatten().map(|entry| entry.path()) {
+        if path.extension().is_none_or(|ext| ext != "token") {
+            continue;
+        }
+        let Ok(data) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(token) = open(&machine_key, &data) else {
+            continue;
+        };
+        match seal(portal_key, &token).and_then(|sealed| write_token_file(&path, &sealed)) {
+            Ok(()) => debug!("Re-encrypted {:?} with the Secret portal's key", path),
+            Err(e) => warn!("Couldn't re-encrypt {:?}: {e:#}", path),
+        }
     }
 }
 
@@ -618,11 +788,136 @@ mod tests {
 
         let original = "my-secret-token";
         let encrypted = manager.encrypt_token(original).expect("Encryption failed");
-        let decrypted = manager
+        let (decrypted, rekey) = manager
             .decrypt_token(&encrypted)
             .expect("Decryption failed");
 
         assert_eq!(original, decrypted);
+        assert!(!rekey);
+    }
+
+    /// The keyring unlocked after startup: a token saved while the secret was still on its way is
+    /// under the machine key, the key in use switches when the secret arrives, and the re-key puts
+    /// the file under the portal's key.
+    #[tokio::test]
+    async fn a_late_portal_secret_rekeys_the_stored_token() {
+        let dir = std::env::temp_dir().join(format!("lamco-token-late-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let (secrets, portal) = FlatpakSecrets::with_pending_portal();
+        let tokens = Tokens {
+            storage_method: CredentialStorageMethod::FlatpakSecretPortal,
+            storage_path: dir.clone(),
+            secret_service: None,
+            flatpak_manager: Some(secrets),
+            tpm_store: None,
+        };
+
+        tokens
+            .save_token_to_file("default", "early-token")
+            .await
+            .expect("save");
+        let path = dir.join("default.token");
+        let machine = derive_machine_key().expect("machine key");
+        assert!(open(&machine, &std::fs::read(&path).expect("read")).is_ok());
+
+        FlatpakSecrets::deliver(&portal, vec![9u8; 64]);
+        let key = portal.wait_for_key().await.expect("key");
+        assert_eq!(tokens.file_key().expect("file key"), key);
+        rekey_token_files(&dir, &key);
+
+        let data = std::fs::read(&path).expect("read");
+        assert!(open(&machine, &data).is_err());
+        assert_eq!(
+            open(&key, &data).expect("portal key opens it"),
+            b"early-token"
+        );
+        assert_eq!(
+            tokens.load_token_from_file("default").await.expect("load"),
+            Some("early-token".to_string())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A start whose keyring is locked has only the machine key. A token an earlier start wrote with
+    /// the Secret portal's key must then read as no token, never as an error: the error stopped the
+    /// Flatpak from starting.
+    #[tokio::test]
+    async fn a_portal_key_file_without_the_portal_is_no_token() {
+        let dir = std::env::temp_dir().join(format!("lamco-token-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let unlocked = Tokens {
+            storage_method: CredentialStorageMethod::FlatpakSecretPortal,
+            storage_path: dir.clone(),
+            secret_service: None,
+            flatpak_manager: Some(FlatpakSecrets::with_portal_secret(vec![7u8; 64])),
+            tpm_store: None,
+        };
+        let locked = Tokens {
+            storage_method: CredentialStorageMethod::EncryptedFile,
+            storage_path: dir.clone(),
+            secret_service: None,
+            flatpak_manager: None,
+            tpm_store: None,
+        };
+
+        unlocked
+            .save_token_to_file("default", "portal-token")
+            .await
+            .expect("save");
+        assert_eq!(
+            locked
+                .load_token_from_file("default")
+                .await
+                .expect("no error"),
+            None
+        );
+        // The file is kept for a start that has the portal key again.
+        assert_eq!(
+            unlocked
+                .load_token_from_file("default")
+                .await
+                .expect("load"),
+            Some("portal-token".to_string())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_machine_key_file_is_rekeyed_under_the_portal_key() {
+        let machine = Tokens {
+            storage_method: CredentialStorageMethod::EncryptedFile,
+            storage_path: PathBuf::from("/tmp"),
+            secret_service: None,
+            flatpak_manager: None,
+            tpm_store: None,
+        };
+        let portal = Tokens {
+            storage_method: CredentialStorageMethod::FlatpakSecretPortal,
+            storage_path: PathBuf::from("/tmp"),
+            secret_service: None,
+            flatpak_manager: Some(FlatpakSecrets::with_portal_secret(vec![7u8; 64])),
+            tpm_store: None,
+        };
+
+        // A file from before the portal key: readable, and marked for re-encryption.
+        let old = machine
+            .encrypt_token("old-token")
+            .expect("Encryption failed");
+        let (token, rekey) = portal.decrypt_token(&old).expect("Decryption failed");
+        assert_eq!(token, "old-token");
+        assert!(rekey);
+
+        // A file written under the portal key: the machine key alone can't read it.
+        // (Loading such a file without the portal key gives no token rather than an error:
+        // a_portal_key_file_without_the_portal_is_no_token below.)
+        let new = portal
+            .encrypt_token("new-token")
+            .expect("Encryption failed");
+        assert_eq!(
+            portal.decrypt_token(&new).expect("Decryption failed"),
+            ("new-token".to_string(), false)
+        );
+        assert!(machine.decrypt_token(&new).is_err());
     }
 
     #[test]

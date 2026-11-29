@@ -248,6 +248,7 @@ fn parse_deployment_context(context: &str, linger: Option<bool>) -> DeploymentCo
     match context.to_lowercase().as_str() {
         "native" => DeploymentContext::Native,
         "flatpak" => DeploymentContext::Flatpak,
+        "snap" => DeploymentContext::Snap,
         "systemd-user" => DeploymentContext::SystemdUser {
             linger: linger.unwrap_or(false),
         },
@@ -264,7 +265,7 @@ fn parse_deployment_context(context: &str, linger: Option<bool>) -> DeploymentCo
 fn derive_auth_methods(services: &[ServiceInfo]) -> Vec<String> {
     let mut methods = Vec::new();
 
-    // "none" is always available and is the default
+    // "none" is always available
     methods.push("none".to_string());
 
     // Check if PAM authentication is available (at least Degraded level)
@@ -491,6 +492,10 @@ mod tests {
         assert!(matches!(
             parse_deployment_context("flatpak", None),
             DeploymentContext::Flatpak
+        ));
+        assert!(matches!(
+            parse_deployment_context("snap", None),
+            DeploymentContext::Snap
         ));
         assert!(matches!(
             parse_deployment_context("systemd-user", Some(true)),

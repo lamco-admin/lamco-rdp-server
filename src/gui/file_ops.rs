@@ -1,142 +1,171 @@
 //! File Operations Module
 //!
-//! Handles loading, saving, and exporting configuration files.
+//! Loading and saving the configuration file the GUI edits.
+//!
+//! The GUI edits the file, not the server's effective configuration: it reads the file without the
+//! `LAMCO_*` environment overrides the server applies, and it saves by changing only the values
+//! the user changed in the file's own text, so comments, key order, keys this version doesn't know
+//! and legacy keys survive a save.
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{fs, path::Path};
 
-use crate::config::{Config, is_flatpak};
+use crate::config::Config;
 
-/// Default configuration file paths for native installation
-const NATIVE_CONFIG_PATHS: &[&str] = &[
-    "~/.config/lamco-rdp-server/config.toml",
-    "/etc/lamco-rdp-server/config.toml",
-    "./config.toml",
-];
-
-/// Get configuration search paths based on deployment context.
-///
-/// - Flatpak: Only searches within the sandboxed config directory
-/// - Native: Searches user config, system config, then current directory
-pub fn get_config_paths() -> Vec<PathBuf> {
-    if is_flatpak() {
-        // Flatpak: dirs::config_dir() returns ~/.var/app/<app-id>/config
-        if let Some(config_dir) = dirs::config_dir() {
-            vec![config_dir.join("config.toml")]
-        } else {
-            vec![PathBuf::from("/app/config/config.toml")]
-        }
-    } else {
-        // Native: search standard paths
-        NATIVE_CONFIG_PATHS.iter().map(|p| expand_path(p)).collect()
-    }
+/// A config file as the GUI read it: its text, when there was a file, and what that text means.
+#[derive(Debug, Clone)]
+pub struct LoadedFile {
+    pub config: Config,
+    pub text: Option<String>,
 }
 
-/// Save configuration to a TOML file
-pub fn save_config(config: &Config, path: &Path) -> Result<(), String> {
+/// A save that went through: where the file is now and its new text.
+#[derive(Debug, Clone)]
+pub struct SavedFile {
+    pub path: std::path::PathBuf,
+    pub text: String,
+    pub config: Config,
+}
+
+/// Reads `path` for editing. A missing file is a first run and gives the defaults; a file that
+/// can't be read or doesn't parse is an error, and the caller must not save over it.
+pub fn load_for_editing(path: &Path) -> Result<LoadedFile, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut config = Config::default_config().unwrap_or_default();
+            config.apply_sandbox_auth_default(&toml::Table::new());
+            return Ok(LoadedFile { config, text: None });
+        }
+        Err(e) => return Err(format!("it can't be read: {e}")),
+    };
+    Ok(LoadedFile {
+        config: parse(&text)?,
+        text: Some(text),
+    })
+}
+
+fn parse(text: &str) -> Result<Config, String> {
+    let table: toml::Table = text
+        .parse()
+        .map_err(|e| format!("it isn't a valid configuration: {e}"))?;
+    let mut config: Config = toml::Value::Table(table.clone())
+        .try_into()
+        .map_err(|e| format!("it isn't a valid configuration: {e}"))?;
+    // What the server will do in a Flatpak or Snap, so the GUI shows it.
+    config.apply_sandbox_auth_default(&table);
+    config.migrate();
+    Ok(config)
+}
+
+/// Saves `current` to `path`.
+///
+/// `baseline` is the configuration `original` (the file's text when it was read) stands for. Only
+/// the values that differ between the two are written into that text. Without an original, the
+/// changes go into the default file, under a short header. The file is replaced in one step, so a failed save
+/// leaves the old file whole.
+pub fn save_edits(
+    baseline: &Config,
+    current: &Config,
+    original: Option<&str>,
+    path: &Path,
+) -> Result<SavedFile, String> {
+    let text = match original {
+        Some(original) => apply_changes(original, baseline, current)?,
+        None => {
+            let defaults = Config::generate_default_toml()
+                .map_err(|e| format!("Couldn't build the default file: {e}"))?;
+            let template = format!(
+                "# Lamco RDP Server configuration\n\
+                 # Written by lamco-rdp-server-gui. Comments added here are kept when it saves.\n\
+                 # Documentation: https://lamco.ai/docs/config\n\n{defaults}"
+            );
+            let template_config = parse(&template)?;
+            apply_changes(&template, &template_config, current)?
+        }
+    };
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create config directory: {e}"))?;
     }
-
-    let toml_content =
-        toml::to_string_pretty(config).map_err(|e| format!("Failed to serialize config: {e}"))?;
-
-    let content_with_header = format!(
-        "# Lamco RDP Server Configuration\n\
-         # Generated by lamco-rdp-server-gui\n\
-         # Documentation: https://lamco.ai/docs/config\n\n\
-         {toml_content}\n"
+    let name = path.file_name().map_or_else(
+        || "config.toml".into(),
+        |n| n.to_string_lossy().into_owned(),
     );
-
-    fs::write(path, content_with_header)
-        .map_err(|e| format!("Failed to write config file: {e}"))?;
-
-    Ok(())
+    let staging = path.with_file_name(format!(".{name}.saving"));
+    fs::write(&staging, &text).map_err(|e| format!("Failed to write config file: {e}"))?;
+    fs::rename(&staging, path).map_err(|e| {
+        let _ = fs::remove_file(&staging);
+        format!("Failed to replace config file: {e}")
+    })?;
+    Ok(SavedFile {
+        path: path.to_path_buf(),
+        text,
+        config: current.clone(),
+    })
 }
 
-/// Load configuration from a TOML file
-pub fn load_config(path: &Path) -> Result<Config, String> {
-    let content =
-        fs::read_to_string(path).map_err(|e| format!("Failed to read config file: {e}"))?;
-
-    let config: Config =
-        toml::from_str(&content).map_err(|e| format!("Failed to parse config file: {e}"))?;
-
-    Ok(config)
+/// Writes into `original` every value that differs between `baseline` and `current`.
+fn apply_changes(original: &str, baseline: &Config, current: &Config) -> Result<String, String> {
+    let mut doc: toml_edit::DocumentMut = original
+        .parse()
+        .map_err(|e| format!("The file's text doesn't parse: {e}"))?;
+    let before =
+        toml::Table::try_from(baseline).map_err(|e| format!("Failed to serialize config: {e}"))?;
+    let after =
+        toml::Table::try_from(current).map_err(|e| format!("Failed to serialize config: {e}"))?;
+    merge(doc.as_table_mut(), &before, &after)?;
+    Ok(doc.to_string())
 }
 
-/// Load configuration from the default locations
-pub fn load_config_from_default_locations() -> Result<(Config, PathBuf), String> {
-    let paths = get_config_paths();
-
-    for path in &paths {
-        if path.exists() {
-            match load_config(path) {
-                Ok(config) => return Ok((config, path.clone())),
-                Err(e) => {
-                    eprintln!(
-                        "Warning: Failed to load config from {}: {e}",
-                        path.display()
-                    );
-                }
+fn merge(
+    doc: &mut dyn toml_edit::TableLike,
+    before: &toml::Table,
+    after: &toml::Table,
+) -> Result<(), String> {
+    let empty = toml::Table::new();
+    for (key, new) in after {
+        let old = before.get(key);
+        if old == Some(new) {
+            continue;
+        }
+        if let toml::Value::Table(new_table) = new {
+            let old_table = match old {
+                Some(toml::Value::Table(t)) => t,
+                _ => &empty,
+            };
+            if !doc.get(key).is_some_and(toml_edit::Item::is_table_like) {
+                let mut table = toml_edit::Table::new();
+                table.set_implicit(true);
+                doc.insert(key, toml_edit::Item::Table(table));
             }
+            let Some(sub) = doc
+                .get_mut(key)
+                .and_then(toml_edit::Item::as_table_like_mut)
+            else {
+                return Err(format!("Couldn't write the section {key}"));
+            };
+            merge(sub, old_table, new_table)?;
+        } else {
+            doc.insert(key, to_item(new)?);
         }
     }
-
-    let default_path = paths.first().cloned().unwrap_or_else(get_user_config_path);
-    Ok((Config::default(), default_path))
-}
-
-/// Expand ~ to home directory
-fn expand_path(path: &str) -> PathBuf {
-    if let Some(suffix) = path.strip_prefix("~/")
-        && let Some(home) = dirs::home_dir()
-    {
-        return home.join(suffix);
+    for key in before.keys().filter(|k| !after.contains_key(*k)) {
+        doc.remove(key);
     }
-    PathBuf::from(path)
-}
-
-/// Export configuration as a formatted string (for display/copy)
-pub fn export_config_string(config: &Config) -> Result<String, String> {
-    toml::to_string_pretty(config).map_err(|e| format!("Failed to serialize config: {e}"))
-}
-
-/// Check if a config file exists and is readable
-pub fn validate_config_path(path: &Path) -> Result<(), String> {
-    if !path.exists() {
-        return Err(format!("Config file does not exist: {}", path.display()));
-    }
-
-    // Try to read the file to verify permissions
-    fs::read_to_string(path).map_err(|e| format!("Cannot read config file: {e}"))?;
-
     Ok(())
 }
 
-pub fn get_user_config_path() -> PathBuf {
-    if is_flatpak() {
-        // Flatpak: dirs::config_dir() returns ~/.var/app/<app-id>/config
-        dirs::config_dir().map_or_else(
-            || PathBuf::from("/app/config/config.toml"),
-            |d| d.join("config.toml"),
-        )
-    } else if let Some(config_dir) = dirs::config_dir() {
-        config_dir.join("lamco-rdp-server").join("config.toml")
-    } else {
-        PathBuf::from("./config.toml")
-    }
+fn to_item(value: &toml::Value) -> Result<toml_edit::Item, String> {
+    let mut doc: toml_edit::DocumentMut = format!("v = {value}")
+        .parse()
+        .map_err(|e| format!("Failed to write the value {value}: {e}"))?;
+    doc.as_table_mut()
+        .remove("v")
+        .ok_or_else(|| format!("Failed to write the value {value}"))
 }
 
-pub fn get_system_config_path() -> PathBuf {
-    PathBuf::from("/etc/lamco-rdp-server/config.toml")
-}
-
-/// Create a backup of an existing config file before overwriting
-pub fn backup_config(path: &Path) -> Result<PathBuf, String> {
+/// Keeps a copy of `path` beside it before the GUI replaces a file it couldn't read.
+pub fn backup_config(path: &Path) -> Result<std::path::PathBuf, String> {
     if !path.exists() {
         return Err("Original file does not exist".to_string());
     }
@@ -157,239 +186,110 @@ pub fn backup_config(path: &Path) -> Result<PathBuf, String> {
     Ok(backup_path)
 }
 
-/// Import configuration from another file, merging with current
-pub fn import_config(_current: &Config, import_path: &Path) -> Result<Config, String> {
-    let imported = load_config(import_path)?;
-
-    // For now, just replace entirely
-    // Could implement selective merging in the future
-    Ok(imported)
-}
-
-/// List all config files in a directory
-pub fn list_config_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
-    if !dir.is_dir() {
-        return Err(format!("{} is not a directory", dir.display()));
-    }
-
-    let mut configs = Vec::new();
-
-    let entries = fs::read_dir(dir).map_err(|e| format!("Failed to read directory: {e}"))?;
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().is_some_and(|e| e == "toml") {
-            configs.push(path);
-        }
-    }
-
-    configs.sort();
-    Ok(configs)
-}
-
-/// Export logs to a file
-pub fn export_logs(logs: &[crate::gui::state::LogLine], path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed to create log directory: {e}"))?;
-    }
-
-    let mut content = String::new();
-    content.push_str("# Lamco RDP Server Logs\n");
-    content.push_str(&format!("# Exported at: {}\n\n", chrono::Local::now()));
-
-    for log in logs {
-        content.push_str(&format!(
-            "{} [{}] {}\n",
-            log.timestamp, log.level, log.message
-        ));
-    }
-
-    fs::write(path, content).map_err(|e| format!("Failed to write log file: {e}"))?;
-
-    Ok(())
-}
-
-/// Parse a TOML file and return validation errors without loading
-pub fn validate_toml_syntax(path: &Path) -> Result<(), String> {
-    let content = fs::read_to_string(path).map_err(|e| format!("Failed to read file: {e}"))?;
-
-    content
-        .parse::<toml::Table>()
-        .map_err(|e| format!("TOML syntax error: {e}"))?;
-
-    Ok(())
-}
-
-/// Compare two configs and return list of differences
-pub fn diff_configs(a: &Config, b: &Config) -> Vec<String> {
-    let mut differences = Vec::new();
-
-    // Server section
-    if a.server.listen_addr != b.server.listen_addr {
-        differences.push(format!(
-            "server.listen_addr: '{}' -> '{}'",
-            a.server.listen_addr, b.server.listen_addr
-        ));
-    }
-    if a.server.max_connections != b.server.max_connections {
-        differences.push(format!(
-            "server.max_connections: {} -> {}",
-            a.server.max_connections, b.server.max_connections
-        ));
-    }
-    if a.server.session_timeout != b.server.session_timeout {
-        differences.push(format!(
-            "server.session_timeout: {} -> {}",
-            a.server.session_timeout, b.server.session_timeout
-        ));
-    }
-    if a.server.use_portals != b.server.use_portals {
-        differences.push(format!(
-            "server.use_portals: {} -> {}",
-            a.server.use_portals, b.server.use_portals
-        ));
-    }
-
-    // Security section
-    if a.security.cert_path != b.security.cert_path {
-        differences.push(format!(
-            "security.cert_path: {} -> {}",
-            a.security.cert_path.display(),
-            b.security.cert_path.display(),
-        ));
-    }
-    if a.security.key_path != b.security.key_path {
-        differences.push(format!(
-            "security.key_path: {} -> {}",
-            a.security.key_path.display(),
-            b.security.key_path.display(),
-        ));
-    }
-    if a.security.security_mode != b.security.security_mode {
-        differences.push(format!(
-            "security.security_mode: '{}' -> '{}'",
-            a.security.security_mode, b.security.security_mode
-        ));
-    }
-    if a.security.auth_method != b.security.auth_method {
-        differences.push(format!(
-            "security.auth_method: '{}' -> '{}'",
-            a.security.auth_method, b.security.auth_method
-        ));
-    }
-    if a.security.require_tls_13 != b.security.require_tls_13 {
-        differences.push(format!(
-            "security.require_tls_13: {} -> {}",
-            a.security.require_tls_13, b.security.require_tls_13
-        ));
-    }
-
-    // Video section (encoder/bitrate in dedicated sections)
-    if a.video.target_fps != b.video.target_fps {
-        differences.push(format!(
-            "video.target_fps: {} -> {}",
-            a.video.target_fps, b.video.target_fps
-        ));
-    }
-    if a.video.cursor_mode != b.video.cursor_mode {
-        differences.push(format!(
-            "video.cursor_mode: '{}' -> '{}'",
-            a.video.cursor_mode, b.video.cursor_mode
-        ));
-    }
-
-    // EGFX section
-    if a.egfx.enabled != b.egfx.enabled {
-        differences.push(format!(
-            "egfx.enabled: {} -> {}",
-            a.egfx.enabled, b.egfx.enabled
-        ));
-    }
-    if a.egfx.h264_bitrate != b.egfx.h264_bitrate {
-        differences.push(format!(
-            "egfx.h264_bitrate: {} -> {}",
-            a.egfx.h264_bitrate, b.egfx.h264_bitrate
-        ));
-    }
-    if a.egfx.codec != b.egfx.codec {
-        differences.push(format!(
-            "egfx.codec: '{}' -> '{}'",
-            a.egfx.codec, b.egfx.codec
-        ));
-    }
-
-    // Clipboard section
-    if a.clipboard.enabled != b.clipboard.enabled {
-        differences.push(format!(
-            "clipboard.enabled: {} -> {}",
-            a.clipboard.enabled, b.clipboard.enabled
-        ));
-    }
-    if a.clipboard.max_size != b.clipboard.max_size {
-        differences.push(format!(
-            "clipboard.max_size: {} -> {}",
-            a.clipboard.max_size, b.clipboard.max_size
-        ));
-    }
-
-    // Performance section
-    if a.performance.encoder_threads != b.performance.encoder_threads {
-        differences.push(format!(
-            "performance.encoder_threads: {} -> {}",
-            a.performance.encoder_threads, b.performance.encoder_threads
-        ));
-    }
-    if a.performance.zero_copy != b.performance.zero_copy {
-        differences.push(format!(
-            "performance.zero_copy: {} -> {}",
-            a.performance.zero_copy, b.performance.zero_copy
-        ));
-    }
-
-    // Logging section
-    if a.logging.level != b.logging.level {
-        differences.push(format!(
-            "logging.level: '{}' -> '{}'",
-            a.logging.level, b.logging.level
-        ));
-    }
-    if a.logging.metrics != b.logging.metrics {
-        differences.push(format!(
-            "logging.metrics: {} -> {}",
-            a.logging.metrics, b.logging.metrics
-        ));
-    }
-
-    differences
-}
-
 #[cfg(test)]
 mod tests {
     use tempfile::tempdir;
 
     use super::*;
 
-    #[test]
-    fn test_save_and_load_config() {
+    const COMMENTED: &str = r#"# My server, set up by hand
+config_version = 2
+
+[server]
+# keep this port: the firewall allows it
+listen_addr = "0.0.0.0:3390"
+
+[input]
+use_libei = true
+
+[clipboard]
+enabled = true
+
+[some_future_section]
+knob = 7
+"#;
+
+    fn load(text: &str) -> (tempfile::TempDir, std::path::PathBuf, LoadedFile) {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("test_config.toml");
+        let path = dir.path().join("config.toml");
+        fs::write(&path, text).unwrap();
+        let loaded = load_for_editing(&path).unwrap();
+        (dir, path, loaded)
+    }
 
-        let config = Config::default();
-        save_config(&config, &path).unwrap();
-
-        let loaded = load_config(&path).unwrap();
-        assert_eq!(config.server.listen_addr, loaded.server.listen_addr);
+    /// A save changes only what was changed: comments, unknown keys and the legacy use_libei stay.
+    #[test]
+    fn a_save_keeps_comments_unknown_keys_and_legacy_keys() {
+        let (_dir, path, loaded) = load(COMMENTED);
+        let mut edited = loaded.config.clone();
+        edited.clipboard.enabled = false;
+        let saved = save_edits(&loaded.config, &edited, loaded.text.as_deref(), &path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text, saved.text);
+        assert!(text.contains("# My server, set up by hand"));
+        assert!(text.contains("# keep this port: the firewall allows it"));
+        assert!(text.contains("use_libei = true"));
+        assert!(!text.contains("input_protocol"));
+        assert!(text.contains("[some_future_section]\nknob = 7"));
+        assert!(text.contains("[clipboard]\nenabled = false"));
+        assert!(text.contains(r#"listen_addr = "0.0.0.0:3390""#));
+        assert!(!load_for_editing(&path).unwrap().config.clipboard.enabled);
     }
 
     #[test]
-    fn test_expand_path() {
-        let expanded = expand_path("~/.config/test");
-        assert!(!expanded.to_string_lossy().starts_with('~'));
+    fn a_save_with_no_changes_leaves_the_text_alone() {
+        let (_dir, path, loaded) = load(COMMENTED);
+        save_edits(
+            &loaded.config,
+            &loaded.config,
+            loaded.text.as_deref(),
+            &path,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), COMMENTED);
     }
 
+    /// A value set in a section the file doesn't have yet adds that section.
     #[test]
-    fn test_get_user_config_path() {
-        let path = get_user_config_path();
-        assert!(path.to_string_lossy().contains("lamco-rdp-server"));
+    fn a_change_in_a_missing_section_adds_it() {
+        let (_dir, path, loaded) = load(COMMENTED);
+        let mut edited = loaded.config.clone();
+        edited.audio.opus_bitrate = 96_000;
+        save_edits(&loaded.config, &edited, loaded.text.as_deref(), &path).unwrap();
+        let reread = load_for_editing(&path).unwrap();
+        assert_eq!(reread.config.audio.opus_bitrate, 96_000);
+        assert!(reread.text.unwrap().contains("# My server, set up by hand"));
+    }
+
+    /// A first save writes the default file, with its header and the user's changes in it.
+    #[test]
+    fn a_first_save_writes_the_commented_defaults_with_the_changes() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sub").join("config.toml");
+        let loaded = load_for_editing(&path).unwrap();
+        assert!(loaded.text.is_none());
+        let mut edited = loaded.config.clone();
+        edited.clipboard.rate_limit_ms = 321;
+        save_edits(&loaded.config, &edited, None, &path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.lines().any(|l| l.trim_start().starts_with('#')));
+        assert_eq!(
+            load_for_editing(&path)
+                .unwrap()
+                .config
+                .clipboard
+                .rate_limit_ms,
+            321
+        );
+    }
+
+    /// A file that doesn't parse is reported, not replaced by defaults.
+    #[test]
+    fn a_file_that_does_not_parse_is_an_error() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[server\nlisten_addr = ").unwrap();
+        let err = load_for_editing(&path).unwrap_err();
+        assert!(err.contains("isn't a valid configuration"), "{err}");
     }
 }

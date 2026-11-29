@@ -29,12 +29,16 @@ use ironrdp_server::{ServerEvent, ServerEventSender, SoundServerFactory};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use crate::{audio::handler::PipeWireAudioHandler, config::AudioConfig};
+use crate::{
+    audio::{handler::PipeWireAudioHandler, route::AudioRoute},
+    config::AudioConfig,
+};
 
 pub struct LamcoSoundFactory {
     audio_config: AudioConfig,
     event_sender: Option<mpsc::UnboundedSender<ServerEvent>>,
     node_id: Option<u32>,
+    route: AudioRoute,
     enabled: bool,
 }
 
@@ -42,6 +46,7 @@ impl std::fmt::Debug for LamcoSoundFactory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LamcoSoundFactory")
             .field("node_id", &self.node_id)
+            .field("route", &self.route)
             .field("enabled", &self.enabled)
             .field("codec", &self.audio_config.codec)
             .finish()
@@ -60,6 +65,7 @@ impl LamcoSoundFactory {
             audio_config,
             event_sender: None,
             node_id,
+            route: AudioRoute::Own,
             enabled,
         }
     }
@@ -69,8 +75,16 @@ impl LamcoSoundFactory {
             audio_config: AudioConfig::default(),
             event_sender: None,
             node_id: None,
+            route: AudioRoute::Own,
             enabled: false,
         }
+    }
+
+    /// The handlers capture over `route`.
+    #[must_use]
+    pub fn with_route(mut self, route: AudioRoute) -> Self {
+        self.route = route;
+        self
     }
 
     pub fn set_node_id(&mut self, node_id: u32) {
@@ -106,13 +120,15 @@ impl SoundServerFactory for LamcoSoundFactory {
                 // Create handler anyway, it just won't be able to send audio
                 // This allows format negotiation to complete
                 let handler =
-                    PipeWireAudioHandler::new(self.audio_config.clone(), None, self.node_id);
+                    PipeWireAudioHandler::new(self.audio_config.clone(), None, self.node_id)
+                        .with_route(self.route.clone());
                 return Box::new(handler);
             }
         };
 
         let handler =
-            PipeWireAudioHandler::new(self.audio_config.clone(), Some(event_sender), self.node_id);
+            PipeWireAudioHandler::new(self.audio_config.clone(), Some(event_sender), self.node_id)
+                .with_route(self.route.clone());
         info!("Created PipeWire audio handler for RDPSND");
 
         Box::new(handler)

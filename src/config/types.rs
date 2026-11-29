@@ -6,11 +6,15 @@ use serde::{Deserialize, Serialize};
 
 /// Server configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ServerConfig {
     /// Address to listen on (e.g., "0.0.0.0:3389")
     pub listen_addr: String,
 
-    /// Maximum number of concurrent connections
+    /// Not used: the server serves one session at a time and this is only
+    /// logged at startup. A connection that arrives mid-session takes over
+    /// (without authentication, or once it passes NLA) or is refused (PAM),
+    /// according to `connection_policy` in `server/mod.rs`.
     pub max_connections: usize,
 
     /// Session timeout in seconds (0 = no timeout)
@@ -25,11 +29,57 @@ pub struct ServerConfig {
     #[serde(default)]
     pub view_only: bool,
 
+    /// When the server asks the desktop for its session: "at-start" (the default) asks as soon as
+    /// the server starts, so the one permission dialog appears while someone who started it is
+    /// likely at the screen; "on-connect" waits for the first client that has signed in, so
+    /// nothing is asked for or shared before anyone has connected. Once asked for, the session
+    /// stays for later connections, as in "at-start", unless `release_when_idle` is on. Either
+    /// way the server listens from the start, and a client sees a notice until the desktop is
+    /// there.
+    #[serde(default = "default_desktop_session")]
+    pub desktop_session: String,
+
+    /// Where the desktop offers a way in that raises no permission dialog, take it over the
+    /// portal's. Only COSMIC offers both: Its RemoteDesktop portal asks at the first start (and
+    /// again when it can't restore the grant), while the generic route (screen capture, virtual
+    /// keyboard, and a pointer through /dev/uinput) never asks. The cost is access to
+    /// /dev/uinput, a pointer that COSMIC maps to the focused output on a desktop with several,
+    /// and the clipboard through data-control rather than the portal. Off by default.
+    #[serde(default)]
+    pub prefer_no_dialog: bool,
+
+    /// With `desktop_session = "on-connect"`: Let the desktop session go once no client has been
+    /// connected for a minute, so the desktop shows no sharing indicator while nobody's
+    /// connected, and ask again when the next client has signed in. With a remembered
+    /// permission that's silent, but each reconnect after that minute waits for a new session,
+    /// and a desktop that no longer takes the remembered permission asks on its own screen. Off
+    /// by default: An RDP server keeps the session between connections, so a client that
+    /// reconnects finds the desktop at once. Has no effect in "at-start" mode, or on GNOME's
+    /// direct route, which is opened per connection anyway.
+    #[serde(default)]
+    pub release_when_idle: bool,
+
+    /// When a client signs in while the desktop is locked, unlock it. GNOME closes the remote
+    /// desktop as the screen locks and allows none until it's unlocked, so without this a lock,
+    /// including the idle lock after the last client has left, ends remote access until someone
+    /// unlocks it at the computer. Acts only when clients sign in (PAM or an NLA password), never
+    /// with no sign-in, and only at a sign-in: A client that was connected when the screen locked
+    /// is asked to reconnect and sign in, so a lock made at the computer isn't undone behind the
+    /// back of whoever made it. After "Switch user" the sign-in also switches the seat back to the
+    /// desktop's session, but only from a login screen, never from another person's session. On
+    /// by default.
+    #[serde(default = "default_true")]
+    pub unlock_on_sign_in: bool,
+
     /// Per-transport configuration. Back-compat: if absent, a default-enabled
     /// TCP transport is synthesized from `listen_addr`. See
     /// `crate::transport::TransportsConfig`.
     #[serde(default)]
     pub transports: crate::transport::TransportsConfig,
+}
+
+fn default_desktop_session() -> String {
+    "at-start".to_string()
 }
 
 impl Default for ServerConfig {
@@ -40,6 +90,10 @@ impl Default for ServerConfig {
             session_timeout: 0,
             use_portals: true,
             view_only: false,
+            desktop_session: default_desktop_session(),
+            prefer_no_dialog: false,
+            release_when_idle: false,
+            unlock_on_sign_in: true,
             transports: crate::transport::TransportsConfig::default(),
         }
     }
@@ -47,6 +101,7 @@ impl Default for ServerConfig {
 
 /// Security and authentication configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SecurityConfig {
     /// Path to TLS certificate file
     pub cert_path: PathBuf,
@@ -62,7 +117,8 @@ pub struct SecurityConfig {
     /// Security mode: "tls", "hybrid", "auto", "rdp"
     /// - "tls": TLS-only (standard SSL security)
     /// - "hybrid": NLA/CredSSP (Network Level Authentication)
-    /// - "auto": hybrid when credentials are configured, tls otherwise
+    /// - "auto": hybrid when credssp_credentials are configured (and auth is
+    ///   not PAM), tls otherwise
     /// - "rdp" (alias "none"): Standard RDP Security — no TLS, no encryption.
     ///   Required by Hyper-V Enhanced Session Mode (VMConnect speaks plaintext
     ///   RDP). Only safe over hypervisor-isolated transports (vsock) or loopback.
@@ -83,15 +139,59 @@ pub struct SecurityConfig {
     /// PAM. Leave None for tls-only operation.
     #[serde(default)]
     pub credssp_credentials: Option<CredsspCredentials>,
+
+    /// Whether the Flatpak asks the Secret portal for the key its restore tokens are
+    /// encrypted with. See [`SecretPortalMode`].
+    #[serde(default)]
+    pub secret_portal: SecretPortalMode,
+}
+
+/// How the Flatpak uses the Secret portal, which hands out a per-app secret the desktop's
+/// keyring (GNOME Keyring, KDE Wallet) holds. A locked keyring answers only after the user
+/// unlocks it in a dialog, which an unattended start can't wait for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SecretPortalMode {
+    /// Ask, and wait up to 5 s at startup. If the keyring hasn't answered by then, start
+    /// with the machine key and switch to the portal's key when the keyring is unlocked.
+    #[default]
+    Auto,
+    /// Ask, and wait at startup until the keyring answers.
+    Always,
+    /// Don't ask: no unlock dialog, and tokens use the machine key.
+    Never,
 }
 
 /// Pre-loaded credentials used by IronRDP's CredSSP/NTLM acceptor.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// The password belongs in the secret store (`--set-nla-password`); an empty
+/// `password` here means "read it from there". A password written here still
+/// works but the server warns that it is stored in plain text.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct CredsspCredentials {
     pub username: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub password: String,
     #[serde(default)]
     pub domain: Option<String>,
+}
+
+/// Never prints the password: the configuration is logged with `{:?}` at debug level.
+impl std::fmt::Debug for CredsspCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredsspCredentials")
+            .field("username", &self.username)
+            .field(
+                "password",
+                &if self.password.is_empty() {
+                    ""
+                } else {
+                    "(set, not shown)"
+                },
+            )
+            .field("domain", &self.domain)
+            .finish()
+    }
 }
 
 fn default_security_mode() -> String {
@@ -105,9 +205,10 @@ impl Default for SecurityConfig {
             key_path: super::default_key_path(),
             enable_nla: false,
             security_mode: "auto".to_string(),
-            auth_method: "none".to_string(),
+            auth_method: "pam".to_string(),
             require_tls_13: false,
             credssp_credentials: None,
+            secret_portal: SecretPortalMode::Auto,
         }
     }
 }
@@ -119,6 +220,7 @@ impl Default for SecurityConfig {
 /// - Bitrate: `egfx.h264_bitrate`
 /// - Damage tracking: `damage_tracking.*`
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct VideoConfig {
     /// Target frames per second
     pub target_fps: u32,
@@ -142,6 +244,7 @@ impl Default for VideoConfig {
 /// These settings are only relevant when the portal-generic strategy is active
 /// (i.e., direct Wayland compositor access, not Portal-based capture).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CaptureProtocolConfig {
     /// Capture protocol preference: "auto", "ext", "wlr"
     /// - "auto": Auto-detect best available (ext preferred, wlr fallback)
@@ -232,6 +335,7 @@ impl Default for CaptureProtocolConfig {
 
 /// Input handling configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct InputConfig {
     /// Input injection protocol: "auto", "libei", "wlr"
     ///
@@ -298,15 +402,12 @@ impl InputConfig {
             // "auto" — compositor-dependent
             _ => {
                 use crate::compositor::CompositorType;
-                // COSMIC is listed even though its RemoteDesktop portal has not shipped yet
-                // (cosmic-comp #2442, xdg-desktop-portal-cosmic #317). It has no
-                // wlr-virtual-pointer and never will (Smithay #1350), so wlr is not a
-                // future for it: EIS is the only portal-mediated input path it can get.
-                // Selecting libei here is inert until that portal lands, because the
-                // portal-generic branch that currently drives COSMIC (video plus keyboard
-                // plus the uinput pointer) is chosen earlier and does not consult this
-                // preference. Once the portal does land, that branch stops matching, and
-                // without COSMIC in this list every remaining strategy would be skipped and
+                // COSMIC has no wlr-virtual-pointer and never will (Smithay #1350), so EIS is
+                // the only portal-mediated input path it can get. Its RemoteDesktop portal
+                // shipped in epoch 1.7, and since then the portal-generic branch (video plus
+                // keyboard plus the uinput pointer, chosen earlier) matches it only with
+                // server.prefer_no_dialog; otherwise COSMIC takes libei through that portal,
+                // and without COSMIC in this list every remaining strategy would be skipped and
                 // the session would silently drop to view-only ScreenCast.
                 matches!(
                     compositor,
@@ -332,6 +433,7 @@ impl Default for InputConfig {
 
 /// Clipboard configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ClipboardConfig {
     /// Enable clipboard synchronization
     pub enabled: bool,
@@ -344,7 +446,8 @@ pub struct ClipboardConfig {
     #[serde(default = "default_rate_limit_ms")]
     pub rate_limit_ms: u64,
 
-    /// Allowed MIME types (empty = all types allowed)
+    /// The kinds of content that cross the connection, named by MIME type; empty lets everything
+    /// through. See `crate::clipboard::type_filter` for how entries match.
     pub allowed_types: Vec<String>,
 
     /// Clipboard protocol preference: "auto", "ext", "wlr"
@@ -412,7 +515,43 @@ pub struct ClipboardConfig {
     /// Default: ~/Downloads
     #[serde(default)]
     pub file_transfer_download_dir: Option<std::path::PathBuf>,
+
+    /// Where files pasted from the client are kept. See [`PastedFileStorage`].
+    pub pasted_files: PastedFileStorage,
+
+    /// Hours a pasted file is kept before it's deleted (default 24). 0 keeps it until logout with
+    /// `pasted_files = "session"`, and with no time limit with `"disk"`. Nothing is deleted when the
+    /// client disconnects, when a new paste replaces the clipboard or when the server restarts, so an
+    /// app that keeps pointing at a pasted file finds it for this long.
+    pub pasted_file_hours: u32,
 }
+
+/// Where files pasted from the client are kept, in every package: the Flatpak, the Snap and a native
+/// install (whose FUSE files are copied there so they stay readable after the client leaves).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PastedFileStorage {
+    /// In memory, in the user's runtime directory (`/run/user/<uid>`), which only the user can read
+    /// and which is emptied at logout. Nothing pasted reaches the disk. A file is kept only if there
+    /// is room; when there isn't, the oldest pastes go first.
+    #[default]
+    Session,
+    /// On disk, in the user's cache folder, so pasted files outlive a logout. They still go after
+    /// `pasted_file_hours`.
+    Disk,
+}
+
+impl std::fmt::Display for PastedFileStorage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Session => "session",
+            Self::Disk => "disk",
+        })
+    }
+}
+
+/// Default for `clipboard.pasted_file_hours`.
+pub const DEFAULT_PASTED_FILE_HOURS: u32 = 24;
 
 impl Default for ClipboardConfig {
     fn default() -> Self {
@@ -427,6 +566,8 @@ impl Default for ClipboardConfig {
             strategy_override: None,
             file_transfer_mode: None,
             file_transfer_download_dir: None,
+            pasted_files: PastedFileStorage::Session,
+            pasted_file_hours: DEFAULT_PASTED_FILE_HOURS,
         }
     }
 }
@@ -436,7 +577,11 @@ fn default_rate_limit_ms() -> u64 {
 }
 
 /// Multi-monitor configuration
+///
+/// Loaded and saved, but the server reads neither field: `display.monitors` decides what is
+/// presented. GUI-AND-TUNING-PLAN-2026-11-21 section 5 wires them as an upper bound on it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MultiMonitorConfig {
     /// Enable multi-monitor support
     pub enabled: bool,
@@ -456,6 +601,7 @@ impl Default for MultiMonitorConfig {
 
 /// Performance tuning configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PerformanceConfig {
     /// Number of encoder threads (0 = auto)
     pub encoder_threads: usize,
@@ -466,7 +612,9 @@ pub struct PerformanceConfig {
     /// Size of the frame buffer pool
     pub buffer_pool_size: usize,
 
-    /// Enable zero-copy operations where possible
+    /// Let capture take DMA-BUF buffers from the compositor where the GPU supports it (default:
+    /// true). Off forces memory buffers (MemFd), for a GPU or driver whose DMA-BUF delivers no or
+    /// broken frames.
     pub zero_copy: bool,
 
     /// Adaptive FPS configuration (Premium feature)
@@ -476,6 +624,30 @@ pub struct PerformanceConfig {
     /// Latency governor configuration (Premium feature)
     #[serde(default)]
     pub latency: LatencyConfig,
+
+    /// Cap adaptive FPS to `adaptive_fps.min_fps` while live session health
+    /// shows the platform is struggling (a sustained direct-scanout freeze or
+    /// a frame-ack stall), instead of encoding at the same rate as a healthy
+    /// session. Has no effect while healthy. A software-rendered compositor on
+    /// its own does not cap the rate: it says nothing about encode headroom.
+    #[serde(default = "default_health_aware_backoff")]
+    pub health_aware_backoff: bool,
+
+    /// While a compositor that keeps sending frames shows a still desktop, take
+    /// one captured frame per this many milliseconds instead of every frame, so
+    /// the frames nothing changed in are never copied or compared. The capture
+    /// returns to full rate at the first change, and at any client input. 0
+    /// takes every frame.
+    #[serde(default = "default_idle_capture_interval_ms")]
+    pub idle_capture_interval_ms: u32,
+}
+
+fn default_idle_capture_interval_ms() -> u32 {
+    100
+}
+
+fn default_health_aware_backoff() -> bool {
+    true
 }
 
 impl Default for PerformanceConfig {
@@ -487,6 +659,8 @@ impl Default for PerformanceConfig {
             zero_copy: true,
             adaptive_fps: AdaptiveFpsConfig::default(),
             latency: LatencyConfig::default(),
+            health_aware_backoff: default_health_aware_backoff(),
+            idle_capture_interval_ms: default_idle_capture_interval_ms(),
         }
     }
 }
@@ -515,6 +689,7 @@ impl Default for PerformanceConfig {
 /// - Modern client supporting H.264 High Profile
 /// - Sufficient GPU headroom for encoding
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AdaptiveFpsConfig {
     /// Enable adaptive FPS (false = fixed FPS)
     #[serde(default = "default_true")]
@@ -577,6 +752,7 @@ impl Default for AdaptiveFpsConfig {
 /// - Balanced: <100ms (general desktop)
 /// - Quality: <300ms (photo/video editing)
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LatencyConfig {
     /// Latency mode: "interactive", "balanced", "quality"
     #[serde(default = "default_latency_mode")]
@@ -643,14 +819,17 @@ impl Default for LatencyConfig {
 /// - Hidden: No cursor (touch/pen)
 /// - Predictive: Physics-based prediction (compensates for latency)
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CursorConfig {
     /// Cursor rendering mode: "metadata", "painted", "hidden", "predictive"
     #[serde(default = "default_cursor_mode")]
     pub mode: String,
 
-    /// Enable automatic mode selection based on latency
-    /// When true, switches to predictive mode if latency exceeds threshold
-    #[serde(default = "default_true")]
+    /// Switch to predictive mode while latency exceeds the threshold. Off by
+    /// default: clients that draw the cursor themselves (mstsc, the Android
+    /// RD Client) already show it where the user points, and predicted
+    /// positions, extrapolated from the server's older view, pull it back.
+    #[serde(default)]
     pub auto_mode: bool,
 
     /// Latency threshold (ms) above which to enable predictive mode
@@ -682,7 +861,7 @@ impl Default for CursorConfig {
     fn default() -> Self {
         Self {
             mode: "metadata".to_string(),
-            auto_mode: true,
+            auto_mode: false,
             predictive_latency_threshold_ms: 100,
             cursor_update_fps: 60,
             predictor: CursorPredictorConfig::default(),
@@ -696,6 +875,7 @@ impl Default for CursorConfig {
 /// Uses velocity and acceleration tracking to predict where the cursor
 /// will be N milliseconds in the future.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CursorPredictorConfig {
     /// Number of samples to keep in history for velocity calculation
     #[serde(default = "default_history_size")]
@@ -803,6 +983,7 @@ impl Default for LoggingConfig {
 
 /// Video pipeline configuration
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct VideoPipelineConfig {
     /// Frame processor configuration
     pub processor: ProcessorConfig,
@@ -816,6 +997,7 @@ pub struct VideoPipelineConfig {
 
 /// Frame processor configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProcessorConfig {
     /// Target frame rate (FPS)
     pub target_fps: u32,
@@ -838,6 +1020,7 @@ pub struct ProcessorConfig {
 
 /// Frame dispatcher configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DispatcherConfig {
     /// Channel buffer size per stream
     pub channel_size: usize,
@@ -863,6 +1046,7 @@ pub struct DispatcherConfig {
 
 /// Bitmap converter configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ConverterConfig {
     /// Buffer pool size
     pub buffer_pool_size: usize,
@@ -917,6 +1101,7 @@ impl Default for ConverterConfig {
 
 /// EGFX (Graphics Pipeline Extension) configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct EgfxConfig {
     /// Enable EGFX graphics pipeline
     pub enabled: bool,
@@ -948,6 +1133,17 @@ pub struct EgfxConfig {
     /// - "avc420": Always use AVC420 (4:2:0 chroma), even if AVC444 is available
     /// - "avc444": Prefer AVC444 (4:4:4 chroma) for superior text/UI rendering
     pub codec: String,
+
+    /// OpenH264 content tuning: "camera" (default) or "screen".
+    /// - "camera": keeps AVC444's switches between the main and aux pictures
+    ///   as P-frames. On debway with mstsc it cut keyframes from 10.8% to 4.4%
+    ///   of frames with no visible text difference (Greg, 2026-09-26); an
+    ///   automated 2x-zoom comparison on 09-24 measured text 1.9 dB lower.
+    /// - "screen": tuned for text and UI, but codes every such switch as an IDR.
+    ///
+    /// Software encoding only; hardware encoders ignore it.
+    #[serde(default = "default_h264_content_mode")]
+    pub h264_content_mode: String,
 
     /// Quality parameter range
     pub qp_min: u8,
@@ -1020,6 +1216,10 @@ pub struct EgfxConfig {
     #[serde(default)]
     pub encoding_adaptation: crate::performance::EncodingAdaptationConfig,
 
+    /// Mixed-codec frames: lossless ClearCodec tiles beside H.264
+    #[serde(default)]
+    pub multicodec: crate::multicodec::MulticodecConfig,
+
     /// Force auxiliary IDR when reintroducing after omission
     /// true: Safe mode, but with single encoder forces Main to IDR too!
     /// false: Required for single encoder to allow Main P-frames (PRODUCTION)
@@ -1048,6 +1248,10 @@ fn default_periodic_idr_interval() -> u32 {
     5 // 5 seconds - clears artifacts regularly without excessive bandwidth
 }
 
+fn default_h264_content_mode() -> String {
+    "camera".to_string()
+}
+
 fn default_color_matrix() -> String {
     "auto".to_string()
 }
@@ -1071,6 +1275,7 @@ impl Default for EgfxConfig {
             frame_ack_timeout: 5000,
             periodic_idr_interval: 5, // Force IDR every 5 seconds to clear artifacts
             codec: "auto".to_string(), // Use best available (AVC444 if supported, else AVC420)
+            h264_content_mode: default_h264_content_mode(),
             qp_min: 10,
             qp_max: 40,
             qp_default: 23,
@@ -1085,6 +1290,7 @@ impl Default for EgfxConfig {
             avc444_aux_change_threshold: 0.05, // 5% pixels changed
             avc444_force_aux_idr_on_return: false, // Must be false for single encoder
             encoding_adaptation: crate::performance::EncodingAdaptationConfig::default(),
+            multicodec: crate::multicodec::MulticodecConfig::default(),
         }
     }
 }
@@ -1126,6 +1332,7 @@ impl Default for EgfxConfig {
 ///
 /// This matches FreeRDP's approach (16x16 tiles) for reliable detection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DamageTrackingConfig {
     /// Enable damage region detection
     ///
@@ -1133,11 +1340,16 @@ pub struct DamageTrackingConfig {
     /// significantly reducing bandwidth for static content.
     pub enabled: bool,
 
-    /// Detection method: "pipewire", "diff", "hybrid"
+    /// Detection method: "hybrid" (default), "pipewire", "diff"
     ///
-    /// - "diff": CPU-based pixel differencing (most compatible)
-    /// - "pipewire": Use PipeWire damage hints if available
-    /// - "hybrid": Combine both methods
+    /// - "hybrid": use the compositor's damage hints, cross-checked every
+    ///   ~2 s against a pixel diff; hints that keep disagreeing are dropped
+    ///   for the rest of the connection
+    /// - "pipewire": always trust the compositor's damage hints (no
+    ///   cross-check)
+    /// - "diff": ignore compositor hints and pixel-diff every frame
+    ///
+    /// All three pixel-diff frames that arrive without hints.
     pub method: String,
 
     /// Tile size for differencing (pixels)
@@ -1145,7 +1357,9 @@ pub struct DamageTrackingConfig {
     /// Smaller values = more sensitive, more CPU overhead
     /// Larger values = less sensitive, less CPU overhead
     ///
-    /// Recommended: 32 for text work, 64 for general use, 128 for video
+    /// The default of 16 matches FreeRDP's damage granularity and catches
+    /// single-character edits; 32 or 64 halve or quarter the diff cost on
+    /// large screens at the price of coarser regions.
     #[serde(default = "default_tile_size")]
     pub tile_size: usize,
 
@@ -1244,7 +1458,7 @@ impl Default for DamageTrackingConfig {
     fn default() -> Self {
         Self {
             enabled: true, // Enable by default for bandwidth savings
-            method: "diff".to_string(),
+            method: "hybrid".to_string(),
             tile_size: default_tile_size(),
             diff_threshold: default_diff_threshold(),
             pixel_threshold: default_pixel_threshold(),
@@ -1257,83 +1471,13 @@ impl Default for DamageTrackingConfig {
     }
 }
 
-/// Hardware encoding configuration
-///
-/// Supports multiple GPU backends:
-/// - Vulkan Video: cross-vendor (NVIDIA, Intel, AMD) via VK_KHR_video_encode_h264
-/// - NVENC: NVIDIA GPUs via Video Codec SDK
-/// - VA-API: Intel (iHD/i965) and AMD (radeonsi) GPUs
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HardwareEncodingConfig {
-    /// Enable hardware-accelerated encoding
-    pub enabled: bool,
-
-    /// VA-API device path (for Intel/AMD GPUs)
-    pub vaapi_device: PathBuf,
-
-    /// Enable zero-copy DMA-BUF path when hardware encoder supports it
-    pub enable_dmabuf_zerocopy: bool,
-
-    /// Fallback to software encoding if hardware fails
-    pub fallback_to_software: bool,
-
-    /// Encoder quality preset: "speed", "balanced", "quality"
-    /// - speed: Low latency, lower quality (3 Mbps)
-    /// - balanced: Good balance of quality and latency (5 Mbps)
-    /// - quality: Best quality, higher latency (10 Mbps)
-    pub quality_preset: String,
-
-    /// Prefer NVENC over VA-API when both are available
-    /// NVENC typically has lower latency but requires NVIDIA GPU
-    /// Ignored when backend_priority is set.
-    #[serde(default = "default_prefer_nvenc")]
-    pub prefer_nvenc: bool,
-
-    /// Backend priority order. First available backend wins.
-    /// Valid values: "vulkan-video", "nvenc", "vaapi"
-    /// When empty or absent, uses default: vulkan-video > nvenc > vaapi.
-    #[serde(default = "default_backend_priority")]
-    pub backend_priority: Vec<String>,
-
-    /// Vulkan device selection: "auto" (default), "discrete", "integrated",
-    /// or a substring of the device name (e.g. "RTX 4060")
-    #[serde(default = "default_vulkan_device")]
-    pub vulkan_device: String,
-}
-
-fn default_prefer_nvenc() -> bool {
-    true
-}
-
-fn default_backend_priority() -> Vec<String> {
-    vec![
-        "vulkan-video".to_string(),
-        "nvenc".to_string(),
-        "vaapi".to_string(),
-    ]
-}
-
-fn default_vulkan_device() -> String {
-    "auto".to_string()
-}
-
-impl Default for HardwareEncodingConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            vaapi_device: PathBuf::from("/dev/dri/renderD128"),
-            enable_dmabuf_zerocopy: true,
-            fallback_to_software: true,
-            quality_preset: "balanced".to_string(),
-            prefer_nvenc: true,
-            backend_priority: default_backend_priority(),
-            vulkan_device: default_vulkan_device(),
-        }
-    }
-}
+/// The engine's hardware encoding configuration, shared with the console
+/// and the session host (`lamco_encoder_engine::config`).
+pub use lamco_encoder_engine::config::{HardwareEncodingConfig, VAAPI_DEVICE_AUTO};
 
 /// Display control configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DisplayConfig {
     /// Allow dynamic resolution changes
     pub allow_resize: bool,
@@ -1341,7 +1485,11 @@ pub struct DisplayConfig {
     /// Allowed resolutions (empty = all allowed)
     pub allowed_resolutions: Vec<String>,
 
-    /// DPI scaling support
+    /// Give a client's display scale to the desktop it's viewing.
+    ///
+    /// Only a GNOME 50 or later virtual monitor (a headless session) can take one.
+    /// On a real monitor the scale is the local user's, so it stays as it is. The
+    /// monitor keeps the last scale asked for until a client asks for another.
     pub dpi_aware: bool,
 
     /// Buffer transform handling.
@@ -1380,6 +1528,28 @@ pub struct DisplayConfig {
     /// this would wash the image out). Requires `color_management`.
     #[serde(default)]
     pub hdr_tone_mapping: bool,
+
+    /// Which of the host's outputs a connection presents to its client.
+    /// Every output stays captured either way. The default presents as many as
+    /// the client announces monitors.
+    #[serde(default)]
+    pub monitors: MonitorPresentation,
+}
+
+/// How many of the captured outputs one connection presents.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MonitorPresentation {
+    /// Present as many outputs as the client announces monitors, the primary
+    /// first, and the primary alone for a client that announces none. A client
+    /// given every output of a multi-output host would get a canvas twice its
+    /// size, with the second output past its right edge.
+    #[default]
+    Client,
+    /// Present the primary output alone, whatever the client has.
+    Primary,
+    /// Present every output to every client.
+    All,
 }
 
 fn default_frame_transform() -> String {
@@ -1397,12 +1567,14 @@ impl Default for DisplayConfig {
             output_management: true,
             resize_drives_output_mode: true,
             hdr_tone_mapping: false,
+            monitors: MonitorPresentation::default(),
         }
     }
 }
 
 /// Advanced video pipeline configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AdvancedVideoConfig {
     /// Enable encoder frame skipping
     pub enable_frame_skip: bool,
@@ -1430,6 +1602,7 @@ impl Default for AdvancedVideoConfig {
 
 /// Audio configuration (RDPSND)
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AudioConfig {
     /// Enable audio support
     #[serde(default = "default_audio_enabled")]
@@ -1438,7 +1611,9 @@ pub struct AudioConfig {
     /// Preferred codec ("opus", "pcm", "adpcm", "auto")
     /// - "opus": High quality, low bandwidth (recommended)
     /// - "pcm": Uncompressed, highest quality but bandwidth-heavy
-    /// - "adpcm": Legacy compatibility, moderate compression
+    /// - "adpcm": IMA ADPCM, about a quarter of PCM's bandwidth, for Windows
+    ///   clients without Opus; FreeRDP can't decode it, so its clients get no
+    ///   sound with this setting
     /// - "auto": Let client choose best supported codec
     #[serde(default = "default_audio_codec")]
     pub codec: String,
@@ -1498,11 +1673,130 @@ impl Default for AudioConfig {
     }
 }
 
+/// Microphone redirection configuration (MS-RDPEAI/AUDIN)
+///
+/// Distinct from [`AudioConfig`] (RDPSND, server-to-client audio output):
+/// this is the reverse direction, client microphone to a Linux virtual
+/// input device, with different defaults and no codec choice (the crate
+/// only offers PCM — see `ironrdp_rdpeai::server::RdpeaiServerBackend`'s
+/// own doc comment on why decoding compressed formats is out of scope).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioInputConfig {
+    /// Enable microphone redirection. On by default: it only offers the
+    /// channel, and the client still decides whether to send its microphone
+    /// (mstsc's "Record from this computer", FreeRDP's `/microphone`). While
+    /// a client records, its microphone is the desktop's default source.
+    #[serde(default = "default_audio_input_enabled")]
+    pub enabled: bool,
+
+    /// Sample rate in Hz offered to the client (8000, 16000, 22050, 44100, 48000)
+    #[serde(default = "default_audio_input_sample_rate")]
+    pub sample_rate: u32,
+
+    /// Number of channels offered (1 = mono, 2 = stereo). Mono by default —
+    /// typical for a microphone, unlike [`AudioConfig`]'s stereo default.
+    #[serde(default = "default_audio_input_channels")]
+    pub channels: u8,
+
+    /// Frame duration in milliseconds requested via the Open PDU's
+    /// `frames_per_packet` (10, 20, 40, 60).
+    #[serde(default = "default_audio_input_frame_ms")]
+    pub frame_ms: u32,
+}
+
+fn default_audio_input_enabled() -> bool {
+    true
+}
+
+fn default_audio_input_sample_rate() -> u32 {
+    48000
+}
+
+fn default_audio_input_channels() -> u8 {
+    1
+}
+
+fn default_audio_input_frame_ms() -> u32 {
+    20
+}
+
+impl Default for AudioInputConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_audio_input_enabled(),
+            sample_rate: default_audio_input_sample_rate(),
+            channels: default_audio_input_channels(),
+            frame_ms: default_audio_input_frame_ms(),
+        }
+    }
+}
+
+/// Sideband UDP multitransport configuration (MS-RDPEMT/MS-RDPEUDP, via
+/// `ironrdp_server::RdpServerBuilder::with_udp_transport`).
+///
+/// Distinct from `server.transports` (`crate::transport::TransportsConfig`):
+/// that governs which listeners accept *new* incoming connections (TCP,
+/// Unix, vsock, WebSocket). This is a secondary, per-connection sideband
+/// the server bootstraps *after* an RDP connection already exists over one
+/// of those listeners (MS-RDPBCGR 2.2.15.1's Initiate Multitransport
+/// Request) — never a connection entry point of its own.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UdpTransportConfig {
+    /// Offer the sideband UDP transport to clients that support it.
+    /// Defaults to `false`. Only the graphics pipeline moves onto it; sound,
+    /// input and the clipboard stay on TCP, and there is no lossy UDP. With
+    /// mstsc it carried every frame of a session on 2026-09-28; whether a
+    /// session moved is in the log, at INFO, from `runtime::udp_report`.
+    #[serde(default = "default_udp_transport_enabled")]
+    pub enabled: bool,
+
+    /// UDP bind address for the sideband transport, e.g. "0.0.0.0:3389".
+    /// `None` (the default) reuses `server.listen_addr` verbatim — same
+    /// host, same port number. This matches MS-RDPEUDP 2.1's own normative
+    /// default: "The default port for incoming UDP connection requests on
+    /// the terminal server is port 3389. All of the RDP traffic over UDP is
+    /// handled by this single port." TCP and UDP are independent port
+    /// namespaces, so reusing the same port number is not a conflict with
+    /// the TCP listener.
+    #[serde(default)]
+    pub bind_addr: Option<String>,
+}
+
+fn default_udp_transport_enabled() -> bool {
+    false
+}
+
+impl Default for UdpTransportConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_udp_transport_enabled(),
+            bind_addr: None,
+        }
+    }
+}
+
+impl UdpTransportConfig {
+    /// Resolve the effective UDP bind address: `bind_addr` if set, else
+    /// `listen_addr` (the TCP listener's own address) verbatim. Returns
+    /// `None` if the resolved string doesn't parse as a socket address;
+    /// the caller decides whether/how to log that.
+    pub fn resolve_bind_addr(&self, listen_addr: &str) -> Option<std::net::SocketAddr> {
+        self.bind_addr
+            .as_deref()
+            .unwrap_or(listen_addr)
+            .parse()
+            .ok()
+    }
+}
+
 /// GUI state configuration (persisted between sessions)
 ///
 /// Stores UI preferences that should persist across GUI restarts.
 /// This is optional and not required for server operation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GuiStateConfig {
     /// Enable expert mode (shows advanced options)
     #[serde(default)]
@@ -1545,13 +1839,19 @@ pub struct GuiStateConfig {
     /// Close behavior: true = closing GUI stops server (default), false = GUI closes but server keeps running
     #[serde(default = "default_true")]
     pub close_stops_server: bool,
+
+    /// Whether the GUI has set the server to start when the user logs in (default: false). The start
+    /// itself is arranged outside this file, per package; this records what was last arranged.
+    #[serde(default)]
+    pub start_at_login: bool,
 }
 
-/// Notification configuration (Flatpak portal notifications)
+/// Notification configuration (Notification portal)
 ///
 /// Controls which server events trigger desktop notifications.
-/// Only effective in Flatpak mode — native installs use logs.
+/// Only effective in the Snap and the Flatpak; native installs use logs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NotificationConfig {
     /// Notify on server errors (default: true)
     #[serde(default = "default_true")]
@@ -1560,6 +1860,10 @@ pub struct NotificationConfig {
     /// Notify on certificate expiry warnings (default: true)
     #[serde(default = "default_true")]
     pub on_cert_expiry: bool,
+
+    /// Notify when a client connects to this desktop and when it leaves (default: true)
+    #[serde(default = "default_true")]
+    pub on_connect: bool,
 }
 
 impl Default for NotificationConfig {
@@ -1567,12 +1871,14 @@ impl Default for NotificationConfig {
         Self {
             on_error: true,
             on_cert_expiry: true,
+            on_connect: true,
         }
     }
 }
 
 /// Monitoring and metrics exposure configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MonitoringConfig {
     /// Enable performance snapshot collection
     #[serde(default = "default_true")]
@@ -1583,8 +1889,12 @@ pub struct MonitoringConfig {
     #[serde(default = "default_snapshot_interval")]
     pub snapshot_interval_secs: u32,
 
+    /// Serve Prometheus `/metrics` and a JSON `/health` over HTTP at `metrics_bind`. Off by
+    /// default; needs a build with the `metrics-server` feature.
+    #[serde(default)]
+    pub metrics_endpoint: bool,
+
     /// Bind address for the HTTP metrics server (Prometheus + /health).
-    /// Only used when the `metrics-server` feature is enabled.
     #[serde(default = "default_metrics_bind")]
     pub metrics_bind: String,
 }
@@ -1602,6 +1912,7 @@ impl Default for MonitoringConfig {
         Self {
             enabled: true,
             snapshot_interval_secs: default_snapshot_interval(),
+            metrics_endpoint: false,
             metrics_bind: default_metrics_bind(),
         }
     }
@@ -1616,16 +1927,20 @@ impl Default for MonitoringConfig {
 /// `dump_h264_to`: when set, every encoded frame's raw Annex B bytes are
 /// appended to this file. The result is a valid H.264 elementary stream that
 /// can be analyzed offline with `ffmpeg -i <file> -f null -` or `ffprobe`.
-/// One file per server start; rotate manually if it grows large.
+/// With AVC444 the Aux view, a second stream, goes to the same path with
+/// `.aux` added. One file (or pair) per server start; rotate manually if it
+/// grows large.
 ///
 /// `decode_self_test`: when true, every encoded frame is also decoded by an
 /// in-process OpenH264 decoder. Decoder rejection emits a WARN with bytes
 /// length and frame label. Confirms that the encoder produced parseable
 /// H.264 independent of any RDP client's decoder.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct DiagnosticsConfig {
     /// Path to a file that will receive raw Annex B H.264 bytes for every
-    /// encoded frame (Main stream for AVC444, single stream for AVC420).
+    /// encoded frame (Main stream for AVC444, single stream for AVC420; the
+    /// AVC444 Aux stream goes to this path with `.aux` added).
     /// `None` disables. Parent directory must exist.
     #[serde(default)]
     pub dump_h264_to: Option<std::path::PathBuf>,
@@ -1634,6 +1949,34 @@ pub struct DiagnosticsConfig {
     /// `false` disables. Cost: one extra decode per encode.
     #[serde(default)]
     pub decode_self_test: bool,
+}
+
+/// Automated mitigations applied at startup for known-risky capability
+/// combinations detected by capability probing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CapabilitiesConfig {
+    /// When capability probing detects the hardware encoding GPU differs
+    /// from the desktop's display GPU (the "Hardware encoding GPU"
+    /// degradation), automatically apply the known `GSK_RENDERER=cairo`
+    /// workaround for the GTK4 crash risk that mismatch causes: write
+    /// `~/.config/environment.d/99-lamco-no-3d-gpu-mismatch.conf` for future
+    /// logins, and `systemctl --user set-environment` it for the current
+    /// session. Default on; disable if you manage `GSK_RENDERER` yourself.
+    #[serde(default = "default_auto_mitigate_gpu_mismatch")]
+    pub auto_mitigate_gpu_mismatch: bool,
+}
+
+fn default_auto_mitigate_gpu_mismatch() -> bool {
+    true
+}
+
+impl Default for CapabilitiesConfig {
+    fn default() -> Self {
+        Self {
+            auto_mitigate_gpu_mismatch: default_auto_mitigate_gpu_mismatch(),
+        }
+    }
 }
 
 fn default_log_filter() -> String {
@@ -1659,6 +2002,7 @@ impl Default for GuiStateConfig {
             log_auto_scroll: true,
             log_filter_level: "info".to_string(),
             close_stops_server: true,
+            start_at_login: false,
         }
     }
 }
@@ -1749,5 +2093,37 @@ mod tests {
         // New config without legacy field stays auto
         let config = InputConfig::default();
         assert_eq!(config.effective_protocol(), "auto");
+    }
+
+    #[test]
+    fn udp_transport_disabled_by_default() {
+        assert!(!UdpTransportConfig::default().enabled);
+    }
+
+    #[test]
+    fn udp_transport_bind_addr_defaults_to_listen_addr() {
+        let config = UdpTransportConfig::default();
+        assert_eq!(
+            config.resolve_bind_addr("127.0.0.1:3389"),
+            Some("127.0.0.1:3389".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn udp_transport_bind_addr_override_takes_precedence() {
+        let config = UdpTransportConfig {
+            bind_addr: Some("0.0.0.0:4000".to_string()),
+            ..UdpTransportConfig::default()
+        };
+        assert_eq!(
+            config.resolve_bind_addr("127.0.0.1:3389"),
+            Some("0.0.0.0:4000".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn udp_transport_bind_addr_invalid_listen_addr_returns_none() {
+        let config = UdpTransportConfig::default();
+        assert_eq!(config.resolve_bind_addr("not-an-address"), None);
     }
 }

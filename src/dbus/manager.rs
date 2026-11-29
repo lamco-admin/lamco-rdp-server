@@ -22,7 +22,7 @@ use std::{
 };
 
 use tokio::sync::mpsc;
-use zbus::{interface, zvariant::Value};
+use zbus::{Connection, Variant, fdo, interface, message::Header};
 
 use super::{ClientInfo, SharedServerState};
 use crate::health::snapshot_collector::SnapshotCollector;
@@ -30,8 +30,6 @@ use crate::health::snapshot_collector::SnapshotCollector;
 /// Commands sent from D-Bus manager to the server runtime
 #[derive(Debug)]
 pub enum ServerCommand {
-    /// Reload configuration from disk
-    ReloadConfig,
     /// Disconnect a specific client by ID
     DisconnectClient { client_id: String, reason: String },
 }
@@ -44,9 +42,6 @@ pub struct RdpServerManager {
     /// Shared server state
     state: SharedServerState,
 
-    /// Active client connections
-    clients: tokio::sync::RwLock<Vec<ClientInfo>>,
-
     /// Server version
     version: String,
 
@@ -58,17 +53,21 @@ pub struct RdpServerManager {
 
     /// Health subscriber for reading subsystem health states
     health_subscriber: tokio::sync::RwLock<Option<crate::health::HealthSubscriber>>,
+
+    /// On the system bus, where every caller is some other local user. The methods that read
+    /// secrets or change the server then need polkit's authorization (see `super::polkit`).
+    system_bus: bool,
 }
 
 impl RdpServerManager {
     pub fn new(state: SharedServerState) -> Self {
         Self {
             state,
-            clients: tokio::sync::RwLock::new(Vec::new()),
             version: env!("CARGO_PKG_VERSION").to_string(),
             command_tx: None,
             snapshot_collector: tokio::sync::RwLock::new(None),
             health_subscriber: tokio::sync::RwLock::new(None),
+            system_bus: false,
         }
     }
 
@@ -82,18 +81,140 @@ impl RdpServerManager {
         let (tx, rx) = mpsc::unbounded_channel();
         let manager = Self {
             state,
-            clients: tokio::sync::RwLock::new(Vec::new()),
             version: env!("CARGO_PKG_VERSION").to_string(),
             command_tx: Some(tx),
             snapshot_collector: tokio::sync::RwLock::new(None),
             health_subscriber: tokio::sync::RwLock::new(None),
+            system_bus: false,
         };
         (manager, rx)
     }
 
+    /// Marks the manager as serving the system bus, so its privileged methods ask polkit.
+    #[must_use]
+    pub fn on_system_bus(mut self) -> Self {
+        self.system_bus = true;
+        self
+    }
+
+    /// On the system bus, asks polkit whether the caller of the current method may do `action`.
+    async fn authorize(
+        &self,
+        connection: &Connection,
+        header: &Header<'_>,
+        action: &str,
+    ) -> fdo::Result<()> {
+        if !self.system_bus {
+            return Ok(());
+        }
+        let sender = header
+            .sender()
+            .ok_or_else(|| fdo::Error::AccessDenied("The call has no sender".to_string()))?;
+        super::polkit::check(connection, sender.as_str(), action).await
+    }
+
+    /// The configuration file's text, without the stored CredSSP password, which D-Bus never
+    /// carries.
+    async fn config_text(&self) -> String {
+        let config_path = &self.state.read().await.config_path;
+        if config_path.is_empty() {
+            return String::new();
+        }
+        match std::fs::read_to_string(config_path) {
+            Ok(content) => without_stored_password(&content),
+            Err(e) => {
+                tracing::warn!("Failed to read config: {}", e);
+                String::new()
+            }
+        }
+    }
+
+    /// Writes `config` as the configuration file once it parses and validates. A stored CredSSP
+    /// password the text doesn't carry (GetConfig leaves it out) is kept.
+    async fn write_config(&self, config: &str) -> (bool, String) {
+        let config_path = self.state.read().await.config_path.clone();
+        if config_path.is_empty() {
+            return (false, "No config path set".to_string());
+        }
+        let mut parsed: crate::config::Config = match toml::from_str(config) {
+            Ok(parsed) => parsed,
+            Err(e) => return (false, format!("Invalid configuration: {e}")),
+        };
+        parsed.migrate();
+        if let Err(e) = parsed.validate() {
+            return (false, format!("Invalid configuration: {e:#}"));
+        }
+        let existing = std::fs::read_to_string(&config_path).unwrap_or_default();
+        let text = with_stored_password(config, &existing);
+        match std::fs::write(&config_path, text) {
+            Ok(()) => {
+                tracing::info!("Configuration updated via D-Bus");
+                (true, String::new())
+            }
+            Err(e) => (false, format!("Failed to write config: {e}")),
+        }
+    }
+
+    /// The server reads its configuration once, at start; nothing in this process reloads it.
+    fn request_reload(&self) -> (bool, String) {
+        tracing::info!("Configuration reload requested via D-Bus");
+        (
+            false,
+            "This server can't reload its configuration while running; a configuration written \
+             by SetConfig takes effect when the server restarts"
+                .to_string(),
+        )
+    }
+
+    /// The connected clients, as the event relay records them.
+    async fn connection_list(&self) -> Vec<(String, String, String, u64)> {
+        self.state
+            .read()
+            .await
+            .clients
+            .iter()
+            .map(|c| {
+                (
+                    c.client_id.clone(),
+                    c.peer_address.clone(),
+                    c.username.clone(),
+                    c.connected_at,
+                )
+            })
+            .collect()
+    }
+
+    /// Asks the runtime to close the connection of client `client_id`. False for a client this
+    /// server doesn't have, or when nothing in this process can act on the request; the client
+    /// leaves the list when its connection actually ends.
+    async fn disconnect(&self, client_id: String, reason: String) -> bool {
+        let known = self
+            .state
+            .read()
+            .await
+            .clients
+            .iter()
+            .any(|c| c.client_id == client_id);
+        if !known {
+            return false;
+        }
+        let Some(tx) = &self.command_tx else {
+            return false;
+        };
+        let sent = tx
+            .send(ServerCommand::DisconnectClient {
+                client_id: client_id.clone(),
+                reason,
+            })
+            .is_ok();
+        if sent {
+            tracing::info!("Disconnect of client {client_id} requested via D-Bus");
+        }
+        sent
+    }
+
     pub async fn add_client(&self, info: ClientInfo) {
-        let mut clients = self.clients.write().await;
-        clients.push(info);
+        self.state.write().await.clients.push(info);
     }
 
     /// Set the snapshot collector once the session is established.
@@ -107,11 +228,12 @@ impl RdpServerManager {
     }
 
     pub async fn remove_client(&self, client_id: &str) -> Option<ClientInfo> {
-        let mut clients = self.clients.write().await;
-        clients
+        let mut state = self.state.write().await;
+        let pos = state
+            .clients
             .iter()
-            .position(|c| c.client_id == client_id)
-            .map(|pos| clients.remove(pos))
+            .position(|c| c.client_id == client_id)?;
+        Some(state.clients.remove(pos))
     }
 }
 
@@ -128,6 +250,13 @@ impl RdpServerManager {
     #[zbus(property)]
     async fn version(&self) -> String {
         self.version.clone()
+    }
+
+    /// The build: version, commit, modified flag, git describe, build time, package and, for a
+    /// Community Edition, its notice (see `crate::build_info`).
+    #[zbus(property)]
+    async fn build_info(&self) -> std::collections::HashMap<String, String> {
+        crate::build_info::BuildInfo::current().to_map()
     }
 
     /// Current server status: stopped, starting, running, error
@@ -188,13 +317,13 @@ impl RdpServerManager {
     ///
     /// Returns a map of capability names to values, populated from the
     /// capability probe system that runs at startup.
-    async fn get_capabilities(&self) -> HashMap<String, Value<'static>> {
-        let mut caps: HashMap<String, Value<'static>> = HashMap::new();
+    async fn get_capabilities(&self) -> HashMap<String, Variant<'static>> {
+        let mut caps: HashMap<String, Variant<'static>> = HashMap::new();
 
         if !crate::capabilities::Capabilities::is_initialized() {
             caps.insert(
                 "error".into(),
-                Value::from("not yet initialized".to_string()),
+                Variant::from("not yet initialized".to_string()),
             );
             return caps;
         }
@@ -205,11 +334,11 @@ impl RdpServerManager {
         // Compositor
         caps.insert(
             "compositor".into(),
-            Value::from(state.state.display.compositor.name.clone()),
+            Variant::from(state.state.display.compositor.name.clone()),
         );
         caps.insert(
             "compositor_version".into(),
-            Value::from(
+            Variant::from(
                 state
                     .state
                     .display
@@ -223,35 +352,35 @@ impl RdpServerManager {
         // Portal
         caps.insert(
             "portal_version".into(),
-            Value::from(state.state.display.portal.version),
+            Variant::from(state.state.display.portal.version),
         );
         caps.insert(
             "portal_screencast".into(),
-            Value::from(state.state.display.portal.supports_screencast),
+            Variant::from(state.state.display.portal.supports_screencast),
         );
         caps.insert(
             "portal_remote_desktop".into(),
-            Value::from(state.state.display.portal.supports_remote_desktop),
+            Variant::from(state.state.display.portal.supports_remote_desktop),
         );
         caps.insert(
             "portal_clipboard".into(),
-            Value::from(state.state.display.portal.supports_clipboard),
+            Variant::from(state.state.display.portal.supports_clipboard),
         );
         caps.insert(
             "session_persistence".into(),
-            Value::from(state.state.display.portal.supports_restore_tokens),
+            Variant::from(state.state.display.portal.supports_restore_tokens),
         );
 
         // Encoding
         caps.insert(
             "hardware_encoding".into(),
-            Value::from(
+            Variant::from(
                 state.state.encoding.service_level == crate::capabilities::ServiceLevel::Full,
             ),
         );
         caps.insert(
             "encoding_level".into(),
-            Value::from(state.state.encoding.service_level.name().to_string()),
+            Variant::from(state.state.encoding.service_level.name().to_string()),
         );
 
         // Deployment
@@ -260,41 +389,71 @@ impl RdpServerManager {
         } else {
             "native"
         };
-        caps.insert("deployment".into(), Value::from(deployment.to_string()));
+        caps.insert("deployment".into(), Variant::from(deployment.to_string()));
 
         // Service levels
         caps.insert(
             "display_level".into(),
-            Value::from(state.state.display.service_level.name().to_string()),
+            Variant::from(state.state.display.service_level.name().to_string()),
         );
         caps.insert(
             "input_level".into(),
-            Value::from(state.state.input.service_level.name().to_string()),
+            Variant::from(state.state.input.service_level.name().to_string()),
         );
         caps.insert(
             "storage_level".into(),
-            Value::from(state.state.storage.service_level.name().to_string()),
+            Variant::from(state.state.storage.service_level.name().to_string()),
         );
         caps.insert(
             "rendering_level".into(),
-            Value::from(state.state.rendering.service_level.name().to_string()),
+            Variant::from(state.state.rendering.service_level.name().to_string()),
         );
         caps.insert(
             "network_level".into(),
-            Value::from(state.state.network.service_level.name().to_string()),
+            Variant::from(state.state.network.service_level.name().to_string()),
         );
 
         // Summary
         caps.insert(
             "can_serve_rdp".into(),
-            Value::from(state.state.minimum_viable.can_serve_rdp),
+            Variant::from(state.state.minimum_viable.can_serve_rdp),
         );
         caps.insert(
             "can_render_gui".into(),
-            Value::from(state.state.minimum_viable.can_render_gui),
+            Variant::from(state.state.minimum_viable.can_render_gui),
         );
 
         caps
+    }
+
+    /// Query the full list of active capability degradations.
+    ///
+    /// Each entry is `(subsystem, feature, reason, fallback, user_impact)`.
+    /// Empty when nothing is degraded or capabilities haven't been probed
+    /// yet. Kept separate from `get_capabilities()`'s flat summary map since
+    /// a degradation is a structured record, not a single scalar value.
+    async fn get_capability_degradations(&self) -> Vec<(String, String, String, String, String)> {
+        if !crate::capabilities::Capabilities::is_initialized() {
+            return Vec::new();
+        }
+
+        let global = crate::capabilities::Capabilities::global();
+        let state = global.read().await;
+
+        state
+            .state
+            .degradations
+            .iter()
+            .map(|d| {
+                (
+                    d.subsystem.to_string(),
+                    d.feature.clone(),
+                    d.reason.clone(),
+                    d.fallback.clone(),
+                    d.user_impact.to_string(),
+                )
+            })
+            .collect()
     }
 
     /// Query service subsystem status.
@@ -343,38 +502,26 @@ impl RdpServerManager {
         ]
     }
 
-    async fn get_config(&self) -> String {
-        let config_path = &self.state.read().await.config_path;
-        if config_path.is_empty() {
-            return String::new();
-        }
-
-        match std::fs::read_to_string(config_path) {
-            Ok(content) => content,
-            Err(e) => {
-                tracing::warn!("Failed to read config: {}", e);
-                String::new()
-            }
-        }
+    /// The configuration file, without the stored CredSSP password.
+    async fn get_config(
+        &self,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> fdo::Result<String> {
+        self.authorize(connection, &header, super::polkit::CONFIGURE)
+            .await?;
+        Ok(self.config_text().await)
     }
 
-    async fn set_config(&self, config: String) -> (bool, String) {
-        let config_path = self.state.read().await.config_path.clone();
-        if config_path.is_empty() {
-            return (false, "No config path set".to_string());
-        }
-
-        if let Err(e) = config.parse::<toml::Table>() {
-            return (false, format!("Invalid TOML: {e}"));
-        }
-
-        match std::fs::write(&config_path, &config) {
-            Ok(()) => {
-                tracing::info!("Configuration updated via D-Bus");
-                (true, String::new())
-            }
-            Err(e) => (false, format!("Failed to write config: {e}")),
-        }
+    async fn set_config(
+        &self,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        config: String,
+    ) -> fdo::Result<(bool, String)> {
+        self.authorize(connection, &header, super::polkit::CONFIGURE)
+            .await?;
+        Ok(self.write_config(&config).await)
     }
 
     /// Request the server to reload its configuration from disk.
@@ -382,65 +529,53 @@ impl RdpServerManager {
     /// If a command channel is configured, sends a ReloadConfig command
     /// to the server runtime. Otherwise there is no live runtime to notify,
     /// so this reports failure rather than claiming a reload that didn't happen.
-    async fn reload_config(&self) -> (bool, String) {
-        tracing::info!("Configuration reload requested via D-Bus");
-
-        if let Some(tx) = &self.command_tx {
-            match tx.send(ServerCommand::ReloadConfig) {
-                Ok(()) => (true, String::new()),
-                Err(_) => (false, "Server command channel closed".to_string()),
-            }
-        } else {
-            (
-                false,
-                "Hot-reload not available in this process; config was written to disk by \
-                 SetConfig and will take effect on next connection"
-                    .to_string(),
-            )
-        }
+    async fn reload_config(
+        &self,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> fdo::Result<(bool, String)> {
+        self.authorize(connection, &header, super::polkit::CONFIGURE)
+            .await?;
+        Ok(self.request_reload())
     }
 
-    async fn get_statistics(&self) -> HashMap<String, Value<'static>> {
+    async fn get_statistics(&self) -> HashMap<String, Variant<'static>> {
         let state = self.state.read().await;
         let mut stats = HashMap::new();
 
         stats.insert(
             "frames_encoded".to_string(),
-            Value::from(state.stats.frames_encoded),
+            Variant::from(state.stats.frames_encoded),
         );
         stats.insert(
             "bytes_sent".to_string(),
-            Value::from(state.stats.bytes_sent),
+            Variant::from(state.stats.bytes_sent),
         );
         stats.insert(
             "clients_total".to_string(),
-            Value::from(state.stats.clients_total),
+            Variant::from(state.stats.clients_total),
         );
         stats.insert(
             "average_fps".to_string(),
-            Value::from(state.stats.average_fps),
+            Variant::from(state.stats.average_fps),
         );
         stats.insert(
             "average_latency_ms".to_string(),
-            Value::from(state.stats.average_latency_ms),
+            Variant::from(state.stats.average_latency_ms),
         );
 
         stats
     }
 
-    async fn get_connections(&self) -> Vec<(String, String, String, u64)> {
-        let clients = self.clients.read().await;
-        clients
-            .iter()
-            .map(|c| {
-                (
-                    c.client_id.clone(),
-                    c.peer_address.clone(),
-                    c.username.clone(),
-                    c.connected_at,
-                )
-            })
-            .collect()
+    async fn get_connections(
+        &self,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> fdo::Result<Vec<(String, String, String, u64)>> {
+        // Client addresses and user names: polkit's status action.
+        self.authorize(connection, &header, super::polkit::STATUS)
+            .await?;
+        Ok(self.connection_list().await)
     }
 
     /// Disconnect a client by ID.
@@ -448,42 +583,41 @@ impl RdpServerManager {
     /// If a command channel is configured, sends a DisconnectClient command
     /// to the server runtime which will close the RDP connection.
     /// Also removes the client from the local tracking list.
-    async fn disconnect_client(&self, client_id: String, reason: String) -> bool {
-        if let Some(tx) = &self.command_tx {
-            let _ = tx.send(ServerCommand::DisconnectClient {
-                client_id: client_id.clone(),
-                reason,
-            });
-        }
-
-        if let Some(_info) = self.remove_client(&client_id).await {
-            tracing::info!("Client {} disconnected via D-Bus", client_id);
-            true
-        } else {
-            false
-        }
+    async fn disconnect_client(
+        &self,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        client_id: String,
+        reason: String,
+    ) -> fdo::Result<bool> {
+        self.authorize(connection, &header, super::polkit::DISCONNECT)
+            .await?;
+        Ok(self.disconnect(client_id, reason).await)
     }
 
     /// Query current session health for all subsystems.
     ///
     /// Returns a map of subsystem names to health status strings.
     /// Health is the liveness layer (is it working?), not performance.
-    async fn get_health(&self) -> HashMap<String, Value<'static>> {
-        let mut result: HashMap<String, Value<'static>> = HashMap::new();
-        result.insert("version".into(), Value::from(self.version.clone()));
+    async fn get_health(&self) -> HashMap<String, Variant<'static>> {
+        let mut result: HashMap<String, Variant<'static>> = HashMap::new();
+        result.insert("version".into(), Variant::from(self.version.clone()));
 
         // Read subsystem health states from the health monitor
         let subscriber = self.health_subscriber.read().await;
         if let Some(ref sub) = *subscriber {
             let state = sub.current();
-            result.insert("status".into(), Value::from("available".to_string()));
-            result.insert("video".into(), Value::from(state.video.to_string()));
-            result.insert("input".into(), Value::from(state.input.to_string()));
-            result.insert("clipboard".into(), Value::from(state.clipboard.to_string()));
-            result.insert("session".into(), Value::from(state.session.to_string()));
-            result.insert("overall".into(), Value::from(state.overall.to_string()));
+            result.insert("status".into(), Variant::from("available".to_string()));
+            result.insert("video".into(), Variant::from(state.video.to_string()));
+            result.insert("input".into(), Variant::from(state.input.to_string()));
+            result.insert(
+                "clipboard".into(),
+                Variant::from(state.clipboard.to_string()),
+            );
+            result.insert("session".into(), Variant::from(state.session.to_string()));
+            result.insert("overall".into(), Variant::from(state.overall.to_string()));
         } else {
-            result.insert("status".into(), Value::from("not_available".to_string()));
+            result.insert("status".into(), Variant::from("not_available".to_string()));
         }
 
         // Include sensor summary if available
@@ -492,7 +626,7 @@ impl RdpServerManager {
             let snap = collector.snapshot();
             result.insert(
                 "sensors_registered".into(),
-                Value::from(snap.sensor_snapshots.len() as u32),
+                Variant::from(snap.sensor_snapshots.len() as u32),
             );
         }
 
@@ -503,14 +637,14 @@ impl RdpServerManager {
     ///
     /// Returns all performance metrics from the PerformanceSnapshot.
     /// This is the primary programmatic API for monitoring consumers.
-    async fn get_performance(&self) -> HashMap<String, Value<'static>> {
-        let mut result: HashMap<String, Value<'static>> = HashMap::new();
+    async fn get_performance(&self) -> HashMap<String, Variant<'static>> {
+        let mut result: HashMap<String, Variant<'static>> = HashMap::new();
 
         let collector = self.snapshot_collector.read().await;
         let Some(ref collector) = *collector else {
             result.insert(
                 "error".into(),
-                Value::from("session not established".to_string()),
+                Variant::from("session not established".to_string()),
             );
             return result;
         };
@@ -518,57 +652,69 @@ impl RdpServerManager {
         let snap = collector.snapshot();
 
         // FPS
-        result.insert("fps".into(), Value::from(snap.fps.current_fps));
+        result.insert("fps".into(), Variant::from(snap.fps.current_fps));
         result.insert(
             "activity_level".into(),
-            Value::from(snap.fps.activity_level.clone()),
+            Variant::from(snap.fps.activity_level.clone()),
         );
-        result.insert("adaptive_fps_enabled".into(), Value::from(snap.fps.enabled));
+        result.insert(
+            "adaptive_fps_enabled".into(),
+            Variant::from(snap.fps.enabled),
+        );
 
         // Latency
         result.insert(
             "latency_mode".into(),
-            Value::from(snap.latency.mode.clone()),
+            Variant::from(snap.latency.mode.clone()),
         );
         result.insert(
             "total_latency_avg_ms".into(),
-            Value::from(f64::from(snap.latency.total_latency_avg_ms)),
+            Variant::from(f64::from(snap.latency.total_latency_avg_ms)),
         );
         result.insert(
             "encode_duration_avg_ms".into(),
-            Value::from(f64::from(snap.latency.encode_duration_avg_ms)),
+            Variant::from(f64::from(snap.latency.encode_duration_avg_ms)),
         );
 
         // EGFX
-        result.insert("egfx_ready".into(), Value::from(snap.egfx.channel_ready));
+        result.insert("egfx_ready".into(), Variant::from(snap.egfx.channel_ready));
         result.insert(
             "egfx_queue_depth".into(),
-            Value::from(snap.egfx.queue_depth),
+            Variant::from(snap.egfx.queue_depth),
         );
-        result.insert("egfx_frame_acks".into(), Value::from(snap.egfx.frame_acks));
+        result.insert(
+            "egfx_frame_acks".into(),
+            Variant::from(snap.egfx.frame_acks),
+        );
         if let Some(decode_us) = snap.egfx.client_decode_render_us {
-            result.insert("client_decode_render_us".into(), Value::from(decode_us));
+            result.insert("client_decode_render_us".into(), Variant::from(decode_us));
         }
         if let Some(ref version) = snap.egfx.negotiated_version {
-            result.insert("egfx_version".into(), Value::from(version.clone()));
+            result.insert("egfx_version".into(), Variant::from(version.clone()));
         }
 
         // Encoder
         if let Some(ref enc) = snap.encoder {
-            result.insert("encoder_backend".into(), Value::from(enc.backend.clone()));
-            result.insert("encoder_fps".into(), Value::from(f64::from(enc.fps)));
-            result.insert("encoder_bitrate_kbps".into(), Value::from(enc.bitrate_kbps));
+            result.insert("encoder_backend".into(), Variant::from(enc.backend.clone()));
+            result.insert("encoder_fps".into(), Variant::from(f64::from(enc.fps)));
+            result.insert(
+                "encoder_bitrate_kbps".into(),
+                Variant::from(enc.bitrate_kbps),
+            );
         }
 
         // Aggregate
-        result.insert("uptime_seconds".into(), Value::from(snap.uptime.as_secs()));
+        result.insert(
+            "uptime_seconds".into(),
+            Variant::from(snap.uptime.as_secs()),
+        );
         result.insert(
             "frames_received".into(),
-            Value::from(snap.metrics.frames_received),
+            Variant::from(snap.metrics.frames_received),
         );
         result.insert(
             "frames_dropped".into(),
-            Value::from(snap.metrics.frames_dropped),
+            Variant::from(snap.metrics.frames_dropped),
         );
 
         result
@@ -577,8 +723,8 @@ impl RdpServerManager {
     /// Query negotiated protocol versions.
     ///
     /// Returns version information for each active protocol layer.
-    async fn get_protocol_versions(&self) -> HashMap<String, Value<'static>> {
-        let mut result: HashMap<String, Value<'static>> = HashMap::new();
+    async fn get_protocol_versions(&self) -> HashMap<String, Variant<'static>> {
+        let mut result: HashMap<String, Variant<'static>> = HashMap::new();
 
         let collector = self.snapshot_collector.read().await;
         let Some(ref collector) = *collector else {
@@ -587,10 +733,10 @@ impl RdpServerManager {
 
         let snap = collector.snapshot();
         if let Some(ref v) = snap.egfx.negotiated_version {
-            result.insert("egfx".into(), Value::from(v.clone()));
+            result.insert("egfx".into(), Variant::from(v.clone()));
         }
         if let Some(ref enc) = snap.encoder {
-            result.insert("encoder".into(), Value::from(enc.backend.clone()));
+            result.insert("encoder".into(), Variant::from(enc.backend.clone()));
         }
 
         result
@@ -614,6 +760,8 @@ impl RdpServerManager {
         damage_source: &str,
         sensor_count: u32,
         bitrate_kbps: u32,
+        bandwidth_kbps_raw: u32,
+        bandwidth_kbps_filtered: u32,
         health_video: &str,
         health_input: &str,
         health_clipboard: &str,
@@ -662,6 +810,61 @@ impl RdpServerManager {
 /// use `ObjectServer::with()` to get an `InterfaceRef`.
 pub trait ManagerInterface: Send + Sync {}
 
+/// `text` without `[security.credssp_credentials] password`: the stored CredSSP password never
+/// leaves the server over D-Bus. Text that doesn't parse is returned whole, since it holds no
+/// password the server could use either.
+fn without_stored_password(text: &str) -> String {
+    let Ok(mut doc) = text.parse::<toml_edit::DocumentMut>() else {
+        return text.to_string();
+    };
+    let removed = doc
+        .get_mut("security")
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .and_then(|security| security.get_mut("credssp_credentials"))
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .and_then(|credentials| credentials.remove("password"))
+        .is_some();
+    if removed {
+        doc.to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+/// `incoming` with the stored CredSSP password from `existing` put back, when `incoming` names
+/// credentials but carries no password (as GetConfig gives it).
+fn with_stored_password(incoming: &str, existing: &str) -> String {
+    let stored = existing
+        .parse::<toml_edit::DocumentMut>()
+        .ok()
+        .and_then(|doc| {
+            doc.get("security")?
+                .get("credssp_credentials")?
+                .get("password")?
+                .as_str()
+                .map(str::to_string)
+        });
+    let Some(stored) = stored else {
+        return incoming.to_string();
+    };
+    let Ok(mut doc) = incoming.parse::<toml_edit::DocumentMut>() else {
+        return incoming.to_string();
+    };
+    let Some(credentials) = doc
+        .get_mut("security")
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .and_then(|security| security.get_mut("credssp_credentials"))
+        .and_then(toml_edit::Item::as_table_like_mut)
+    else {
+        return incoming.to_string();
+    };
+    if credentials.get("password").is_some() {
+        return incoming.to_string();
+    }
+    credentials.insert("password", toml_edit::value(stored));
+    doc.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -690,12 +893,12 @@ mod tests {
         };
 
         manager.add_client(client).await;
-        let connections = manager.get_connections().await;
+        let connections = manager.connection_list().await;
         assert_eq!(connections.len(), 1);
         assert_eq!(connections[0].0, "test-1");
 
         manager.remove_client("test-1").await;
-        let connections = manager.get_connections().await;
+        let connections = manager.connection_list().await;
         assert_eq!(connections.len(), 0);
     }
 
@@ -724,9 +927,9 @@ mod tests {
         let state = new_shared_state();
         let manager = RdpServerManager::new(state);
 
-        let (success, msg) = manager.reload_config().await;
+        let (success, msg) = manager.request_reload();
         assert!(!success);
-        assert!(msg.contains("next connection"));
+        assert!(msg.contains("when the server restarts"), "{msg}");
     }
 
     #[tokio::test]
@@ -734,13 +937,11 @@ mod tests {
         let state = new_shared_state();
         let (manager, mut rx) = RdpServerManager::with_command_channel(state);
 
-        let (success, msg) = manager.reload_config().await;
-        assert!(success);
-        assert!(msg.is_empty());
-
-        // Verify command was received
-        let cmd = rx.try_recv().expect("should have received command");
-        assert!(matches!(cmd, ServerCommand::ReloadConfig));
+        // Nothing reloads a running server, channel or not, so the answer stays honest.
+        let (success, msg) = manager.request_reload();
+        assert!(!success);
+        assert!(msg.contains("when the server restarts"), "{msg}");
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -757,7 +958,7 @@ mod tests {
         manager.add_client(client).await;
 
         let result = manager
-            .disconnect_client("test-1".to_string(), "admin request".to_string())
+            .disconnect("test-1".to_string(), "admin request".to_string())
             .await;
         assert!(result);
 
@@ -765,8 +966,68 @@ mod tests {
         let cmd = rx.try_recv().expect("should have received command");
         assert!(matches!(cmd, ServerCommand::DisconnectClient { .. }));
 
-        // Verify client removed from list
-        let connections = manager.get_connections().await;
-        assert!(connections.is_empty());
+        // The client stays listed until its connection ends, which the event relay sees.
+        assert_eq!(manager.connection_list().await.len(), 1);
+
+        // A client the server doesn't have isn't disconnected.
+        assert!(
+            !manager
+                .disconnect("nobody".to_string(), "admin request".to_string())
+                .await
+        );
+    }
+}
+
+#[cfg(test)]
+mod secret_tests {
+    use super::*;
+
+    const WITH_PASSWORD: &str = "# kept\n[security]\nauth_method = \"none\"\n\n[security.credssp_credentials]\nusername = \"greg\"\npassword = \"s3cret-value\"\n";
+
+    #[test]
+    fn get_config_text_never_carries_the_stored_password() {
+        let text = without_stored_password(WITH_PASSWORD);
+        assert!(!text.contains("s3cret-value"));
+        assert!(text.contains("username = \"greg\""));
+        assert!(text.contains("# kept"));
+        assert_eq!(without_stored_password("[server]\n"), "[server]\n");
+    }
+
+    #[test]
+    fn a_write_without_the_password_keeps_the_stored_one() {
+        let incoming = without_stored_password(WITH_PASSWORD);
+        let written = with_stored_password(&incoming, WITH_PASSWORD);
+        assert!(written.contains("password = \"s3cret-value\""));
+        // A password the caller sets explicitly wins.
+        let explicit = WITH_PASSWORD.replace("s3cret-value", "new-one");
+        assert!(with_stored_password(&explicit, WITH_PASSWORD).contains("new-one"));
+    }
+
+    #[test]
+    fn the_credentials_debug_output_hides_the_password() {
+        let credentials = crate::config::types::CredsspCredentials {
+            username: "greg".to_string(),
+            password: "s3cret-value".to_string(),
+            domain: None,
+        };
+        let shown = format!("{credentials:?}");
+        assert!(!shown.contains("s3cret-value"), "{shown}");
+        assert!(shown.contains("greg"));
+    }
+
+    #[tokio::test]
+    async fn set_config_refuses_a_configuration_that_does_not_validate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, WITH_PASSWORD).unwrap();
+        let state = super::super::new_shared_state();
+        state.write().await.config_path = path.display().to_string();
+        let manager = RdpServerManager::new(state);
+        let (ok, message) = manager
+            .write_config("[security]\nsecurity_mode = \"bogus\"\n")
+            .await;
+        assert!(!ok);
+        assert!(message.contains("Invalid configuration"), "{message}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), WITH_PASSWORD);
     }
 }

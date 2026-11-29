@@ -26,7 +26,9 @@ use std::time::{Duration, SystemTime};
 // Import loop detection from library
 pub use lamco_clipboard_core::loop_detector::ClipboardSource;
 pub use lamco_clipboard_core::{ClipboardFormat, LoopDetectionConfig, LoopDetector};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
+
+use crate::clipboard::provider::OwnerChangeOrigin;
 
 /// Clipboard ownership state
 #[derive(Debug, Clone)]
@@ -202,13 +204,14 @@ impl SyncManager {
 
     /// Handle Portal MIME types announcement
     ///
-    /// `force=true` from D-Bus extension overrides RDP ownership.
-    /// `force=false` is blocked when RDP owns clipboard (echo prevention).
+    /// A `MaybeEcho` change is blocked while RDP owns the clipboard; an
+    /// `Authoritative` one is blocked only inside the echo window; a
+    /// `ConfirmedForeign` one is never treated as an echo.
     /// Within the echo protection window, Klipper takeover triggers KlipperReannounce.
     pub fn handle_portal_formats(
         &mut self,
         mime_types: Vec<String>,
-        force: bool,
+        origin: OwnerChangeOrigin,
     ) -> PortalSyncDecision {
         let is_klipper = has_klipper_signature(&mime_types);
         let state_name = match &self.state {
@@ -220,8 +223,8 @@ impl SyncManager {
 
         debug!("┌─ handle_portal_formats ───────────────────────────────────────");
         debug!(
-            "│ Current state: {}, force={}, klipper_signature={}",
-            state_name, force, is_klipper
+            "│ Current state: {}, origin={:?}, klipper_signature={}",
+            state_name, origin, is_klipper
         );
         debug!("│ MIME types ({}): {:?}", mime_types.len(), mime_types);
 
@@ -236,9 +239,17 @@ impl SyncManager {
                 elapsed.as_millis()
             );
 
-            if !force {
-                // Portal SelectionOwnerChanged (force=false) - always block when RDP owns
-                debug!("│ DECISION: Block (force=false while RDP owns)");
+            if origin == OwnerChangeOrigin::ConfirmedForeign {
+                // The time window exists only to catch our own echo, which the
+                // provider has already excluded; blocking here drops a real
+                // copy made shortly after a remote one.
+                debug!(
+                    "│ DECISION: Allow (provider confirmed a foreign owner, {}ms after RDP ownership)",
+                    elapsed.as_millis()
+                );
+            } else if origin == OwnerChangeOrigin::MaybeEcho {
+                // Portal SelectionOwnerChanged - always block when RDP owns
+                debug!("│ DECISION: Block (possible echo while RDP owns)");
                 debug!("└────────────────────────────────────────────────────────────────");
                 return PortalSyncDecision::Block;
             } else if elapsed.as_millis() < ECHO_PROTECTION_WINDOW_MS {
@@ -269,8 +280,11 @@ impl SyncManager {
                     // Don't transition state - we want to stay RdpOwned and reclaim
                     return PortalSyncDecision::KlipperReannounce;
                 } else {
-                    debug!(
-                        "│ DECISION: Block (echo protection, {}ms < {}ms window)",
+                    // Logged at info: if this was a real copy rather than an
+                    // echo, it is lost, and nothing else records that.
+                    info!(
+                        "Ignored a local clipboard change {}ms after the remote's copy \
+                         (echo window {}ms)",
                         elapsed.as_millis(),
                         ECHO_PROTECTION_WINDOW_MS
                     );
@@ -291,7 +305,9 @@ impl SyncManager {
 
         // Check for loop using hash comparison - but SKIP for authoritative D-Bus signals
         // that passed the timing check above
-        if !force && self.loop_detector.would_cause_loop_mime(&mime_types) {
+        if origin == OwnerChangeOrigin::MaybeEcho
+            && self.loop_detector.would_cause_loop_mime(&mime_types)
+        {
             debug!("│ DECISION: Block (loop detection - hash match)");
             debug!("└────────────────────────────────────────────────────────────────");
             warn!("Ignoring Portal format list due to loop detection");
@@ -364,18 +380,6 @@ impl SyncManager {
         self.loop_detector
             .record_mime_types(&mime_types, ClipboardSource::Local);
     }
-
-    /// Check if currently rate limited for the given source
-    ///
-    /// Only returns true if rate limiting is configured.
-    pub fn is_rate_limited(&self, from_rdp: bool) -> bool {
-        let source = if from_rdp {
-            ClipboardSource::Remote
-        } else {
-            ClipboardSource::Local
-        };
-        self.loop_detector.is_rate_limited(source)
-    }
 }
 
 impl Default for SyncManager {
@@ -422,9 +426,9 @@ mod tests {
         let mut manager = SyncManager::new();
         let mime_types = vec!["text/plain".to_string(), "text/html".to_string()];
 
-        // Should allow first format announcement (force=true simulates D-Bus)
+        // Should allow first format announcement (Authoritative simulates D-Bus)
         assert_eq!(
-            manager.handle_portal_formats(mime_types.clone(), true),
+            manager.handle_portal_formats(mime_types.clone(), OwnerChangeOrigin::Authoritative),
             PortalSyncDecision::Allow
         );
 
@@ -446,15 +450,33 @@ mod tests {
         // Immediate D-Bus signal should be blocked (echo protection)
         let mime_types = vec!["text/plain".to_string()];
         assert_eq!(
-            manager.handle_portal_formats(mime_types.clone(), true),
+            manager.handle_portal_formats(mime_types.clone(), OwnerChangeOrigin::Authoritative),
             PortalSyncDecision::Block
         );
 
-        // Non-force Portal signal should always be blocked when RDP owns
+        // A possibly-echoed Portal signal should always be blocked when RDP owns
         assert_eq!(
-            manager.handle_portal_formats(mime_types, false),
+            manager.handle_portal_formats(mime_types, OwnerChangeOrigin::MaybeEcho),
             PortalSyncDecision::Block
         );
+    }
+
+    #[test]
+    fn confirmed_foreign_copy_inside_the_echo_window_is_allowed() {
+        let mut manager = SyncManager::new();
+        assert!(manager.handle_rdp_formats(make_text_formats()));
+
+        // A local copy right after the remote's, from a provider that already
+        // filtered its own echoes, must reach the remote.
+        let mime_types = vec!["text/plain".to_string()];
+        assert_eq!(
+            manager.handle_portal_formats(mime_types.clone(), OwnerChangeOrigin::ConfirmedForeign),
+            PortalSyncDecision::Allow
+        );
+        match manager.state() {
+            ClipboardState::PortalOwned(m) => assert_eq!(m, &mime_types),
+            other => panic!("Expected PortalOwned, got {other:?}"),
+        }
     }
 
     #[test]
@@ -481,7 +503,10 @@ mod tests {
         let mut manager = SyncManager::new();
         assert!(manager.handle_rdp_formats(make_text_formats()));
         assert_eq!(
-            manager.handle_portal_formats(vec!["text/plain".to_string()], false),
+            manager.handle_portal_formats(
+                vec!["text/plain".to_string()],
+                OwnerChangeOrigin::MaybeEcho
+            ),
             PortalSyncDecision::Block
         );
     }

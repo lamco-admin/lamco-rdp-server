@@ -2,22 +2,25 @@
 //!
 //! On-demand virtual filesystem for clipboard file transfer.
 //! Files appear instantly as virtual entries; data is fetched from
-//! Windows via RDP only when a Linux application reads the file.
+//! Windows via RDP when a Linux application reads the file, and each file
+//! is also copied into the pasted-file store so it outlives the client's offer.
 //!
 //! # FUSE Robustness
 //!
-//! - PID-unique mount paths: `$XDG_RUNTIME_DIR/lamco-clipboard-fuse-{PID}`
-//! - Stale mount cleanup on startup via `/proc/self/mountinfo` parsing
+//! - One stable mount point, `$XDG_RUNTIME_DIR/lamco-clipboard-fuse`, so a pasted file's path
+//!   survives a server restart. A stale mount there (its server died) is unmounted; when another
+//!   live server holds it, this one uses `lamco-clipboard-fuse-{PID}` instead.
+//! - Stale PID-suffixed mounts are cleaned up on startup via `/proc/self/mountinfo`
 //! - Automatic unmount on drop via fuser `BackgroundSession`
 //! - Signal handler integration via server shutdown path
 #![expect(unsafe_code, reason = "libc::getuid for FUSE mount path generation")]
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
 };
 
@@ -29,12 +32,25 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error, info, trace, warn};
 
 use super::{
-    FileTransferBackend, FileTransferEvent, OutgoingFileInfo, PrepareResult, TransferFileDescriptor,
+    FileTransferBackend, FileTransferEvent, OutgoingFileInfo, PrepareResult,
+    TransferFileDescriptor, retention::PasteStore,
 };
 use crate::clipboard::{
     error::{ClipboardError, Result},
-    fuse::{FileContentsRequest, FileContentsResponse, FileDescriptor, FuseMount},
+    fuse::{
+        FileContentsRequest, FileContentsResponse, FileCopy, FileDescriptor, FuseMount,
+        VirtualFile, get_mount_point,
+    },
 };
+
+/// How much the background copier asks the client for at a time.
+const COPY_CHUNK: u64 = 256 * 1024;
+
+/// Paste numbers used when the store can't give one, far above any the store hands out.
+const OWN_NUMBERS_FROM: u64 = 1 << 32;
+
+/// The files a paste offered, by name and size.
+type FileOffer = Vec<(String, u64)>;
 
 /// FUSE file transfer backend.
 ///
@@ -45,8 +61,12 @@ pub struct FuseFileTransfer {
     /// The FUSE mount manager
     fuse_mount: Option<FuseMount>,
 
-    /// Mount point path (PID-unique)
+    /// Mount point path, chosen at `initialize()`
     mount_point: PathBuf,
+
+    /// Where pasted files' copies are kept; None when there's nowhere to keep them, and the files
+    /// are then served from the client only.
+    store: Option<PasteStore>,
 
     /// Channel for sending file content requests from FUSE to async RDP
     fuse_request_tx: mpsc::Sender<FileContentsRequest>,
@@ -60,8 +80,24 @@ pub struct FuseFileTransfer {
     /// Outgoing files (Linux → Windows)
     outgoing_files: RwLock<Vec<OutgoingFileInfo>>,
 
-    /// Stream ID allocator
-    next_stream_id: AtomicU32,
+    /// Stream ID allocator, shared with the request handler so every request has its own id
+    next_stream_id: Arc<AtomicU32>,
+
+    /// Paste numbers when the store has none to give
+    next_own_number: AtomicU64,
+
+    /// The client's current offer and the paths it was given, so a desktop asking again for the
+    /// same files gets the same paste rather than a second one.
+    live_offer: parking_lot::Mutex<Option<(FileOffer, Vec<PathBuf>)>>,
+
+    /// Pastes of the current offer, to drop from the store if nothing of them is kept.
+    live_pastes: parking_lot::Mutex<Vec<u64>>,
+
+    /// Copies the current offer's files in the background.
+    copier: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
+
+    /// Removes pastes past the age limit.
+    sweeper: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
 
     /// Event channel (FUSE doesn't need async completion events,
     /// but the trait requires it)
@@ -94,18 +130,24 @@ impl Default for FuseFileTransfer {
 }
 
 impl FuseFileTransfer {
+    /// A backend that serves pasted files from the client only, keeping no copies.
     pub fn new() -> Self {
-        let mount_point = get_pid_unique_mount_point();
         let (fuse_request_tx, _fuse_request_rx) = mpsc::channel::<FileContentsRequest>(32);
         let (event_tx, event_rx) = mpsc::unbounded_channel();
 
         Self {
             fuse_mount: None,
-            mount_point,
+            mount_point: get_mount_point(),
+            store: None,
             fuse_request_tx,
             pending_fuse_responses: Arc::new(RwLock::new(HashMap::new())),
             outgoing_files: RwLock::new(Vec::new()),
-            next_stream_id: AtomicU32::new(1),
+            next_stream_id: Arc::new(AtomicU32::new(1)),
+            next_own_number: AtomicU64::new(OWN_NUMBERS_FROM),
+            live_offer: parking_lot::Mutex::new(None),
+            live_pastes: parking_lot::Mutex::new(Vec::new()),
+            copier: parking_lot::Mutex::new(None),
+            sweeper: parking_lot::Mutex::new(None),
             event_tx,
             event_rx: parking_lot::Mutex::new(Some(event_rx)),
             server_event_sender: Arc::new(RwLock::new(None)),
@@ -113,15 +155,106 @@ impl FuseFileTransfer {
             shutdown_tx: tokio::sync::Mutex::new(None),
         }
     }
+
+    /// A backend that keeps each pasted file's copy in `store`, for as long as the store keeps it.
+    pub fn with_store(store: PasteStore) -> Self {
+        Self {
+            store: Some(store),
+            ..Self::new()
+        }
+    }
+
+    /// The client stopped offering its files: stop copying them, keep the finished copies and drop
+    /// the rest, and remove the store folders of pastes left with nothing.
+    fn end_offer(&self) {
+        if let Some(copier) = self.copier.lock().take() {
+            copier.abort();
+        }
+        *self.live_offer.lock() = None;
+        let pastes = std::mem::take(&mut *self.live_pastes.lock());
+        let Some(fuse_mount) = &self.fuse_mount else {
+            return;
+        };
+        fuse_mount.end_live_offer();
+        if let Some(store) = &self.store {
+            let tree = fuse_mount.tree();
+            let tree = tree.read();
+            for number in pastes.into_iter().filter(|n| !tree.has_paste(*n)) {
+                store.remove(number);
+            }
+        }
+    }
+
+    /// Copies each file of the offer in the background, one chunk at a time, until it's complete or
+    /// the offer ends.
+    fn spawn_copier(&self, files: Vec<VirtualFile>) {
+        let Some(fuse_mount) = &self.fuse_mount else {
+            return;
+        };
+        let tree = fuse_mount.tree();
+        let request_tx = self.fuse_request_tx.clone();
+        let handle = tokio::spawn(async move {
+            for file in files {
+                let Some(copy) = file.copy.clone() else {
+                    continue;
+                };
+                while let Some((start, end)) = copy.next_gap(COPY_CHUNK) {
+                    if !tree.read().file(file.inode).is_some_and(|f| f.live) {
+                        return;
+                    }
+                    let (response_tx, response_rx) = oneshot::channel();
+                    let request = FileContentsRequest {
+                        file_index: file.file_index,
+                        offset: start,
+                        size: u32::try_from(end - start).unwrap_or(u32::MAX),
+                        clip_data_id: file.clip_data_id,
+                        response_tx,
+                    };
+                    if request_tx.send(request).await.is_err() {
+                        return;
+                    }
+                    match response_rx.await {
+                        Ok(FileContentsResponse::Data(data)) if !data.is_empty() => {
+                            copy.store(start, &data);
+                        }
+                        Ok(FileContentsResponse::Data(_)) => {
+                            warn!(
+                                "The client sent no data for '{}' at {start}; it isn't kept, and can be read only while the client offers it",
+                                file.filename
+                            );
+                            break;
+                        }
+                        Ok(FileContentsResponse::Error(e)) => {
+                            warn!(
+                                "Couldn't copy '{}' from the client ({e}); it isn't kept, and can be read only while the client offers it",
+                                file.filename
+                            );
+                            break;
+                        }
+                        // The client left; ending the offer handles what was copied.
+                        Err(_) => return,
+                    }
+                }
+                if copy.is_complete() {
+                    info!("Kept a copy of '{}' ({} bytes)", file.filename, file.size);
+                }
+            }
+        });
+        if let Some(old) = self.copier.lock().replace(handle) {
+            old.abort();
+        }
+    }
+
+    fn next_number(&self) -> u64 {
+        self.next_own_number.fetch_add(1, Ordering::Relaxed)
+    }
 }
 
 /// Get a PID-unique mount point path.
 ///
 /// Format: `$XDG_RUNTIME_DIR/lamco-clipboard-fuse-{PID}`
 ///
-/// Each server process gets its own mount point. This eliminates
-/// stale mount collisions — if a previous instance crashed, its
-/// mount point has a different PID suffix.
+/// Used only when another live server holds the stable mount point.
 fn get_pid_unique_mount_point() -> PathBuf {
     let uid = unsafe { libc::getuid() };
     let pid = std::process::id();
@@ -131,32 +264,66 @@ fn get_pid_unique_mount_point() -> PathBuf {
     PathBuf::from(runtime_dir).join(format!("lamco-clipboard-fuse-{pid}"))
 }
 
+/// The mount points in this mount namespace.
+fn mount_points() -> Vec<String> {
+    match std::fs::read_to_string("/proc/self/mountinfo") {
+        // mountinfo fields: mount_id parent_id major:minor root mount_point ...
+        Ok(s) => s
+            .lines()
+            .filter_map(|line| line.split_whitespace().nth(4).map(String::from))
+            .collect(),
+        Err(e) => {
+            debug!("Cannot read /proc/self/mountinfo: {}", e);
+            Vec::new()
+        }
+    }
+}
+
+/// Unmounts a FUSE mount with `fusermount3`, or `fusermount` on FUSE 2.
+fn unmount(mount_point: &str) -> bool {
+    ["fusermount3", "fusermount"].iter().any(|tool| {
+        std::process::Command::new(tool)
+            .args(["-u", mount_point])
+            .output()
+            .is_ok_and(|output| output.status.success())
+    })
+}
+
+/// The stable mount point when it's free or held by a dead server's stale mount (which is
+/// unmounted), otherwise a PID-unique one.
+fn choose_mount_point() -> PathBuf {
+    let stable = get_mount_point();
+    let stable_str = stable.to_string_lossy().into_owned();
+    if !mount_points().contains(&stable_str) {
+        return stable;
+    }
+    // A mount whose server died answers ENOTCONN; a live one belongs to another server.
+    match std::fs::metadata(&stable) {
+        Err(e) if e.raw_os_error() == Some(libc::ENOTCONN) => {
+            if unmount(&stable_str) {
+                info!("Unmounted a stale clipboard filesystem at {stable_str}");
+                return stable;
+            }
+            warn!("Couldn't unmount the stale clipboard filesystem at {stable_str}");
+        }
+        _ => info!(
+            "Another server on this account serves pasted files at {stable_str}, so this one uses its own folder"
+        ),
+    }
+    get_pid_unique_mount_point()
+}
+
 /// Clean up stale FUSE mounts from crashed server instances.
 ///
-/// Reads `/proc/self/mountinfo` to find mounts matching our naming
-/// pattern, checks if the PID in the path is still alive, and calls
+/// Reads `/proc/self/mountinfo` to find mounts matching our PID-suffixed
+/// naming pattern, checks if the PID in the path is still alive, and calls
 /// `fusermount3 -u` (or `fusermount -u`) on dead ones.
 fn cleanup_stale_mounts() {
     let uid = unsafe { libc::getuid() };
     let runtime_dir =
         std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| format!("/run/user/{uid}"));
 
-    let mountinfo = match std::fs::read_to_string("/proc/self/mountinfo") {
-        Ok(s) => s,
-        Err(e) => {
-            debug!("Cannot read /proc/self/mountinfo: {}", e);
-            return;
-        }
-    };
-
-    for line in mountinfo.lines() {
-        // mountinfo fields: mount_id parent_id major:minor root mount_point ...
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 5 {
-            continue;
-        }
-        let mount_point = fields[4];
-
+    for mount_point in mount_points() {
         // Only process our mounts in the runtime dir
         if !mount_point.starts_with(&runtime_dir) {
             continue;
@@ -180,7 +347,7 @@ fn cleanup_stale_mounts() {
 
         // Check if the process is still alive
         let proc_path = format!("/proc/{pid}");
-        if std::path::Path::new(&proc_path).exists() {
+        if Path::new(&proc_path).exists() {
             // PID exists — but is it actually our server? Check comm to guard
             // against PID recycling.
             let comm_path = format!("/proc/{pid}/comm");
@@ -203,36 +370,14 @@ fn cleanup_stale_mounts() {
             info!("Cleaning up stale FUSE mount from dead PID {pid}: {mount_point}");
         }
 
-        // Try fusermount3 first, fall back to fusermount
-        let unmount_result = std::process::Command::new("fusermount3")
-            .args(["-u", mount_point])
-            .output();
-
-        match unmount_result {
-            Ok(output) if output.status.success() => {
-                info!("Unmounted stale FUSE: {mount_point}");
-            }
-            _ => {
-                // Try fusermount (FUSE 2.x fallback)
-                let fallback = std::process::Command::new("fusermount")
-                    .args(["-u", mount_point])
-                    .output();
-                match fallback {
-                    Ok(output) if output.status.success() => {
-                        info!("Unmounted stale FUSE (fusermount fallback): {mount_point}");
-                    }
-                    _ => {
-                        warn!(
-                            "Failed to unmount stale FUSE at {mount_point} — manual cleanup needed"
-                        );
-                        continue;
-                    }
-                }
-            }
+        if !unmount(&mount_point) {
+            warn!("Failed to unmount stale FUSE at {mount_point} — manual cleanup needed");
+            continue;
         }
+        info!("Unmounted stale FUSE: {mount_point}");
 
         // Remove the empty directory
-        let _ = std::fs::remove_dir(mount_point);
+        let _ = std::fs::remove_dir(&mount_point);
     }
 }
 
@@ -249,6 +394,7 @@ impl FileTransferBackend for FuseFileTransfer {
     async fn initialize(&mut self) -> Result<()> {
         // Clean up stale mounts from crashed instances
         cleanup_stale_mounts();
+        self.mount_point = choose_mount_point();
 
         // Create the request channel (we need both ends)
         let (fuse_request_tx, fuse_request_rx) = mpsc::channel::<FileContentsRequest>(32);
@@ -271,6 +417,28 @@ impl FileTransferBackend for FuseFileTransfer {
             }
         }
 
+        // Bring back the pastes kept from an earlier run, at the same paths, and age them out.
+        if let (Some(store), Some(fuse_mount)) = (&self.store, &self.fuse_mount) {
+            store.prepare();
+            let mut restored = 0;
+            for (number, dir) in store.pastes() {
+                if fuse_mount.restore_paste(number, &dir) {
+                    restored += 1;
+                } else {
+                    store.remove(number);
+                }
+            }
+            if restored > 0 {
+                info!(
+                    "{restored} earlier paste(s) available again under {}",
+                    self.mount_point.display()
+                );
+            }
+            let tree = fuse_mount.tree();
+            *self.sweeper.lock() =
+                store.spawn_sweeper(move |gone| tree.write().remove_pastes(&gone));
+        }
+
         // Start the FUSE request handler background task
         let (shutdown_tx, _) = tokio::sync::broadcast::channel::<()>(1);
         *self.shutdown_tx.lock().await = Some(shutdown_tx.clone());
@@ -279,6 +447,16 @@ impl FileTransferBackend for FuseFileTransfer {
             .await;
 
         Ok(())
+    }
+
+    fn remote_clipboard_changed(&self) {
+        self.end_offer();
+    }
+
+    fn release_incoming_files(&self) {
+        self.end_offer();
+        // Dropping the senders fails any read still waiting on the old client.
+        self.pending_fuse_responses.write().clear();
     }
 
     async fn prepare_files(
@@ -297,36 +475,69 @@ impl FileTransferBackend for FuseFileTransfer {
         // Store the server event sender for the request handler
         *self.server_event_sender.write() = Some(server_event_sender.clone());
 
+        let offer: FileOffer = descriptors
+            .iter()
+            .map(|d| (d.filename.clone(), d.size))
+            .collect();
+        if let Some((live, paths)) = self.live_offer.lock().as_ref()
+            && *live == offer
+        {
+            debug!("The desktop asked again for the files it was given; same paste");
+            return Ok(PrepareResult::Ready(paths.clone()));
+        }
+
         // Lock emission removed (D.4.1, 2026-05-16). Upstream IronRDP's #1166
         // moved Lock/Unlock into Cliprdr's automatic state machine — see the
         // parallel comment in staging_backend.rs::start_transfer for the full
         // contract. clip_data_id is still required for FUSE-internal file
         // tracking (independent of the wire Lock PDU).
         let clip_data_id = descriptors.first().map_or(1, |d| d.clip_data_id);
-        info!(
+        debug!(
             clip_data_id,
             "FUSE transfer prepared; Cliprdr handles wire Lock/Unlock automatically"
         );
 
-        // Convert descriptors to FUSE FileDescriptors
-        let fuse_descriptors: Vec<FileDescriptor> = descriptors
+        // A folder in the store that the copies go in, when there's room; otherwise the files are
+        // served from the client only.
+        let total: u64 = descriptors.iter().map(|d| d.size).sum();
+        let kept = self.store.as_ref().and_then(|s| s.new_paste(total));
+        let number = match (&kept, &self.store) {
+            (Some(dir), _) => dir.number,
+            (None, Some(store)) => store
+                .reserve_number()
+                .map_or_else(|| self.next_number(), |d| d.number),
+            (None, None) => self.next_number(),
+        };
+        if kept.is_none() {
+            info!(
+                "Paste {number}: no copy is kept, so its files can be read only while the client offers them"
+            );
+        }
+
+        let files: Vec<(FileDescriptor, Option<Arc<FileCopy>>)> = descriptors
             .iter()
-            .map(|d| FileDescriptor::new(d.filename.clone(), d.size))
+            .map(|d| {
+                let copy = kept.as_ref().and_then(|dir| {
+                    FileCopy::create(dir.path.join(&d.filename), d.size)
+                        .map_err(|e| warn!("Couldn't start a copy of '{}': {e}", d.filename))
+                        .ok()
+                        .map(Arc::new)
+                });
+                (FileDescriptor::new(d.filename.clone(), d.size), copy)
+            })
             .collect();
 
-        // Create virtual files in FUSE
-        let paths = fuse_mount.set_files(fuse_descriptors, Some(clip_data_id));
-
+        let (paths, virtual_files) = fuse_mount.add_paste(number, files, Some(clip_data_id));
         if paths.is_empty() {
             return Ok(PrepareResult::Failed(
                 "FUSE failed to create virtual files".to_string(),
             ));
         }
-
-        info!(
-            "FUSE: created {} virtual file(s) — available for on-demand read",
-            paths.len()
-        );
+        self.live_pastes.lock().push(number);
+        *self.live_offer.lock() = Some((offer, paths.clone()));
+        if kept.is_some() {
+            self.spawn_copier(virtual_files);
+        }
 
         Ok(PrepareResult::Ready(paths))
     }
@@ -381,30 +592,29 @@ impl FileTransferBackend for FuseFileTransfer {
             ));
         } else {
             let path = file_info.path.clone();
+            let name = file_info.filename.clone();
+            let file_size = file_info.size;
             drop(outgoing);
 
-            use std::io::{Read, Seek, SeekFrom};
-            match std::fs::File::open(&path) {
-                Ok(mut file) => {
-                    let _ = file.seek(SeekFrom::Start(position));
-                    let mut buffer = vec![0u8; requested_size as usize];
-                    let bytes_read = file.read(&mut buffer).unwrap_or(0);
-                    buffer.truncate(bytes_read);
-
-                    let response =
-                        CliprdrFileContentsResponse::new_data_response(stream_id, buffer);
-                    let _ = server_event_sender.send(ServerEvent::Clipboard(
-                        ClipboardMessage::SendFileContentsResponse(response),
-                    ));
+            let response = match super::read_file_chunk(&path, position, requested_size) {
+                Ok(data) => {
+                    let end = position + data.len() as u64;
+                    debug!(
+                        "FileContents to client: '{name}' bytes {position}..{end} of {file_size} (stream={stream_id})"
+                    );
+                    if end >= file_size {
+                        info!("Sent '{name}' to the client in full ({file_size} bytes)");
+                    }
+                    CliprdrFileContentsResponse::new_data_response(stream_id, data)
                 }
                 Err(e) => {
-                    error!("Failed to read file '{}': {}", path.display(), e);
-                    let response = CliprdrFileContentsResponse::new_error(stream_id);
-                    let _ = server_event_sender.send(ServerEvent::Clipboard(
-                        ClipboardMessage::SendFileContentsResponse(response),
-                    ));
+                    error!("Failed to read '{}' for the client: {e}", path.display());
+                    CliprdrFileContentsResponse::new_error(stream_id)
                 }
-            }
+            };
+            let _ = server_event_sender.send(ServerEvent::Clipboard(
+                ClipboardMessage::SendFileContentsResponse(response),
+            ));
         }
 
         Ok(())
@@ -440,6 +650,11 @@ impl FileTransferBackend for FuseFileTransfer {
     async fn shutdown(&mut self) -> Result<()> {
         info!("FUSE file transfer shutting down");
 
+        self.end_offer();
+        if let Some(sweeper) = self.sweeper.lock().take() {
+            sweeper.abort();
+        }
+
         // Signal the request handler to stop
         if let Some(tx) = self.shutdown_tx.lock().await.take() {
             let _ = tx.send(());
@@ -472,17 +687,12 @@ impl FuseFileTransfer {
         mut fuse_request_rx: mpsc::Receiver<FileContentsRequest>,
         mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
     ) {
-        let pending_responses = self.pending_fuse_responses.read().len();
-        debug!(
-            "Starting FUSE request handler ({} pending)",
-            pending_responses
-        );
-
         // Share the sender cell (not a snapshot) so the task reads it fresh per
         // request and picks up the sender prepare_files stores once a client
         // connects — the task starts at init, when the sender is still None.
         let server_event_sender = Arc::clone(&self.server_event_sender);
         let pending_fuse_responses = Arc::clone(&self.pending_fuse_responses);
+        let next_stream_id = Arc::clone(&self.next_stream_id);
 
         let handle = tokio::spawn(async move {
             loop {
@@ -501,12 +711,11 @@ impl FuseFileTransfer {
                             }
                         };
 
-                        // Store the response channel and use file_index as stream_id
-                        let stream_id = {
-                            let id = request.file_index;
-                            pending_fuse_responses.write().insert(id, request.response_tx);
-                            id
-                        };
+                        // Each request has its own stream id: reads of one file, and the
+                        // background copy, can be in flight together, and a shared id would
+                        // hand one's answer to another.
+                        let stream_id = next_stream_id.fetch_add(1, Ordering::Relaxed);
+                        pending_fuse_responses.write().insert(stream_id, request.response_tx);
 
                         use ironrdp_cliprdr::pdu::{
                             FileContentsFlags,
@@ -545,6 +754,72 @@ impl FuseFileTransfer {
 mod tests {
     use super::*;
 
+    /// A read waiting on a client that has gone fails at once instead of
+    /// waiting on, or being answered by, whoever connects next.
+    #[tokio::test]
+    async fn releasing_incoming_files_fails_a_pending_read() {
+        let backend = FuseFileTransfer::new();
+        let (tx, rx) = oneshot::channel();
+        backend.pending_fuse_responses.write().insert(7, tx);
+
+        backend.release_incoming_files();
+
+        assert!(rx.await.is_err());
+        assert!(backend.pending_fuse_responses.read().is_empty());
+    }
+
+    /// Two requests for the same file get different stream ids, so their answers can't cross.
+    #[tokio::test]
+    async fn requests_for_one_file_get_their_own_stream_ids() {
+        let backend = FuseFileTransfer::new();
+        let (request_tx, request_rx) = mpsc::channel(4);
+        let (shutdown_tx, _) = tokio::sync::broadcast::channel(1);
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        *backend.server_event_sender.write() = Some(event_tx);
+        backend
+            .start_fuse_request_handler(request_rx, shutdown_tx.subscribe())
+            .await;
+
+        let mut answers = Vec::new();
+        for offset in [0, 4096] {
+            let (response_tx, response_rx) = oneshot::channel();
+            request_tx
+                .send(FileContentsRequest {
+                    file_index: 0,
+                    offset,
+                    size: 4096,
+                    clip_data_id: None,
+                    response_tx,
+                })
+                .await
+                .unwrap();
+            answers.push(response_rx);
+        }
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let Some(ServerEvent::Clipboard(ClipboardMessage::SendFileContentsRequest(r))) =
+                event_rx.recv().await
+            else {
+                panic!("expected a FileContents request");
+            };
+            ids.push((r.stream_id, r.position));
+        }
+        assert_ne!(ids[0].0, ids[1].0);
+
+        // Answer the second first: each read gets its own data.
+        for (stream_id, position) in ids.iter().rev() {
+            backend
+                .deliver_file_data(*stream_id, vec![u8::from(*position == 0); 1], false)
+                .await
+                .unwrap();
+        }
+        let second = answers.pop().unwrap().await.unwrap();
+        let first = answers.pop().unwrap().await.unwrap();
+        assert!(matches!(first, FileContentsResponse::Data(d) if d == [1]));
+        assert!(matches!(second, FileContentsResponse::Data(d) if d == [0]));
+        let _ = shutdown_tx.send(());
+    }
+
     #[test]
     fn test_pid_unique_mount_point_contains_pid() {
         let path = get_pid_unique_mount_point();
@@ -564,6 +839,13 @@ mod tests {
             path_str.contains("/run/user/") || path_str.contains("XDG_RUNTIME"),
             "Mount point should be in runtime dir: {path:?}"
         );
+    }
+
+    #[test]
+    fn the_stable_mount_point_is_chosen_when_free() {
+        if !mount_points().contains(&get_mount_point().to_string_lossy().into_owned()) {
+            assert_eq!(choose_mount_point(), get_mount_point());
+        }
     }
 
     #[test]

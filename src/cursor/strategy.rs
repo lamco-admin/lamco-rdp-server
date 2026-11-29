@@ -3,10 +3,15 @@
 //! This module defines different strategies for cursor handling,
 //! each optimized for different scenarios.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
-use super::predictor::{CursorPredictor, PredictorConfig};
+use super::{
+    predictor::{CursorPredictor, PredictorConfig},
+    wire::WirePointer,
+};
 
 /// Cursor rendering mode
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -112,7 +117,7 @@ impl Default for CursorStrategyConfig {
     fn default() -> Self {
         Self {
             mode: CursorMode::Metadata,
-            auto_mode: true,
+            auto_mode: false,
             predictive_latency_threshold_ms: 100,
             predictor: PredictorConfig::default(),
             cursor_update_fps: 60,
@@ -173,35 +178,71 @@ pub struct CursorStrategy {
     /// Current cursor position
     current_position: (i32, i32),
 
+    /// Whether `current_position` came from the compositor rather than the
+    /// (0, 0) it starts at.
+    position_known: bool,
+
     /// Current cursor shape (for metadata mode)
     current_shape: Option<CursorShape>,
 
-    /// Round-robin cache of recently-sent shapes, keyed by `CursorMeta::id`.
+    /// Round-robin cache of the shapes sent to this client, keyed by
+    /// content (`shape_key`). Not by the compositor's `CursorMeta::id`:
+    /// KWin reports every shape under id 1.
     shape_cache: CursorShapeCache,
+
+    /// Slots of this client's pointer cache the shape cache uses.
+    shape_cache_capacity: usize,
+
+    /// Key of the shape the client is showing, if it has been sent one.
+    shown_shape: Option<u64>,
+
+    /// The last shape the compositor sent, with its key. Compositors attach a
+    /// bitmap only when the shape changes, so a client that shows another
+    /// shape or none (a new client, one whose pointer was hidden, one that
+    /// missed the frame the bitmap came on) is sent this one.
+    last_pointer: Option<(u64, WirePointer)>,
+
+    /// Whether the compositor's latest shape is an invisible one (a bitmap
+    /// with no image data). Frames without a bitmap keep it until a shape
+    /// with pixels comes.
+    shape_invisible: bool,
+
+    /// Streams whose latest cursor metadata put the pointer on them. Mutter,
+    /// KWin and the COSMIC portal mark every stream the pointer isn't on, so
+    /// it has left what the client sees only once no stream has it.
+    pointer_streams: HashSet<u32>,
+
+    /// Counts reports of the pointer on a stream, so a hide waiting out an
+    /// earlier absence can tell the pointer came back meanwhile.
+    pointer_reports: u64,
+
+    /// Whether a hide is already waiting out the current absence.
+    absence_pending: bool,
+
+    /// Whether the client was sent the login screen's arrow and has not had
+    /// the desktop's pointer since.
+    login_pointer_shown: bool,
 
     /// Whether a `HidePointer` update has already been sent for the current
     /// hidden/no-cursor span, so it's sent exactly once per transition.
     hidden_sent: bool,
+
+    /// Last position sent to the client as a `PointerPosition` update.
+    last_sent_position: Option<(u16, u16)>,
 }
 
-/// Number of pointer-cache slots this crate assumes it can safely use.
-///
-/// Chosen without visibility into the client's actual negotiated
-/// `pointerCacheSize` (MS-RDPBCGR 2.2.7.1.5): that value is read and
-/// enforced internally by `ironrdp-server` (dropping New Pointer Update/
-/// CachedPointer emission entirely when it's zero) but isn't exposed back
-/// to this crate. A small, conservative slot count is safe regardless of
-/// what a real client negotiates — MS-RDPBCGR only ever requires that value
-/// be nonzero to enable the cache at all — at the cost of evicting and
-/// re-encoding sooner than a larger cache would for a session that cycles
-/// through many distinct shapes.
-const SHAPE_CACHE_CAPACITY: usize = 8;
+/// Pointer-cache slots used until a client's `pointerCacheSize` is known.
+const DEFAULT_SHAPE_CACHE_CAPACITY: usize = 8;
 
-/// Round-robin cache of recently-sent cursor shapes, keyed by the
-/// compositor's `CursorMeta::id`.
+/// Most pointer-cache slots used, whatever a client offers. `pointerCacheSize`
+/// (MS-RDPBCGR 2.2.7.1.5) is a client-chosen `u16`; mstsc sends 21 and FreeRDP
+/// 128, and no desktop cycles through more shapes than this.
+const MAX_SHAPE_CACHE_CAPACITY: u16 = 256;
+
+/// Round-robin cache of recently-sent cursor shapes, keyed by `shape_key`.
 #[derive(Debug)]
 struct CursorShapeCache {
-    slots: Vec<Option<u32>>,
+    slots: Vec<Option<u64>>,
     next_evict: usize,
 }
 
@@ -214,7 +255,7 @@ impl CursorShapeCache {
     }
 
     /// Non-mutating lookup: `Some(index)` if `id` is currently cached.
-    fn lookup(&self, id: u32) -> Option<u16> {
+    fn lookup(&self, id: u64) -> Option<u16> {
         self.slots
             .iter()
             .position(|slot| *slot == Some(id))
@@ -227,12 +268,34 @@ impl CursorShapeCache {
     /// before confirming a shape was successfully encoded) would leave the
     /// cache claiming a slot the client was never actually sent, so a later
     /// `Hit` on that id would reference nothing real.
-    fn insert(&mut self, id: u32) -> u16 {
+    fn insert(&mut self, id: u64) -> u16 {
         let idx = self.next_evict;
         self.slots[idx] = Some(id);
         self.next_evict = (self.next_evict + 1) % self.slots.len();
         idx as u16
     }
+}
+
+/// What a frame's cursor shape needs sent (`CursorStrategy::resolve_shape`).
+#[derive(Debug, PartialEq)]
+pub enum ShapeUpdate {
+    /// The client already shows this shape.
+    Unchanged,
+    /// The client holds this shape in the given pointer cache slot.
+    Cached(u16),
+    /// Send the shape, to be cached in the given slot.
+    New {
+        pointer: WirePointer,
+        cache_index: u16,
+    },
+}
+
+/// Identity of a shape by what it looks like.
+fn shape_key(pointer: &WirePointer) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    pointer.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Cursor shape information
@@ -263,33 +326,163 @@ impl CursorStrategy {
             predictor,
             measured_latency_ms: 0,
             current_position: (0, 0),
+            position_known: false,
             current_shape: None,
-            shape_cache: CursorShapeCache::new(SHAPE_CACHE_CAPACITY),
+            shape_cache: CursorShapeCache::new(DEFAULT_SHAPE_CACHE_CAPACITY),
+            shape_cache_capacity: DEFAULT_SHAPE_CACHE_CAPACITY,
+            shown_shape: None,
+            last_pointer: None,
+            shape_invisible: false,
+            pointer_streams: HashSet::new(),
+            pointer_reports: 0,
+            absence_pending: false,
+            login_pointer_shown: false,
             hidden_sent: false,
+            last_sent_position: None,
             config,
         }
     }
 
-    /// Look up a compositor cursor id (`CursorMeta::id`) in the shape cache.
-    /// `Some(index)` means the caller should send
-    /// `DisplayUpdate::CachedPointer(index)` instead of re-encoding;
-    /// `None` means the caller must encode the shape and then call
-    /// `cache_shape` (only once it actually has something to send).
-    ///
-    /// Callers must not pass `id == 0` (the compositor's "invalid/no
-    /// cursor" sentinel) — that's a hide signal, not a shape to cache.
-    pub fn lookup_shape_cache(&self, id: u32) -> Option<u16> {
-        debug_assert_ne!(id, 0, "id == 0 is a hide signal, not a cacheable shape");
-        self.shape_cache.lookup(id)
+    /// Decide what this frame's cursor shape needs sent. `bitmap` is the
+    /// shape converted from this frame's cursor bitmap, if the compositor
+    /// attached one (it does only on a change). Returns nothing when the
+    /// client already shows the shape.
+    pub fn resolve_shape(&mut self, bitmap: Option<WirePointer>) -> ShapeUpdate {
+        if let Some(pointer) = bitmap {
+            self.remember_shape(pointer);
+        }
+        let Some((key, pointer)) = &self.last_pointer else {
+            return ShapeUpdate::Unchanged;
+        };
+        let key = *key;
+        if self.shown_shape == Some(key) {
+            return ShapeUpdate::Unchanged;
+        }
+        let pointer = pointer.clone();
+        self.shown_shape = Some(key);
+        if let Some(cache_index) = self.shape_cache.lookup(key) {
+            return ShapeUpdate::Cached(cache_index);
+        }
+        let cache_index = self.shape_cache.insert(key);
+        ShapeUpdate::New {
+            pointer,
+            cache_index,
+        }
     }
 
-    /// Claim a cache slot for `id` and return its index. Call this only
-    /// once a shape has actually been encoded and is about to be sent —
-    /// see `CursorShapeCache::insert`'s doc for why claiming speculatively
-    /// would corrupt the cache.
-    pub fn cache_shape(&mut self, id: u32) -> u16 {
-        debug_assert_ne!(id, 0, "id == 0 is a hide signal, not a cacheable shape");
-        self.shape_cache.insert(id)
+    /// Keep a shape the compositor sent on a frame that never reaches
+    /// `resolve_shape` (one taken before a client connects, a corrupted one,
+    /// one the pacer drops), so the next cursor update sends it.
+    pub fn remember_shape(&mut self, pointer: WirePointer) {
+        self.last_pointer = Some((shape_key(&pointer), pointer));
+        self.shape_invisible = false;
+    }
+
+    /// The compositor's shape is now an invisible one. The client is shown
+    /// nothing until a shape with pixels comes, and a new client isn't sent
+    /// the old shape meanwhile.
+    pub fn remember_invisible_shape(&mut self) {
+        self.last_pointer = None;
+        self.shape_invisible = true;
+    }
+
+    /// Whether the compositor's latest shape is an invisible one.
+    pub fn shape_invisible(&self) -> bool {
+        self.shape_invisible
+    }
+
+    /// The pointer is on `stream`, per that stream's latest cursor metadata.
+    pub fn pointer_on_stream(&mut self, stream: u32) {
+        self.pointer_streams.insert(stream);
+        self.pointer_reports += 1;
+        self.absence_pending = false;
+    }
+
+    /// `stream` reports the pointer isn't on it. When that leaves no stream
+    /// with the pointer, returns the absence for the caller to wait out
+    /// before hiding it (once per absence): the pointer may only be crossing
+    /// to another stream, whose report can land just after this one.
+    pub fn pointer_off_stream(&mut self, stream: u32) -> Option<u64> {
+        self.pointer_streams.remove(&stream);
+        if !self.pointer_streams.is_empty() || self.absence_pending {
+            return None;
+        }
+        self.absence_pending = true;
+        Some(self.pointer_reports)
+    }
+
+    /// Whether the absence `pointer_off_stream` returned still holds: no
+    /// stream has reported the pointer since.
+    pub fn absence_holds(&self, absence: u64) -> bool {
+        self.absence_pending && self.pointer_reports == absence
+    }
+
+    /// The pointer for the login screen, which withholds the desktop's: an
+    /// arrow, sent once per connection. Clients that draw nothing for the
+    /// default pointer, the Android RD Client among them, otherwise show no
+    /// cursor to aim at the form with.
+    pub fn login_pointer(&mut self) -> ShapeUpdate {
+        if self.login_pointer_shown {
+            return ShapeUpdate::Unchanged;
+        }
+        self.login_pointer_shown = true;
+        let pointer = super::wire::login_arrow();
+        let key = shape_key(&pointer);
+        self.shown_shape = Some(key);
+        if let Some(cache_index) = self.shape_cache.lookup(key) {
+            return ShapeUpdate::Cached(cache_index);
+        }
+        let cache_index = self.shape_cache.insert(key);
+        ShapeUpdate::New {
+            pointer,
+            cache_index,
+        }
+    }
+
+    /// The login screen gave way to the desktop: the next cursor frame sends
+    /// the desktop's own shape in place of the arrow.
+    pub fn leave_login(&mut self) {
+        if std::mem::take(&mut self.login_pointer_shown) {
+            self.shown_shape = None;
+        }
+    }
+
+    /// A shape update from `resolve_shape` did not reach the client: forget
+    /// what it holds, so nothing refers to a slot it may never have filled.
+    pub fn shape_send_failed(&mut self) {
+        self.shape_cache = CursorShapeCache::new(self.shape_cache_capacity);
+        self.shown_shape = None;
+    }
+
+    /// Forget every shape sent to the previous client. A new connection
+    /// starts with an empty client pointer cache, so an index cached during
+    /// the last session would reference a slot the new client never filled
+    /// (xfreerdp3 drops the connection on such a Cached Pointer Update).
+    /// `pointer_cache_size` is the client's own, which also bounds the slots:
+    /// IronRDP drops a pointer update whose slot is past it.
+    pub fn reset_for_new_client(&mut self, pointer_cache_size: u16) {
+        self.shape_cache_capacity = usize::from(pointer_cache_size.min(MAX_SHAPE_CACHE_CAPACITY));
+        self.shape_cache = CursorShapeCache::new(self.shape_cache_capacity);
+        self.shown_shape = None;
+        self.login_pointer_shown = false;
+        self.hidden_sent = false;
+        self.last_sent_position = None;
+        // Each stream says again where the pointer is, and an absence the
+        // previous client waited out is waited out afresh for this one.
+        self.pointer_streams.clear();
+        self.pointer_reports += 1;
+        self.absence_pending = false;
+    }
+
+    /// Whether `position` differs from the last one sent; records it if so.
+    /// The compositor reports the cursor on every frame, moved or not, and
+    /// each unchanged repeat would still snap a client-drawn cursor.
+    pub fn position_changed(&mut self, position: (u16, u16)) -> bool {
+        if self.last_sent_position == Some(position) {
+            return false;
+        }
+        self.last_sent_position = Some(position);
+        true
     }
 
     /// Whether a `HidePointer` update still needs to be sent for the
@@ -300,6 +493,8 @@ impl CursorStrategy {
             false
         } else {
             self.hidden_sent = true;
+            // A hidden pointer comes back only with a shape update.
+            self.shown_shape = None;
             true
         }
     }
@@ -312,6 +507,7 @@ impl CursorStrategy {
     /// Update cursor position
     pub fn update_position(&mut self, x: i32, y: i32) {
         self.current_position = (x, y);
+        self.position_known = true;
 
         if let Some(ref mut predictor) = self.predictor {
             predictor.update(x, y);
@@ -362,6 +558,11 @@ impl CursorStrategy {
         self.current_position
     }
 
+    /// Whether the compositor has reported where the cursor is yet.
+    pub fn position_known(&self) -> bool {
+        self.position_known
+    }
+
     /// Get current cursor shape
     pub fn shape(&self) -> Option<&CursorShape> {
         self.current_shape.as_ref()
@@ -382,7 +583,15 @@ impl CursorStrategy {
             match mode {
                 CursorMode::Predictive => {
                     if self.predictor.is_none() {
-                        self.predictor = Some(CursorPredictor::new(self.config.predictor.clone()));
+                        // Seeded with where the cursor is: an empty predictor
+                        // predicts (0, 0), which went to the client and threw
+                        // its cursor into the corner on every switch.
+                        let mut predictor = CursorPredictor::new(self.config.predictor.clone());
+                        if self.position_known {
+                            let (x, y) = self.current_position;
+                            predictor.update(x, y);
+                        }
+                        self.predictor = Some(predictor);
                     }
                 }
                 _ => {
@@ -390,6 +599,20 @@ impl CursorStrategy {
                 }
             }
         }
+    }
+
+    /// Painted was asked for but the capture can't draw the pointer: send it as metadata for the
+    /// rest of the run, and keep the latency switch from bringing painted back. True the first
+    /// time.
+    pub fn fall_back_from_painted(&mut self) -> bool {
+        if self.config.mode != CursorMode::Painted {
+            return false;
+        }
+        self.config.mode = CursorMode::Metadata;
+        if self.active_mode == CursorMode::Painted {
+            self.set_mode(CursorMode::Metadata);
+        }
+        true
     }
 
     /// Get measured latency
@@ -436,6 +659,57 @@ impl CursorStrategy {
 mod tests {
     use super::*;
 
+    const TEST_POINTER_CACHE_SIZE: u16 = 21;
+
+    #[test]
+    fn painted_falls_back_to_metadata_once_and_stays_there() {
+        let mut strategy = CursorStrategy::new(CursorStrategyConfig {
+            mode: CursorMode::Painted,
+            auto_mode: true,
+            ..CursorStrategyConfig::default()
+        });
+        assert_eq!(strategy.mode(), CursorMode::Painted);
+        assert!(strategy.fall_back_from_painted());
+        assert_eq!(strategy.mode(), CursorMode::Metadata);
+        assert!(!strategy.fall_back_from_painted());
+        // Low latency returns auto mode to the configured mode, which is now metadata.
+        strategy.update_latency(10);
+        assert_eq!(strategy.mode(), CursorMode::Metadata);
+    }
+
+    #[test]
+    fn the_shape_cache_uses_the_slots_the_client_offers() {
+        let mut strategy = CursorStrategy::new(CursorStrategyConfig::default());
+        strategy.reset_for_new_client(2);
+        assert_eq!(new_index(strategy.resolve_shape(Some(pointer(0, 1)))), 0);
+        assert_eq!(new_index(strategy.resolve_shape(Some(pointer(0, 2)))), 1);
+        // Past the client's two slots the oldest goes, instead of a slot IronRDP would drop.
+        assert_eq!(new_index(strategy.resolve_shape(Some(pointer(0, 3)))), 0);
+
+        // More than the default of 8 when the client has them.
+        strategy.reset_for_new_client(128);
+        for fill in 0..100u8 {
+            assert_eq!(
+                new_index(strategy.resolve_shape(Some(pointer(0, fill)))),
+                u16::from(fill)
+            );
+        }
+    }
+
+    #[test]
+    fn a_client_without_a_pointer_cache_or_with_a_huge_one_is_bounded() {
+        let mut strategy = CursorStrategy::new(CursorStrategyConfig::default());
+        strategy.reset_for_new_client(0);
+        assert_eq!(new_index(strategy.resolve_shape(Some(pointer(0, 1)))), 0);
+        assert_eq!(new_index(strategy.resolve_shape(Some(pointer(0, 2)))), 0);
+
+        strategy.reset_for_new_client(u16::MAX);
+        assert_eq!(
+            strategy.shape_cache_capacity,
+            usize::from(MAX_SHAPE_CACHE_CAPACITY)
+        );
+    }
+
     #[test]
     fn test_cursor_mode_from_str() {
         assert_eq!(
@@ -453,7 +727,7 @@ mod tests {
     fn test_default_config() {
         let config = CursorStrategyConfig::default();
         assert_eq!(config.mode, CursorMode::Metadata);
-        assert!(config.auto_mode);
+        assert!(!config.auto_mode);
         assert_eq!(config.predictive_latency_threshold_ms, 100);
     }
 
@@ -479,6 +753,18 @@ mod tests {
     }
 
     #[test]
+    fn switching_to_predictive_keeps_the_cursor_where_it_is() {
+        let mut config = CursorStrategyConfig::default();
+        config.auto_mode = true;
+        let mut strategy = CursorStrategy::new(config);
+        strategy.update_position(640, 400);
+
+        strategy.update_latency(150);
+        assert_eq!(strategy.mode(), CursorMode::Predictive);
+        assert_eq!(strategy.render_position(), (640, 400));
+    }
+
+    #[test]
     fn test_predictive_mode_creates_predictor() {
         let mut config = CursorStrategyConfig::default();
         config.mode = CursorMode::Predictive;
@@ -495,62 +781,236 @@ mod tests {
         assert!(!CursorMode::Hidden.requires_compositing());
     }
 
-    #[test]
-    fn test_lookup_shape_cache_unseen_id_is_none() {
-        let strategy = CursorStrategy::new(CursorStrategyConfig::default());
-        assert_eq!(strategy.lookup_shape_cache(5), None);
-    }
-
-    #[test]
-    fn test_cache_shape_then_lookup_is_a_hit_at_the_same_index() {
-        let mut strategy = CursorStrategy::new(CursorStrategyConfig::default());
-        let index = strategy.cache_shape(5);
-        assert_eq!(strategy.lookup_shape_cache(5), Some(index));
-    }
-
-    #[test]
-    fn test_lookup_without_cache_shape_never_reports_a_hit() {
-        // A lookup alone must never claim a slot: only cache_shape does.
-        let strategy = CursorStrategy::new(CursorStrategyConfig::default());
-        assert_eq!(strategy.lookup_shape_cache(5), None);
-        assert_eq!(strategy.lookup_shape_cache(5), None);
-    }
-
-    #[test]
-    fn test_cache_shape_distinguishes_different_ids() {
-        let mut strategy = CursorStrategy::new(CursorStrategyConfig::default());
-        let idx_a = strategy.cache_shape(5);
-        let idx_b = strategy.cache_shape(6);
-        assert_ne!(idx_a, idx_b);
-        assert_eq!(strategy.lookup_shape_cache(5), Some(idx_a));
-        assert_eq!(strategy.lookup_shape_cache(6), Some(idx_b));
-    }
-
-    #[test]
-    fn test_cache_shape_survives_interleaved_ids() {
-        // Cycling between two shapes must hit the cache for both, not just
-        // the immediately-previous one.
-        let mut strategy = CursorStrategy::new(CursorStrategyConfig::default());
-        let idx_a = strategy.cache_shape(1);
-        let idx_b = strategy.cache_shape(2);
-        assert_eq!(strategy.lookup_shape_cache(1), Some(idx_a));
-        assert_eq!(strategy.lookup_shape_cache(2), Some(idx_b));
-        assert_eq!(strategy.lookup_shape_cache(1), Some(idx_a));
-    }
-
-    #[test]
-    fn test_cache_shape_evicts_oldest_slot_when_full() {
-        let mut strategy = CursorStrategy::new(CursorStrategyConfig::default());
-        for id in 1..=SHAPE_CACHE_CAPACITY as u32 {
-            strategy.cache_shape(id);
+    fn pointer(hot_x: u16, fill: u8) -> WirePointer {
+        WirePointer {
+            width: 2,
+            height: 2,
+            hot_x,
+            hot_y: 0,
+            data: vec![fill; 2 * 2 * 4],
         }
-        // Cache is now full (ids 1..=CAPACITY, one per slot). One more
-        // distinct id must evict the oldest (id 1) rather than reuse a
-        // still-live slot.
-        let evicted_slot = strategy.cache_shape(SHAPE_CACHE_CAPACITY as u32 + 1);
-        assert_eq!(evicted_slot, 0);
-        // id 1's original slot (0) has been reused: id 1 is no longer cached.
-        assert_eq!(strategy.lookup_shape_cache(1), None);
+    }
+
+    fn new_index(update: ShapeUpdate) -> u16 {
+        match update {
+            ShapeUpdate::New { cache_index, .. } => cache_index,
+            other => panic!("expected a new shape, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_changed_shape_is_sent_whatever_id_the_compositor_gives_it() {
+        // KWin reports every shape under the same id; each bitmap it
+        // attaches is a new shape all the same.
+        let mut strategy = CursorStrategy::new(CursorStrategyConfig::default());
+        let arrow = new_index(strategy.resolve_shape(Some(pointer(0, 1))));
+        let beam = new_index(strategy.resolve_shape(Some(pointer(1, 2))));
+        assert_ne!(arrow, beam);
+    }
+
+    #[test]
+    fn a_shape_the_client_shows_is_not_sent_again() {
+        let mut strategy = CursorStrategy::new(CursorStrategyConfig::default());
+        new_index(strategy.resolve_shape(Some(pointer(0, 1))));
+        assert_eq!(strategy.resolve_shape(None), ShapeUpdate::Unchanged);
+        assert_eq!(
+            strategy.resolve_shape(Some(pointer(0, 1))),
+            ShapeUpdate::Unchanged
+        );
+    }
+
+    #[test]
+    fn a_recurring_shape_comes_from_the_cache() {
+        let mut strategy = CursorStrategy::new(CursorStrategyConfig::default());
+        let arrow = new_index(strategy.resolve_shape(Some(pointer(0, 1))));
+        new_index(strategy.resolve_shape(Some(pointer(1, 2))));
+        assert_eq!(
+            strategy.resolve_shape(Some(pointer(0, 1))),
+            ShapeUpdate::Cached(arrow)
+        );
+    }
+
+    #[test]
+    fn the_cache_evicts_its_oldest_shape_when_full() {
+        let mut strategy = CursorStrategy::new(CursorStrategyConfig::default());
+        for fill in 0..DEFAULT_SHAPE_CACHE_CAPACITY as u8 {
+            new_index(strategy.resolve_shape(Some(pointer(0, fill))));
+        }
+        let slot = new_index(strategy.resolve_shape(Some(pointer(0, 200))));
+        assert_eq!(slot, 0);
+        // The first shape's slot was reused, so it is sent again.
+        new_index(strategy.resolve_shape(Some(pointer(0, 0))));
+    }
+
+    #[test]
+    fn a_new_client_gets_the_current_shape_without_a_bitmap() {
+        let mut strategy = CursorStrategy::new(CursorStrategyConfig::default());
+        new_index(strategy.resolve_shape(Some(pointer(0, 1))));
+        new_index(strategy.resolve_shape(Some(pointer(1, 2))));
+        assert!(strategy.needs_hide_update());
+
+        strategy.reset_for_new_client(TEST_POINTER_CACHE_SIZE);
+
+        // Nothing cached for the previous client is referenced: the shape
+        // goes out whole, into the new client's first slot.
+        match strategy.resolve_shape(None) {
+            ShapeUpdate::New {
+                pointer: sent,
+                cache_index,
+            } => {
+                assert_eq!(sent, pointer(1, 2));
+                assert_eq!(cache_index, 0);
+            }
+            other => panic!("expected the current shape, got {other:?}"),
+        }
+        // A hide already sent to the previous client must be sent again.
+        assert!(strategy.needs_hide_update());
+    }
+
+    #[test]
+    fn a_pointer_shown_again_after_a_hide_gets_its_shape() {
+        let mut strategy = CursorStrategy::new(CursorStrategyConfig::default());
+        let arrow = new_index(strategy.resolve_shape(Some(pointer(0, 1))));
+        assert!(strategy.needs_hide_update());
+        strategy.note_visible();
+        assert_eq!(strategy.resolve_shape(None), ShapeUpdate::Cached(arrow));
+    }
+
+    #[test]
+    fn a_shape_kept_before_any_client_reaches_the_first_one() {
+        // KWin sends its first shape on the first frame of the stream, which the
+        // display loop drops while no client is connected (bug 61).
+        let mut strategy = CursorStrategy::new(CursorStrategyConfig::default());
+        strategy.remember_shape(pointer(0, 1));
+        strategy.reset_for_new_client(TEST_POINTER_CACHE_SIZE);
+        match strategy.resolve_shape(None) {
+            ShapeUpdate::New {
+                pointer: sent,
+                cache_index,
+            } => {
+                assert_eq!(sent, pointer(0, 1));
+                assert_eq!(cache_index, 0);
+            }
+            other => panic!("expected the kept shape, got {other:?}"),
+        }
+        assert_eq!(strategy.resolve_shape(None), ShapeUpdate::Unchanged);
+    }
+
+    #[test]
+    fn a_newer_kept_shape_replaces_the_one_shown() {
+        let mut strategy = CursorStrategy::new(CursorStrategyConfig::default());
+        new_index(strategy.resolve_shape(Some(pointer(0, 1))));
+        // The frame with the next shape was paced away, so only its bitmap was kept.
+        strategy.remember_shape(pointer(1, 2));
+        match strategy.resolve_shape(None) {
+            ShapeUpdate::New { pointer: sent, .. } => assert_eq!(sent, pointer(1, 2)),
+            other => panic!("expected the newer shape, got {other:?}"),
+        }
+        assert_eq!(strategy.resolve_shape(None), ShapeUpdate::Unchanged);
+    }
+
+    #[test]
+    fn the_pointer_is_absent_only_once_no_stream_has_it() {
+        let mut strategy = CursorStrategy::new(CursorStrategyConfig::default());
+        strategy.pointer_on_stream(0);
+        // Crossing to stream 1: whichever report lands first, no absence is waited out.
+        strategy.pointer_on_stream(1);
+        assert_eq!(strategy.pointer_off_stream(0), None);
+        assert_eq!(strategy.pointer_off_stream(0), None);
+
+        // Leaving both for a monitor the client isn't shown.
+        let absence = strategy
+            .pointer_off_stream(1)
+            .expect("no stream has the pointer");
+        assert!(strategy.absence_holds(absence));
+        // The streams keep reporting the absence; it's waited out once.
+        assert_eq!(strategy.pointer_off_stream(0), None);
+        assert_eq!(strategy.pointer_off_stream(1), None);
+    }
+
+    #[test]
+    fn a_pointer_that_comes_back_cancels_the_absence() {
+        let mut strategy = CursorStrategy::new(CursorStrategyConfig::default());
+        strategy.pointer_on_stream(0);
+        let absence = strategy
+            .pointer_off_stream(0)
+            .expect("no stream has the pointer");
+        // Crossing from stream 0 to stream 1, stream 0's report landing first.
+        strategy.pointer_on_stream(1);
+        assert!(!strategy.absence_holds(absence));
+
+        // A new client waits out an absence afresh.
+        let absence = strategy
+            .pointer_off_stream(1)
+            .expect("no stream has the pointer");
+        strategy.reset_for_new_client(TEST_POINTER_CACHE_SIZE);
+        assert!(!strategy.absence_holds(absence));
+        assert!(strategy.pointer_off_stream(0).is_some());
+    }
+
+    #[test]
+    fn an_invisible_shape_holds_until_one_with_pixels_comes() {
+        let mut strategy = CursorStrategy::new(CursorStrategyConfig::default());
+        new_index(strategy.resolve_shape(Some(pointer(0, 1))));
+        strategy.remember_invisible_shape();
+        assert!(strategy.shape_invisible());
+        // A new client isn't sent the shape that went invisible.
+        strategy.reset_for_new_client(TEST_POINTER_CACHE_SIZE);
+        assert_eq!(strategy.resolve_shape(None), ShapeUpdate::Unchanged);
+
+        assert!(matches!(
+            strategy.resolve_shape(Some(pointer(1, 2))),
+            ShapeUpdate::New { .. }
+        ));
+        assert!(!strategy.shape_invisible());
+    }
+
+    #[test]
+    fn the_login_arrow_goes_once_and_gives_way_to_the_desktop_shape() {
+        let mut strategy = CursorStrategy::new(CursorStrategyConfig::default());
+        new_index(strategy.resolve_shape(Some(pointer(0, 1))));
+        new_index(strategy.login_pointer());
+        assert_eq!(strategy.login_pointer(), ShapeUpdate::Unchanged);
+
+        strategy.leave_login();
+        // The desktop's shape comes back without the compositor resending it.
+        assert!(matches!(
+            strategy.resolve_shape(None),
+            ShapeUpdate::Cached(_)
+        ));
+        // A later login screen on a new connection gets the arrow again.
+        strategy.reset_for_new_client(TEST_POINTER_CACHE_SIZE);
+        new_index(strategy.login_pointer());
+    }
+
+    #[test]
+    fn nothing_is_sent_before_the_compositor_attaches_a_shape() {
+        let mut strategy = CursorStrategy::new(CursorStrategyConfig::default());
+        assert_eq!(strategy.resolve_shape(None), ShapeUpdate::Unchanged);
+    }
+
+    #[test]
+    fn after_a_failed_send_the_shape_goes_out_whole() {
+        let mut strategy = CursorStrategy::new(CursorStrategyConfig::default());
+        new_index(strategy.resolve_shape(Some(pointer(0, 1))));
+        strategy.shape_send_failed();
+        new_index(strategy.resolve_shape(Some(pointer(0, 1))));
+    }
+
+    #[test]
+    fn test_unchanged_position_is_not_sent_twice() {
+        let mut strategy = CursorStrategy::new(CursorStrategyConfig::default());
+        assert!(strategy.position_changed((10, 20)));
+        assert!(!strategy.position_changed((10, 20)));
+        assert!(strategy.position_changed((11, 20)));
+    }
+
+    #[test]
+    fn test_new_client_gets_the_current_position_again() {
+        let mut strategy = CursorStrategy::new(CursorStrategyConfig::default());
+        assert!(strategy.position_changed((10, 20)));
+        strategy.reset_for_new_client(TEST_POINTER_CACHE_SIZE);
+        assert!(strategy.position_changed((10, 20)));
     }
 
     #[test]

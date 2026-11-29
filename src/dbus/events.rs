@@ -50,6 +50,9 @@ pub enum ServerEvent {
         detail: String,
     },
 
+    /// Repeated failed sign-ins disabled sign-in until the server restarts.
+    LoginDisabled { failures: u32 },
+
     /// Session type determined (emitted once during initialization)
     SessionTypeChanged { session_type: String },
 
@@ -70,6 +73,12 @@ pub enum ServerEvent {
         sensor_count: u32,
         /// Current bitrate in kbps (from encoder)
         bitrate_kbps: u32,
+        /// Latest raw NetworkAutoDetect bandwidth sample in kbps, before
+        /// `BandwidthEstimator` filtering (0 = no measurement yet)
+        bandwidth_kbps_raw: u32,
+        /// Current `BandwidthEstimator`-filtered bandwidth ceiling in kbps
+        /// (0 = no sample accepted yet)
+        bandwidth_kbps_filtered: u32,
         /// Per-subsystem health: video
         health_video: String,
         /// Per-subsystem health: input
@@ -117,6 +126,14 @@ pub fn start_signal_relay(
                     {
                         let mut s = state.write().await;
                         s.status = super::ServerStatus::from(new.as_str());
+                        if matches!(s.status, super::ServerStatus::Running)
+                            && s.start_time.is_none()
+                        {
+                            s.start_time = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .ok()
+                                .map(|d| d.as_secs());
+                        }
                     }
 
                     // Emit D-Bus signal
@@ -134,6 +151,12 @@ pub fn start_signal_relay(
                     {
                         let mut s = state.write().await;
                         s.active_connections += 1;
+                        s.clients.push(super::ClientInfo {
+                            client_id: client_id.clone(),
+                            peer_address: peer_address.clone(),
+                            username: String::new(),
+                            connected_at: *timestamp,
+                        });
                     }
 
                     if let Err(e) =
@@ -153,6 +176,7 @@ pub fn start_signal_relay(
                     {
                         let mut s = state.write().await;
                         s.active_connections = s.active_connections.saturating_sub(1);
+                        s.clients.retain(|c| &c.client_id != client_id);
                     }
 
                     if let Err(e) =
@@ -166,6 +190,17 @@ pub fn start_signal_relay(
                 ServerEvent::ConfigReloaded { config_path } => {
                     if let Err(e) = emit_config_reloaded(&connection, config_path).await {
                         warn!("Failed to emit config_reloaded signal: {e}");
+                    }
+                }
+
+                ServerEvent::LoginDisabled { failures } => {
+                    let message = format!(
+                        "Sign-in disabled after {failures} failed attempts; restart the server to allow it again"
+                    );
+                    if let Err(e) =
+                        emit_state_changed(&connection, "running", "login-disabled", &message).await
+                    {
+                        warn!("Failed to emit login-disabled state_changed signal: {e}");
                     }
                 }
 
@@ -204,6 +239,8 @@ pub fn start_signal_relay(
                     damage_source,
                     sensor_count,
                     bitrate_kbps,
+                    bandwidth_kbps_raw,
+                    bandwidth_kbps_filtered,
                     health_video,
                     health_input,
                     health_clipboard,
@@ -221,6 +258,8 @@ pub fn start_signal_relay(
                         damage_source,
                         *sensor_count,
                         *bitrate_kbps,
+                        *bandwidth_kbps_raw,
+                        *bandwidth_kbps_filtered,
                         health_video,
                         health_input,
                         health_clipboard,
@@ -238,7 +277,7 @@ pub fn start_signal_relay(
     })
 }
 
-async fn emit_state_changed(
+pub(crate) async fn emit_state_changed(
     connection: &zbus::Connection,
     old: &str,
     new: &str,
@@ -302,6 +341,8 @@ async fn emit_performance_updated(
     damage_source: &str,
     sensor_count: u32,
     bitrate_kbps: u32,
+    bandwidth_kbps_raw: u32,
+    bandwidth_kbps_filtered: u32,
     health_video: &str,
     health_input: &str,
     health_clipboard: &str,
@@ -322,6 +363,8 @@ async fn emit_performance_updated(
         damage_source,
         sensor_count,
         bitrate_kbps,
+        bandwidth_kbps_raw,
+        bandwidth_kbps_filtered,
         health_video,
         health_input,
         health_clipboard,

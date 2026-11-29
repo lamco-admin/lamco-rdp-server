@@ -26,6 +26,18 @@ from typing import Optional
 
 log = logging.getLogger("dep5")
 
+# Vendored KWin protocol XML (src/compositor/kde_output_protocol.rs) and its
+# copyright holders, from the files' SPDX headers.
+KDE_PROTOCOL_DIR = "src/compositor/protocols"
+KDE_PROTOCOL_COPYRIGHT = [
+    "2008-2011 Kristian Høgsberg",
+    "2010-2011 Intel Corporation",
+    "2012-2013 Collabora, Ltd.",
+    "2015 Sebastian Kügler <sebas@kde.org>",
+    "2021 Méven Car <meven.car@enioka.com>",
+    "2023 Xaver Hugl <xaver.hugl@kde.org>",
+]
+
 # ---------------------------------------------------------------------------
 # Data model
 # ---------------------------------------------------------------------------
@@ -545,6 +557,15 @@ class DEP5Writer:
             self._add("Files: data/io.lamco.rdp-server.metainfo.xml")
             self._add("Copyright: 2025-2026 Lamco Development")
             self._add("License: CC0-1.0")
+        # KWin output-management protocol XML, vendored from
+        # plasma-wayland-protocols for the generated client bindings.
+        if (self.project_dir / KDE_PROTOCOL_DIR).is_dir():
+            self._add("")
+            self._add(f"Files: {KDE_PROTOCOL_DIR}/*")
+            for holder in KDE_PROTOCOL_COPYRIGHT:
+                prefix = "Copyright: " if holder is KDE_PROTOCOL_COPYRIGHT[0] else "           "
+                self._add(prefix + holder)
+            self._add("License: MIT-CMU")
 
     def write_bundled_crates(self, bundled: list[CrateInfo]):
         if not bundled:
@@ -616,6 +637,8 @@ class DEP5Writer:
         """Write License: blocks with full text or Debian common-license refs."""
         all_licenses: set[str] = set()
         all_licenses.add("BUSL-1.1")
+        if (self.project_dir / KDE_PROTOCOL_DIR).is_dir():
+            all_licenses.add("MIT-CMU")
         for expr in groups:
             for part in re.split(r'\s+(?:OR|AND)\s+', expr):
                 part = part.strip().strip("()")
@@ -659,6 +682,9 @@ class DEP5Writer:
                 self._add(f" permissions for code compiled with LLVM.")
             elif lic == "OpenSSL":
                 self._write_openssl_text()
+            elif lic == "MIT-CMU":
+                text = (self.project_dir / KDE_PROTOCOL_DIR / "LICENSE.MIT-CMU").read_text()
+                self._add(self._wrap_license_text(text))
             else:
                 self._add(f" See the individual crate directories for the full license text.")
 

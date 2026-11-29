@@ -4,6 +4,7 @@ pub mod diagnostics;
 pub mod errors;
 pub mod metrics;
 pub mod pidfile;
+pub mod udp_report;
 
 pub use diagnostics::{
     RuntimeStats, SystemInfo, detect_compositor, detect_portal_backend, get_pipewire_version,

@@ -85,19 +85,3 @@ pub trait SessionFactory: Send + Sync {
 
     fn name(&self) -> &'static str;
 }
-
-/// Select the appropriate session factory for the given context
-///
-/// This replaces the previous SessionStrategySelector logic with
-/// factory-based selection.
-pub fn select_session_factory(
-    registry: &Arc<crate::services::ServiceRegistry>,
-    token_manager: Arc<crate::session::Tokens>,
-) -> Arc<dyn SessionFactory> {
-    // Currently all deployment contexts use Portal-based factory
-    // Future: Add WlrSessionFactory for native wlroots without portal
-    Arc::new(PortalSessionFactory::new(
-        Arc::clone(registry),
-        token_manager,
-    ))
-}

@@ -4,11 +4,12 @@ Priority: optional
 Maintainer: Greg Lamberson <greg@lamco.io>
 Build-Depends:
  debhelper-compat (= 13),
- cargo (>= 1.94),
+ cargo (>= 1.95),
  clang,
  cmake,
  libdbus-1-dev,
  libfuse3-dev,
+ libgbm-dev,
  libpam0g-dev,
  libpipewire-0.3-dev,
  libspa-0.2-dev,
@@ -18,7 +19,7 @@ Build-Depends:
  libxkbcommon-dev,
  nasm,
  pkgconf,
- rustc (>= 1.94),
+ rustc (>= 1.95),
 Standards-Version: 4.7.3
 Homepage: https://www.lamco.ai/products/lamco-rdp-server/
 Vcs-Git: https://salsa.debian.org/glamberson/lamco-rdp-server.git
@@ -30,13 +31,16 @@ Architecture: any
 Depends:
  libfuse3-3 | libfuse3-4,
  fuse3,
+ libpipewire-0.3-0t64 (>= 0.3.62) | libpipewire-0.3-0 (>= 0.3.62),
  pipewire,
  xdg-desktop-portal,
  ${misc:Depends},
  ${shlibs:Depends},
 Recommends:
  intel-media-va-driver | mesa-va-drivers,
+ libopenh264-8 | libopenh264-7,
  libva2,
+ libvulkan1,
  vainfo,
 Description: Native Wayland RDP server for Linux desktop sharing
  lamco-rdp-server is a high-performance RDP server for Wayland-based

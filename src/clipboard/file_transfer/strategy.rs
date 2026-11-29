@@ -76,7 +76,8 @@ impl FileTransferMode {
 
     fn auto_select(in_flatpak: bool) -> Self {
         if in_flatpak {
-            // Flatpak sandbox has no /dev/fuse access.
+            // A Flatpak has no /dev/fuse, and a Snap may not mount FUSE (callers pass
+            // config::is_sandboxed() for in_flatpak).
             // Portal FileTransfer is not viable yet (no file manager consumes it).
             Self::Staging
         } else {

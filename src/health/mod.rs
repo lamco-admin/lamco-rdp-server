@@ -218,6 +218,25 @@ pub enum HealthEvent {
     /// Compositor D-Bus name disappeared (restart or crash)
     CompositorLost { bus_name: String },
 
+    /// The capture was rebuilt on a new compositor session after the previous one was lost
+    /// (bug 47): The session and the input and clipboard that depend on it work again.
+    SessionRecovered,
+
+    /// A desktop session's capture was attached. `producer_watched` says whether a capture
+    /// stream that stops for good counts as a lost session: True where the stream comes from a
+    /// portal's ScreenCast, whose backend can die without anything else telling the server.
+    CaptureAttached { producer_watched: bool },
+
+    /// The server took a capture stream down itself (idle release, a rebuild, a new session), so
+    /// the stream's pause that follows is not a lost producer.
+    CaptureReleased,
+
+    /// A capture stream that had been streaming stayed paused past
+    /// the monitor's limit (5 s): Its producer is gone (xdg-desktop-portal-wlr exits on a
+    /// protocol error when Sway's output changes, and inside a Flatpak or Snap the backend's
+    /// bus name, which would otherwise say so, can't be seen).
+    CaptureProducerLost { paused_ms: u64 },
+
     /// EIS event stream ended (device loss)
     EisStreamEnded { reason: String },
 
@@ -240,6 +259,11 @@ pub enum HealthEvent {
     /// EGFX DVC channel ready — H.264 delivery can begin.
     /// Fired when capabilities are negotiated AND a surface exists.
     EgfxChannelReady { version: String },
+
+    /// A served client disconnected. Its channels close while it still counts
+    /// as connected, so their closure reads as a degradation until this ends
+    /// the connection's share of video health.
+    ClientDisconnected,
 
     /// Compositor-supplied video damage-region hints diverged from the
     /// server's own pixel-diff calibration probe by more than the
@@ -283,6 +307,11 @@ pub struct HealthSubscriber {
 }
 
 impl HealthSubscriber {
+    /// A receiver of its own, for a consumer outside the runtime (the metrics endpoint).
+    pub fn watch(&self) -> tokio::sync::watch::Receiver<SessionHealthState> {
+        self.rx.clone()
+    }
+
     /// Current health state (non-blocking)
     pub fn current(&self) -> SessionHealthState {
         self.rx.borrow().clone()
@@ -296,6 +325,11 @@ impl HealthSubscriber {
     /// Whether the session is still valid (backwards-compatible with AtomicBool checks)
     pub fn is_session_valid(&self) -> bool {
         self.session_valid.load(Ordering::Acquire)
+    }
+
+    /// Count the current state as seen, so the next [`Self::changed`] waits for a new change.
+    pub fn mark_seen(&mut self) {
+        self.rx.mark_unchanged();
     }
 
     /// Wait for the next health state change

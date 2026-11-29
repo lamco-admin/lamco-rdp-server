@@ -11,17 +11,17 @@ Name:           lamco-rdp-server
 # io.lamco.rdp-server instead of the empty string, which is what portal
 # restore-token scoping keys on.
 %global unitname app-io.lamco.rdp-server
-Version:        1.4.5
+Version:        1.4.6
 Release:        1%{?dist}
 Summary:        Wayland RDP server for Linux desktop sharing with GUI
 
 # Why RPM Fusion nonfree: BUSL-1.1 is not an OSI-approved open source license.
 # It grants full redistribution and modification rights but includes a
-# production-use restriction until the change date (Dec 31, 2028), after which
-# it converts to Apache 2.0. Source is publicly available and fully
+# production-use restriction until its change date (2029-12-01 for 1.4.6; each
+# version has its own), after which it converts to Apache 2.0. Source is publicly available and fully
 # redistributable. This qualifies for RPM Fusion nonfree per the repository
 # definition: "redistributable software that is not Open Source Software."
-License:        0BSD AND Apache-2.0 AND Apache-2.0 WITH LLVM-exception AND BSD-1-Clause AND BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND BUSL-1.1 AND CC0-1.0 AND GPL-2.0-only AND ISC AND LGPL-2.1-or-later AND MIT AND MIT-0 AND MPL-2.0 AND NCSA AND OpenSSL AND Unicode-3.0 AND Unlicense AND Zlib
+License:        0BSD AND Apache-2.0 AND Apache-2.0 WITH LLVM-exception AND BSD-1-Clause AND BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND BUSL-1.1 AND CC0-1.0 AND GPL-2.0-only AND ISC AND LGPL-2.1-or-later AND MIT AND MIT-0 AND MIT-CMU AND MPL-2.0 AND NCSA AND OpenSSL AND Unicode-3.0 AND Unlicense AND Zlib
 URL:            https://www.lamco.ai/products/lamco-rdp-server/
 Source0:        https://github.com/lamco-admin/lamco-rdp-server/releases/download/v%{version}/%{name}-%{version}.tar.xz
 
@@ -50,19 +50,15 @@ Source0:        https://github.com/lamco-admin/lamco-rdp-server/releases/downloa
 # with Cargo's own LTO (we use CARGO_PROFILE_RELEASE_LTO=thin below)
 %global _lto_cflags %{nil}
 
-# Fix build with libva >= 2.22 (Fedora rawhide): new fields in VAEncPictureParameterBufferVP9
-# Upstream cros-libva is dormant; this adds ..Default::default() to handle unknown fields
-Patch0:         cros-libva-vp9-compat.patch
-
 # Vendored Rust crates: 920 crates vendored in source tarball.
 # Non-free package cannot use distro Rust crate packaging; cargo --offline
 # builds from vendor/ with .cargo/config.toml pointing to local sources.
 # License tag enumerates all licenses found in vendored crates.
 # Generated from: cargo metadata + vendor/*/Cargo.toml
 
-# Rust toolchain (MSRV 1.94: edition 2024 plus the IronRDP 0.17 floor)
-BuildRequires:  rust >= 1.94
-BuildRequires:  cargo >= 1.94
+# Rust toolchain (MSRV 1.95; edition 2024 and the IronRDP 0.17 floor need 1.94)
+BuildRequires:  rust >= 1.95
+BuildRequires:  cargo >= 1.95
 
 # System libraries
 BuildRequires:  pkgconfig
@@ -85,6 +81,8 @@ BuildRequires:  pkgconfig(dbus-1)
 
 # VA-API (hardware encoding)
 BuildRequires:  pkgconfig(libva) >= 1.20.0
+# GBM: the encoder engine maps imported GPU buffers through libgbm.
+BuildRequires:  pkgconfig(gbm)
 
 # PAM (authentication)
 BuildRequires:  pam-devel
@@ -120,6 +118,21 @@ Recommends:     mesa-va-drivers
 # vainfo (libva-utils) lets the server detect the GPU H.264 encoder at
 # startup; without it VA-API is undetected and encoding silently uses software.
 Recommends:     libva-utils
+# The Vulkan loader, for Vulkan Video encoding. NVENC needs only NVIDIA's
+# driver, whose libraries the server loads when it finds them.
+%if 0%{?suse_version}
+Recommends:     libvulkan1
+%else
+Recommends:     vulkan-loader
+%endif
+# OpenH264 for software H.264. Weak, because Fedora ships it from Cisco's
+# repo and openSUSE from its own, and the server loads it at runtime (ABI 7
+# or 8); without it no H.264 is sent unless a GPU encoder is present.
+%if 0%{?suse_version}
+Recommends:     (libopenh264-8 or libopenh264-7)
+%else
+Recommends:     openh264
+%endif
 
 
 # Bundled crate provides (920 vendored Rust crates)
@@ -1058,9 +1071,6 @@ Features:
 
 %prep
 %setup -q
-%patch -P 0 -p1
-# Clear vendored cros-libva checksum so cargo doesn't reject the patched file
-sed -i 's/"files":{[^}]*}/"files":{}/' vendor/cros-libva/.cargo-checksum.json
 
 %build
 # Use vendored dependencies (tarball includes vendor/ and .cargo/config.toml)
@@ -1083,7 +1093,7 @@ export CARGO_PROFILE_RELEASE_LTO=off
 # vsock + websocket activate the AF_VSOCK (Hyper-V Enhanced
 # Session Mode) and WebSocket+RDCleanPath transport listeners introduced
 # in v1.4.4 — pure Rust additions, no extra system-library BuildRequires.
-cargo build --release --offline --features "default,vaapi,gui,vsock,websocket"
+cargo build --release --offline --features "default,vaapi,nvenc,vulkan-video,gui,vsock,websocket"
 
 %install
 install -Dm755 target/release/%{name} %{buildroot}%{_bindir}/%{name}
@@ -1092,8 +1102,13 @@ install -Dm755 target/release/%{name}-gui %{buildroot}%{_bindir}/%{name}-gui
 # Config directory (server creates default config on first run)
 install -dm755 %{buildroot}%{_sysconfdir}/%{name}
 
+# PAM service (auth_method = "pam", the default). Without it PAM falls back to
+# /etc/pam.d/other, which denies everyone on Fedora.
+install -Dm644 packaging/pam/%{name}.fedora %{buildroot}%{_sysconfdir}/pam.d/%{name}
+
 # Systemd user service
 install -Dm644 packaging/systemd/%{unitname}.service %{buildroot}%{_userunitdir}/%{unitname}.service
+install -Dm644 packaging/systemd/%{unitname}.socket %{buildroot}%{_userunitdir}/%{unitname}.socket
 
 # Desktop file (validated by desktop-file-install)
 desktop-file-install \
@@ -1112,6 +1127,8 @@ done
 appstream-util validate-relax --nonet %{buildroot}%{_metainfodir}/io.lamco.rdp-server.metainfo.xml
 
 %post
+# Only the service: The socket is its alternative, and the two enabled together make every
+# login's service run as if a client had started it.
 %systemd_user_post %{unitname}.service
 # Clipboard file-transfer mounts a read-only FUSE filesystem with allow_other so
 # the desktop file manager can read pasted files. allow_other requires
@@ -1124,7 +1141,7 @@ if [ -f %{_sysconfdir}/fuse.conf ]; then
 fi
 
 %preun
-%systemd_user_preun %{unitname}.service
+%systemd_user_preun %{unitname}.service %{unitname}.socket
 
 %postun
 %systemd_user_postun_with_restart %{unitname}.service
@@ -1158,13 +1175,24 @@ exit 0
 %{_bindir}/%{name}
 %{_bindir}/%{name}-gui
 %dir %{_sysconfdir}/%{name}
+%config(noreplace) %{_sysconfdir}/pam.d/%{name}
 %{_userunitdir}/%{unitname}.service
+%{_userunitdir}/%{unitname}.socket
 %{_datadir}/applications/io.lamco.rdp-server.desktop
 %{_metainfodir}/io.lamco.rdp-server.metainfo.xml
 %{_datadir}/icons/hicolor/scalable/apps/io.lamco.rdp-server.svg
 %{_datadir}/icons/hicolor/*/apps/io.lamco.rdp-server.png
 
 %changelog
+* Sun Nov 29 2026 Greg Lamberson <greg@lamco.io> - 1.4.6-1
+- New upstream release 1.4.6
+- License: this version's Change Date is 2029-12-01
+- Clients sign in by default (PAM; the Flatpak and Snap use NLA and need a password set first)
+- The server listens while it waits for the desktop's permission, reopens a lost desktop session with the client connected, and keeps remote access through a GNOME screen lock
+- Hardware H.264 (VA-API, NVENC, Vulkan Video) on by default with a picture every client decodes; adaptive bitrate on by default
+- Clients without H.264 get RemoteFX Progressive instead of raw pixels; sound catches up with the picture
+- The graphics move to the UDP side channel when the client offers it, and the log says so
+- COSMIC through its RemoteDesktop portal; mouse wheel direction corrected; a one-monitor client sees the primary output
 * Wed Sep 02 2026 Greg Lamberson <greg@lamco.io> - 1.4.5-1
 - New upstream release 1.4.5
 - Community Edition sandboxes: the GUI can start the server (D-Bus name grant, non-fatal registration)

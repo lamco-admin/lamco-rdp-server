@@ -12,20 +12,12 @@
 use std::{net::SocketAddr, path::PathBuf};
 
 use anyhow::{Context, Result};
-use ashpd::desktop::{
-    remote_desktop::DeviceType,
-    screencast::{CursorMode, SourceType},
-};
-use enumflags2::BitFlags;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 /// Check if running inside a Flatpak sandbox
 pub fn is_flatpak() -> bool {
-    // Check for FLATPAK_ID env var (set by Flatpak runtime)
-    std::env::var("FLATPAK_ID").is_ok()
-        // Also check for /.flatpak-info which exists in all Flatpak sandboxes
-        || std::path::Path::new("/.flatpak-info").exists()
+    lamco_encoder_engine::config::is_flatpak()
 }
 
 /// Check if running inside a Snap sandbox.
@@ -33,6 +25,14 @@ pub fn is_snap() -> bool {
     // Confined snaps export SNAP (the mount point) and SNAP_NAME; requiring
     // both avoids matching an unrelated `SNAP` var in a non-snap environment.
     std::env::var("SNAP").is_ok() && std::env::var("SNAP_NAME").is_ok()
+}
+
+/// The account name NLA uses by default in a sandbox: the desktop user's.
+fn sandbox_user() -> String {
+    ["USER", "LOGNAME"]
+        .iter()
+        .find_map(|var| std::env::var(var).ok().filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| "rdp".to_string())
 }
 
 /// Check if running inside any supported application sandbox.
@@ -72,6 +72,37 @@ pub fn get_cert_config_dir() -> PathBuf {
     }
 }
 
+/// Tracing filter directives shared by both binaries, with `log_level` from
+/// the config or the command line.
+///
+/// Logging levels by crate:
+/// - lamco_* crates: user-controlled via -v flag or config
+/// - ironrdp_cliprdr/egfx/dvc/server/rdpsnd/rdpeai: same as lamco (channel
+///   troubleshooting; audio format negotiation is only visible here)
+/// - ironrdp_acceptor/rdpeudp/rdpemt: same as lamco (the multitransport offer,
+///   the UDP transport and its tunnel are only visible here; `ironrdp_rdpeudp`
+///   also covers `ironrdp_rdpeudp_tokio`)
+/// - ironrdp (main): forced to info (debug logs raw packets - very verbose!)
+/// - ashpd: same as lamco for portal debugging
+/// - qemu_display: same as lamco for QEMU D-Bus display debugging (lamco-qemu-rdp)
+/// - zbus: info level for D-Bus troubleshooting without flooding
+/// - zbus::proxy: error; it warns "Failed to populate properties cache" for every
+///   portal Request or Session object that has already gone by the time its proxy
+///   is built (several per start on KDE and COSMIC). Real D-Bus failures come back
+///   to the caller as errors and are reported there.
+/// - rustls: error; it warns on every client that sends an IP address as SNI
+///   (xfreerdp3 does), which says nothing about this server
+/// - Everything else: warn
+pub fn log_filter_directives(log_level: &str) -> String {
+    format!(
+        "lamco={log_level},lamco_portal={log_level},lamco_rdp={log_level},lamco_video={log_level},\
+         ironrdp_cliprdr={log_level},ironrdp_egfx={log_level},ironrdp_dvc={log_level},ironrdp_server={log_level},\
+         ironrdp_rdpsnd={log_level},ironrdp_rdpeai={log_level},ironrdp_acceptor={log_level},\
+         ironrdp_rdpeudp={log_level},ironrdp_rdpemt={log_level},ironrdp=info,xdg_desktop_portal_generic={log_level},ashpd={log_level},\
+         qemu_display={log_level},zbus=info,zbus::proxy=error,rustls=error,warn"
+    )
+}
+
 /// Resolve log directory, enforcing sandbox containment in Flatpak.
 ///
 /// In Flatpak mode the configured log_dir is ignored — logs always go to
@@ -106,17 +137,19 @@ pub mod types;
 // Use types from types.rs
 // Re-export types needed by other modules
 use types::{
-    AdvancedVideoConfig, CaptureProtocolConfig, ClipboardConfig, DamageTrackingConfig,
-    DisplayConfig, EgfxConfig, InputConfig, LoggingConfig, MultiMonitorConfig, NotificationConfig,
-    PerformanceConfig, SecurityConfig, ServerConfig, VideoConfig, VideoPipelineConfig,
+    AdvancedVideoConfig, CapabilitiesConfig, CaptureProtocolConfig, ClipboardConfig,
+    DamageTrackingConfig, DisplayConfig, EgfxConfig, InputConfig, LoggingConfig,
+    MultiMonitorConfig, NotificationConfig, PerformanceConfig, SecurityConfig, ServerConfig,
+    VideoConfig, VideoPipelineConfig,
 };
 pub use types::{
-    AudioConfig, CursorConfig, CursorPredictorConfig, DiagnosticsConfig, GuiStateConfig,
-    HardwareEncodingConfig, MonitoringConfig,
+    AudioConfig, AudioInputConfig, CursorConfig, CursorPredictorConfig, DEFAULT_PASTED_FILE_HOURS,
+    DiagnosticsConfig, GuiStateConfig, HardwareEncodingConfig, MonitorPresentation,
+    MonitoringConfig, PastedFileStorage, SecretPortalMode, UdpTransportConfig,
 };
 
 /// Current config file version. Bumped when breaking changes require migration.
-const CURRENT_CONFIG_VERSION: u32 = 1;
+const CURRENT_CONFIG_VERSION: u32 = 2;
 
 /// Main configuration structure
 #[expect(
@@ -179,6 +212,12 @@ pub struct Config {
     /// Audio configuration (RDPSND)
     #[serde(default)]
     pub audio: AudioConfig,
+    /// Microphone redirection configuration (MS-RDPEAI/AUDIN)
+    #[serde(default)]
+    pub audio_input: AudioInputConfig,
+    /// Sideband UDP multitransport configuration (MS-RDPEMT/MS-RDPEUDP)
+    #[serde(default)]
+    pub udp_transport: UdpTransportConfig,
     /// Notification configuration (Flatpak portal notifications)
     #[serde(default)]
     pub notifications: NotificationConfig,
@@ -193,10 +232,15 @@ pub struct Config {
     /// Off by default; opt-in when investigating encoder/decoder correctness.
     #[serde(default)]
     pub diagnostics: DiagnosticsConfig,
+    /// Automated mitigations for known-risky capability combinations.
+    #[serde(default)]
+    pub capabilities: CapabilitiesConfig,
 }
 
+/// A file without `config_version` predates versioning: treat it as v1 so
+/// every migration applies.
 fn default_config_version() -> u32 {
-    CURRENT_CONFIG_VERSION
+    1
 }
 
 impl Config {
@@ -211,7 +255,19 @@ impl Config {
     /// - `LAMCO_SERVER__LISTEN_ADDR=0.0.0.0:3390` overrides `server.listen_addr`
     /// - `LAMCO_EGFX__ENABLED=false` overrides `egfx.enabled`
     /// - `LAMCO_VIDEO__TARGET_FPS=60` overrides `video.target_fps`
+    ///
+    /// Only variables with a `__` override settings; single-name ones such as `LAMCO_RDP_PORT`
+    /// are read elsewhere. The `[security]` section isn't overridden from the environment:
+    /// who may connect is decided in the file.
     pub fn load(path: &str) -> Result<Self> {
+        Self::load_with_notes(path).map(|(config, _)| config)
+    }
+
+    /// [`Config::load`], plus what the caller should log once logging is up: settings the file
+    /// names that the server doesn't have (ignored), and every environment override applied or
+    /// refused.
+    pub fn load_with_notes(path: &str) -> Result<(Self, Vec<LoadNote>)> {
+        let mut notes = Vec::new();
         let mut table = match std::fs::read_to_string(path) {
             Ok(content) => content
                 .parse::<toml::Table>()
@@ -233,7 +289,13 @@ impl Config {
                 continue;
             };
             let parts: Vec<String> = suffix.split("__").map(str::to_lowercase).collect();
-            if parts.is_empty() {
+            if parts.len() < 2 || parts.iter().any(String::is_empty) {
+                continue;
+            }
+            if parts[0] == "security" {
+                notes.push(LoadNote::Warning(format!(
+                    "{key} ignored: [security] settings come only from the config file"
+                )));
                 continue;
             }
 
@@ -253,7 +315,9 @@ impl Config {
             } else {
                 field.clone()
             };
-            debug!("Config env override: {key} -> {path_str}");
+            notes.push(LoadNote::Info(format!(
+                "{key} overrides {path_str} from the environment"
+            )));
             current.insert(field.clone(), infer_toml_value(&value));
             env_overrides.push(key.clone());
         }
@@ -271,15 +335,80 @@ impl Config {
                      Set vars: {}",
                     env_overrides.join(", ")
                 );
-                toml::Value::Table(base_table)
+                toml::Value::Table(base_table.clone())
                     .try_into()
                     .context("Failed to deserialize config (without env overrides)")?
             }
         };
 
+        if let Some(note) = config.apply_sandbox_auth_default(&base_table) {
+            notes.push(LoadNote::Info(note));
+        }
+
+        let unknown = unknown_keys(&base_table, &toml::Table::try_from(&config)?, "");
+        if !unknown.is_empty() {
+            notes.push(LoadNote::Warning(format!(
+                "{path} names settings this server doesn't have, ignored: {}",
+                unknown.join(", ")
+            )));
+        }
+
         config.migrate();
         config.validate()?;
-        Ok(config)
+        Ok((config, notes))
+    }
+
+    /// Flatpak and Snap can't use PAM, so there `auth_method = "pam"` signs in with NLA instead:
+    /// the desktop user's name, and a password kept in the sandbox's secret store
+    /// (`--set-nla-password`, or the GUI's Security tab). That holds wherever the `pam` came from,
+    /// the default, a file `--generate-config` wrote or one written by hand, since in a sandbox it
+    /// could only refuse. Until a password is stored the server refuses to start, never serving the
+    /// desktop without one. An explicit `auth_method = "none"` is left alone. Returns what to log.
+    pub fn apply_sandbox_auth_default(&mut self, file: &toml::Table) -> Option<String> {
+        self.apply_sandbox_auth_default_in(file, is_flatpak() || is_snap())
+    }
+
+    fn apply_sandbox_auth_default_in(
+        &mut self,
+        file: &toml::Table,
+        sandboxed: bool,
+    ) -> Option<String> {
+        if !sandboxed {
+            return None;
+        }
+        if self.security.auth_method != "pam" {
+            return None;
+        }
+        let from_file = file
+            .get("security")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|s| s.contains_key("auth_method"));
+        self.security.auth_method = "none".to_string();
+        self.security.security_mode = "hybrid".to_string();
+        let credentials =
+            self.security
+                .credssp_credentials
+                .get_or_insert_with(|| types::CredsspCredentials {
+                    username: sandbox_user(),
+                    password: String::new(),
+                    domain: None,
+                });
+        Some(format!(
+            "Clients sign in with NLA as '{}', {}: this sandbox has no PAM. The password is the one \
+             stored with --set-nla-password or in the GUI's Security tab",
+            credentials.username,
+            if from_file {
+                "in place of the configuration's auth_method = \"pam\""
+            } else {
+                "the sandbox's default"
+            }
+        ))
+    }
+
+    /// A commented configuration with every default, for `--generate-config`. A test holds its
+    /// values to the defaults in the code.
+    pub fn commented_default_toml() -> &'static str {
+        include_str!("../../example-config.toml")
     }
 
     /// Ensure a usable TLS certificate + key exist, self-generating a signed
@@ -333,7 +462,10 @@ impl Config {
                     return Ok(());
                 }
                 Err(e) => {
-                    warn!(
+                    // A user-session service normally can't write the system location
+                    // and falls through to a user one, so this is only worth a warning
+                    // if no location works; the caller reports that error.
+                    debug!(
                         "Could not create TLS certificate at {}: {e:#}; trying next location",
                         cert_path.display()
                     );
@@ -347,10 +479,18 @@ impl Config {
     }
 
     /// Apply any necessary migrations for older config versions.
-    fn migrate(&mut self) {
+    pub fn migrate(&mut self) {
         // v0 (implicit): enable_nla field used instead of security_mode
         if self.security.enable_nla && self.security.security_mode == "auto" {
             self.security.security_mode = "hybrid".to_string();
+        }
+
+        // v1 -> v2: damage_tracking.method was never read, and the
+        // server always ran what is now "hybrid". "diff" was the old default,
+        // which the GUI wrote into every file it saved; it now means
+        // pixel-diff only, so carry it over as the behaviour it had.
+        if self.config_version < 2 && self.damage_tracking.method == "diff" {
+            self.damage_tracking.method = "hybrid".to_string();
         }
 
         self.config_version = CURRENT_CONFIG_VERSION;
@@ -378,7 +518,13 @@ impl Config {
 
         match (cert_exists, key_exists) {
             (true, true) => Ok(true),
-            (false, false) => Ok(false), // Neither exists - can generate
+            // Neither is at the configured place. The server then takes a complete pair from its
+            // own directory (`ensure_tls_material`), as it does for a config that names /etc, which
+            // a user can't write; only when that's missing too is one to be generated.
+            (false, false) => {
+                let fallback = get_cert_config_dir();
+                Ok(fallback.join("cert.pem").exists() && fallback.join("key.pem").exists())
+            }
             (true, false) => {
                 anyhow::bail!(
                     "Certificate exists but private key is missing: {}",
@@ -405,6 +551,13 @@ impl Config {
         // `ensure_tls_material`, called from startup after logging is up — so
         // validation no longer fails here on a not-yet-generated cert.
 
+        match self.server.desktop_session.as_str() {
+            "at-start" | "on-connect" => {}
+            other => anyhow::bail!(
+                "Invalid server.desktop_session: {other} (expected at-start or on-connect)"
+            ),
+        }
+
         match self.security.auth_method.as_str() {
             "none" | "pam" => {}
             _ => anyhow::bail!(
@@ -423,10 +576,13 @@ impl Config {
 
         // PAM requires TLS-only mode. CredSSP/Hybrid uses NTLM challenge-response
         // which requires the server to already know the password — incompatible with
-        // PAM's validate-on-receipt model. Same approach as xrdp.
-        if self.security.auth_method == "pam" && self.security.security_mode != "tls" {
+        // PAM's validate-on-receipt model. Same approach as xrdp. "auto" is accepted
+        // because it never resolves to hybrid under PAM.
+        if self.security.auth_method == "pam"
+            && !matches!(self.security.security_mode.as_str(), "tls" | "auto")
+        {
             anyhow::bail!(
-                "auth_method=pam requires security_mode=tls (CredSSP/Hybrid is \
+                "auth_method=pam requires security_mode=tls or auto (CredSSP/Hybrid is \
                  incompatible with PAM authentication)"
             );
         }
@@ -441,6 +597,10 @@ impl Config {
             _ => anyhow::bail!("Invalid cursor strategy mode: {}", self.cursor.mode),
         }
 
+        if let Some(conflict) = self.cursor_mode_conflict() {
+            warn!("{conflict}");
+        }
+
         match self.egfx.zgfx_compression.as_str() {
             "never" | "auto" | "always" => {}
             _ => anyhow::bail!(
@@ -452,6 +612,25 @@ impl Config {
         match self.egfx.codec.as_str() {
             "avc420" | "avc444" | "auto" => {}
             _ => anyhow::bail!("Invalid EGFX codec: {}", self.egfx.codec),
+        }
+
+        if crate::egfx::H264ContentMode::from_config(&self.egfx.h264_content_mode).is_none() {
+            anyhow::bail!(
+                "Invalid egfx.h264_content_mode: {} (expected screen or camera)",
+                self.egfx.h264_content_mode
+            );
+        }
+
+        if crate::performance::CongestionSignal::from_config(
+            &self.egfx.encoding_adaptation.congestion_signal,
+        )
+        .is_none()
+        {
+            anyhow::bail!(
+                "Invalid egfx.encoding_adaptation.congestion_signal: {} (expected {})",
+                self.egfx.encoding_adaptation.congestion_signal,
+                crate::performance::CongestionSignal::CONFIG_VALUES.join(" or ")
+            );
         }
 
         match self.damage_tracking.method.as_str() {
@@ -469,6 +648,15 @@ impl Config {
                 self.hardware_encoding.quality_preset
             ),
         }
+
+        self.egfx
+            .multicodec
+            .validate()
+            .map_err(|e| anyhow::anyhow!(e))?;
+        self.egfx
+            .encoding_adaptation
+            .validate()
+            .map_err(|e| anyhow::anyhow!(e))?;
 
         if self.egfx.qp_min > self.egfx.qp_max {
             anyhow::bail!(
@@ -495,6 +683,25 @@ impl Config {
     /// The portal-generic library reads `XDP_GENERIC_*` env vars for protocol
     /// selection. This bridges config.toml values into that env-var interface,
     /// but only if the user hasn't already set an env override (env wins).
+    /// `video.cursor_mode` is how the cursor is captured and `cursor.mode`
+    /// how it is sent to the client; some pairs leave the client without a
+    /// usable pointer.
+    pub fn cursor_mode_conflict(&self) -> Option<String> {
+        let sent = self.cursor.mode.as_str();
+        match (self.video.cursor_mode.as_str(), sent) {
+            ("embedded", "metadata" | "predictive") => Some(format!(
+                "Cursor captured as embedded but sent as {sent}: the pointer is already drawn \
+                 into the picture and no cursor shape reaches the server, so the client shows \
+                 a default or doubled pointer. Capture as metadata, or send as hidden."
+            )),
+            ("hidden", "metadata" | "predictive") => Some(format!(
+                "Cursor captured as hidden but sent as {sent}: nothing is captured, so the \
+                 client gets no pointer. Capture as metadata."
+            )),
+            _ => None,
+        }
+    }
+
     pub fn export_protocol_env_vars(&self) {
         // SAFETY: called from main() before tokio runtime starts, single-threaded
         unsafe {
@@ -560,40 +767,34 @@ impl Config {
 
         self
     }
+}
 
-    /// Convert server configuration to Portal configuration
-    ///
-    /// Maps relevant server settings to `lamco_portal::PortalConfig` for
-    /// screen capture and input injection via XDG Desktop Portals.
-    ///
-    /// Portal RemoteDesktop always requests Keyboard + Pointer devices
-    /// so the compositor grants both input types regardless of which
-    /// injection protocol the server ends up using.
-    pub fn to_portal_config(&self) -> lamco_portal::PortalConfig {
-        // Map cursor mode from string to enum
-        let cursor_mode = match self.video.cursor_mode.to_lowercase().as_str() {
-            "embedded" => CursorMode::Embedded,
-            "hidden" => CursorMode::Hidden,
-            _ => CursorMode::Metadata, // Default for "metadata" or invalid
+/// Something [`Config::load_with_notes`] has to say once logging is up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadNote {
+    Info(String),
+    Warning(String),
+}
+
+/// Keys of `file` that `known` (the loaded configuration, serialized back) doesn't have: settings
+/// the server ignored. Arrays aren't looked into.
+fn unknown_keys(file: &toml::Table, known: &toml::Table, prefix: &str) -> Vec<String> {
+    let mut unknown = Vec::new();
+    for (key, value) in file {
+        let path = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
         };
-
-        // Always request both keyboard and pointer from the portal.
-        // The injection protocol (libei vs wlr) is decided separately.
-        let mut devices: BitFlags<DeviceType> = DeviceType::Keyboard | DeviceType::Pointer;
-        if self.input.enable_touch {
-            devices |= DeviceType::Touchscreen;
+        match (value, known.get(key)) {
+            (_, None) => unknown.push(path),
+            (toml::Value::Table(inner), Some(toml::Value::Table(known_inner))) => {
+                unknown.extend(unknown_keys(inner, known_inner, &path));
+            }
+            _ => {}
         }
-
-        // Source types - always allow both monitors and windows
-        let source_type: BitFlags<SourceType> = SourceType::Monitor | SourceType::Window;
-
-        lamco_portal::PortalConfig::builder()
-            .cursor_mode(cursor_mode)
-            .source_type(source_type)
-            .devices(devices)
-            .allow_multiple(self.multimon.enabled)
-            .build()
     }
+    unknown
 }
 
 impl Default for Config {
@@ -617,10 +818,13 @@ impl Default for Config {
             advanced_video: AdvancedVideoConfig::default(),
             cursor: CursorConfig::default(),
             audio: AudioConfig::default(),
+            audio_input: AudioInputConfig::default(),
+            udp_transport: UdpTransportConfig::default(),
             notifications: NotificationConfig::default(),
             monitoring: MonitoringConfig::default(),
             gui_state: GuiStateConfig::default(),
             diagnostics: DiagnosticsConfig::default(),
+            capabilities: CapabilitiesConfig::default(),
         }
     }
 }
@@ -644,7 +848,106 @@ fn infer_toml_value(s: &str) -> toml::Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_sandbox_without_auth_settings_signs_in_with_nla() {
+        let mut config = super::Config::default();
+        let note = config.apply_sandbox_auth_default_in(&toml::Table::new(), true);
+        assert!(note.is_some());
+        assert_eq!(config.security.auth_method, "none");
+        assert_eq!(config.security.security_mode, "hybrid");
+        let creds = config
+            .security
+            .credssp_credentials
+            .expect("a username is set");
+        assert!(!creds.username.is_empty());
+        assert!(
+            creds.password.is_empty(),
+            "the password stays in the secret store"
+        );
+    }
+
+    #[test]
+    fn pam_from_any_source_becomes_nla_in_a_sandbox() {
+        // The generated config names auth_method = "pam" and security_mode = "auto" itself.
+        let generated: toml::Table = super::Config::commented_default_toml().parse().unwrap();
+        let mut config: super::Config = toml::Value::Table(generated.clone()).try_into().unwrap();
+        let note = config
+            .apply_sandbox_auth_default_in(&generated, true)
+            .expect("a note");
+        assert!(note.contains("in place of"), "{note}");
+        assert_eq!(config.security.auth_method, "none");
+        assert_eq!(config.security.security_mode, "hybrid");
+
+        let file: toml::Table = "[security]\nauth_method = \"pam\"\nsecurity_mode = \"tls\"\n"
+            .parse()
+            .unwrap();
+        let mut config: super::Config = toml::Value::Table(file.clone()).try_into().unwrap();
+        assert!(config.apply_sandbox_auth_default_in(&file, true).is_some());
+        assert_eq!(config.security.security_mode, "hybrid");
+    }
+
+    #[test]
+    fn an_explicit_none_and_native_installs_are_left_alone() {
+        let file: toml::Table = "[security]\nauth_method = \"none\"\n".parse().unwrap();
+        let mut config: super::Config = toml::Value::Table(file.clone()).try_into().unwrap();
+        assert_eq!(config.apply_sandbox_auth_default_in(&file, true), None);
+        assert_eq!(config.security.auth_method, "none");
+
+        let mut config = super::Config::default();
+        assert_eq!(
+            config.apply_sandbox_auth_default_in(&toml::Table::new(), false),
+            None
+        );
+        assert_eq!(config.security.auth_method, "pam");
+    }
+
+    #[test]
+    fn settings_the_server_does_not_have_are_named() {
+        let file: toml::Table = r#"
+            config_version = 2
+            colour = "blue"
+            [server]
+            listen_addr = "0.0.0.0:3389"
+            max_conections = 3
+            [clipboard.extra]
+            x = 1
+        "#
+        .parse()
+        .unwrap();
+        let config: super::Config = toml::Value::Table(file.clone()).try_into().unwrap();
+        let known = toml::Table::try_from(&config).unwrap();
+        let mut unknown = super::unknown_keys(&file, &known, "");
+        unknown.sort();
+        assert_eq!(
+            unknown,
+            vec!["clipboard.extra", "colour", "server.max_conections"]
+        );
+    }
+
+    #[test]
+    fn the_example_config_names_nothing_unknown() {
+        let file: toml::Table = super::Config::commented_default_toml().parse().unwrap();
+        let config: super::Config = toml::Value::Table(file.clone()).try_into().unwrap();
+        let known = toml::Table::try_from(&config).unwrap();
+        assert_eq!(super::unknown_keys(&file, &known, ""), Vec::<String>::new());
+    }
+
     use super::*;
+
+    #[test]
+    fn log_filter_directives_parse_at_every_level() {
+        for level in ["trace", "debug", "info", "warn", "error"] {
+            let directives = log_filter_directives(level);
+            assert!(
+                !directives.contains(' '),
+                "stray whitespace in {directives:?}"
+            );
+            assert!(
+                tracing_subscriber::EnvFilter::try_new(&directives).is_ok(),
+                "invalid filter {directives:?}"
+            );
+        }
+    }
 
     #[test]
     fn test_default_config() {
@@ -652,6 +955,35 @@ mod tests {
         assert_eq!(config.server.listen_addr, "[::]:3389");
         assert!(config.server.use_portals);
         assert_eq!(config.video.target_fps, 30);
+    }
+
+    #[test]
+    fn default_config_validates_with_pam_auth() {
+        let config = Config::default_config().unwrap();
+        assert_eq!(config.security.auth_method, "pam");
+        assert_eq!(config.security.security_mode, "auto");
+        config
+            .validate()
+            .expect("the shipped defaults must validate");
+    }
+
+    #[test]
+    fn the_desktop_session_is_asked_for_at_start_or_on_connect() {
+        let mut config = Config::default_config().unwrap();
+        assert_eq!(config.server.desktop_session, "at-start");
+        config.server.desktop_session = "on-connect".to_string();
+        config
+            .validate()
+            .expect("on-connect is a desktop_session value");
+        config.server.desktop_session = "later".to_string();
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn pam_is_rejected_with_hybrid_security() {
+        let mut config = Config::default_config().unwrap();
+        config.security.security_mode = "hybrid".to_string();
+        assert!(config.validate().is_err());
     }
 
     #[test]
@@ -666,6 +998,41 @@ mod tests {
         let mut config = Config::default_config().unwrap();
         config.video.cursor_mode = "invalid_mode".to_string();
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn v1_files_carry_diff_over_as_hybrid_but_v2_keeps_it() {
+        let mut v1: Config =
+            toml::from_str("config_version = 1\n[damage_tracking]\nmethod = \"diff\"\n").unwrap();
+        v1.migrate();
+        assert_eq!(v1.damage_tracking.method, "hybrid");
+        assert_eq!(v1.config_version, CURRENT_CONFIG_VERSION);
+
+        let mut unversioned: Config =
+            toml::from_str("[damage_tracking]\nmethod = \"diff\"\n").unwrap();
+        unversioned.migrate();
+        assert_eq!(unversioned.damage_tracking.method, "hybrid");
+
+        let mut v2: Config =
+            toml::from_str("config_version = 2\n[damage_tracking]\nmethod = \"diff\"\n").unwrap();
+        v2.migrate();
+        assert_eq!(v2.damage_tracking.method, "diff");
+    }
+
+    #[test]
+    fn cursor_capture_and_send_modes_that_cannot_work_are_flagged() {
+        let mut config = Config::default_config().unwrap();
+        assert!(config.cursor_mode_conflict().is_none());
+        config.video.cursor_mode = "embedded".to_string();
+        assert!(config.cursor_mode_conflict().is_some());
+        config.cursor.mode = "hidden".to_string();
+        assert!(config.cursor_mode_conflict().is_none());
+        config.video.cursor_mode = "hidden".to_string();
+        config.cursor.mode = "metadata".to_string();
+        assert!(config.cursor_mode_conflict().is_some());
+        // Painted decides the capture itself, whatever video.cursor_mode says.
+        config.cursor.mode = "painted".to_string();
+        assert!(config.cursor_mode_conflict().is_none());
     }
 
     #[test]
@@ -757,6 +1124,92 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every key under `[section]` headers in example-config.toml, active or
+    /// commented out (`# key = value` documents an optional setting).
+    fn documented_keys(example_toml: &str) -> std::collections::HashSet<String> {
+        let mut keys = std::collections::HashSet::new();
+        let mut section = String::new();
+        for line in example_toml.lines() {
+            let line = line.trim().trim_start_matches('#').trim();
+            if let Some(header) = line.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+                if !header.contains(' ') {
+                    section = header.to_string();
+                }
+                continue;
+            }
+            let Some((key, _)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key.trim();
+            if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            keys.insert(if section.is_empty() {
+                key.to_string()
+            } else {
+                format!("{section}.{key}")
+            });
+        }
+        keys
+    }
+
+    fn missing_from_example(
+        path: &str,
+        defaults: &toml::Table,
+        documented: &std::collections::HashSet<String>,
+        missing: &mut Vec<String>,
+    ) {
+        for (key, value) in defaults {
+            let full_path = if path.is_empty() {
+                key.clone()
+            } else {
+                format!("{path}.{key}")
+            };
+            match value {
+                toml::Value::Table(sub) => {
+                    missing_from_example(&full_path, sub, documented, missing);
+                }
+                _ if documented.contains(&full_path) => {}
+                _ => missing.push(full_path),
+            }
+        }
+    }
+
+    /// Settings added to the schema must reach example-config.toml in the
+    /// same change, active or as a commented example.
+    #[test]
+    fn example_config_documents_every_setting() {
+        let example_toml = include_str!("../../example-config.toml");
+        let documented = documented_keys(example_toml);
+        let defaults: toml::Table = toml::to_string(&Config::default())
+            .expect("Config::default() must serialize")
+            .parse()
+            .expect("serialized Config::default() must be valid TOML");
+        let mut missing = Vec::new();
+        missing_from_example("", &defaults, &documented, &mut missing);
+        assert!(
+            missing.is_empty(),
+            "example-config.toml does not mention these settings: {missing:#?}"
+        );
+    }
+
+    /// A section that sets only some of its keys loads with defaults for the
+    /// rest (TOML file -> env overrides -> serde defaults).
+    #[test]
+    fn partial_sections_fall_back_to_defaults() {
+        let config: Config = toml::from_str(
+            "[egfx]\nh264_bitrate = 8000\n\n[server]\nmax_connections = 2\n\n[audio]\nenabled = false\n",
+        )
+        .expect("partial sections must deserialize");
+        let defaults = Config::default();
+        assert_eq!(config.egfx.h264_bitrate, 8000);
+        assert_eq!(config.egfx.codec, defaults.egfx.codec);
+        assert_eq!(config.server.max_connections, 2);
+        assert_eq!(config.server.listen_addr, defaults.server.listen_addr);
+        assert!(!config.audio.enabled);
+        assert_eq!(config.audio.sample_rate, defaults.audio.sample_rate);
     }
 
     #[test]

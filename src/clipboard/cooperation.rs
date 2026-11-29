@@ -276,56 +276,63 @@ impl KlipperCooperationCoordinator {
         let heartbeat_interval = tokio::time::Duration::from_secs(30);
         let mut next_heartbeat = tokio::time::Instant::now() + heartbeat_interval;
 
+        // A signal inside the rate-limit window is deferred, not dropped: the
+        // last copy of a burst is the one the client needs to see, and it is
+        // exactly the one a leading-edge limiter throws away.
+        let mut trailing_sync: Option<tokio::time::Instant> = None;
+
         loop {
-            tokio::select! {
+            let sync_now = tokio::select! {
                 signal_opt = signal_stream.next() => {
-                    match signal_opt {
-                        Some(_signal) => {
-                            let is_active = *active.read().await;
-                            if !is_active {
-                                info!("Cooperation disabled, stopping signal monitoring");
-                                break;
-                            }
+                    if signal_opt.is_none() {
+                        warn!("📭 Signal stream ended (None received)");
+                        break;
+                    }
+                    if !*active.read().await {
+                        info!("Cooperation disabled, stopping signal monitoring");
+                        break;
+                    }
+                    stats.write().await.klipper_updates += 1;
+                    info!("📨 Klipper clipboardHistoryUpdated signal received!");
 
-                            {
-                                let mut stats_guard = stats.write().await;
-                                stats_guard.klipper_updates += 1;
-                            }
-
-                            info!("📨 Klipper clipboardHistoryUpdated signal received!");
-
-            let should_sync = {
-                let last_sync = last_sync_time.read().await;
-                match *last_sync {
-                    Some(t) => {
-                        let elapsed = SystemTime::now()
+                    let elapsed_ms = last_sync_time.read().await.map(|t| {
+                        SystemTime::now()
                             .duration_since(t)
                             .unwrap_or(Duration::from_secs(999))
-                            .as_millis() as u64;
-
-                        if elapsed < min_interval_ms {
+                            .as_millis() as u64
+                    });
+                    match elapsed_ms {
+                        Some(elapsed) if elapsed < min_interval_ms => {
+                            let wait = Duration::from_millis(min_interval_ms - elapsed);
                             debug!(
-                                "⏸  Sync skipped: {}ms < {}ms rate limit",
-                                elapsed, min_interval_ms
+                                "⏸  Sync deferred: {}ms < {}ms rate limit, retrying in {:?}",
+                                elapsed, min_interval_ms, wait
                             );
-                            let mut stats_guard = stats.write().await;
-                            stats_guard.skipped_rate_limit += 1;
+                            stats.write().await.skipped_rate_limit += 1;
+                            trailing_sync.get_or_insert(tokio::time::Instant::now() + wait);
                             false
-                        } else {
-                            debug!("✓ Rate limit OK: {}ms since last sync", elapsed);
-                            true
                         }
+                        _ => true,
                     }
-                    None => {
-                        debug!("✓ First sync, no rate limit");
-                        true
-                    }
+                }
+
+                () = tokio::time::sleep_until(trailing_sync.unwrap_or(next_heartbeat)), if trailing_sync.is_some() => {
+                    debug!("Running deferred Klipper sync");
+                    true
+                }
+
+                () = tokio::time::sleep_until(next_heartbeat) => {
+                    heartbeat_count += 1;
+                    info!("💓 Heartbeat #{}: Signal monitor task is alive and waiting for signals", heartbeat_count);
+                    next_heartbeat = tokio::time::Instant::now() + heartbeat_interval;
+                    false
                 }
             };
 
-            if !should_sync {
+            if !sync_now {
                 continue;
             }
+            trailing_sync = None;
 
             info!("┌─ Klipper Cooperation Sync ─────────────────────────");
             info!("│ Klipper updated clipboard - reading content...");
@@ -338,32 +345,33 @@ impl KlipperCooperationCoordinator {
                         .as_millis() as u64;
 
                     info!("│ ✅ Read {} bytes from Klipper", content.len());
-                    debug!("│ Content preview: {:?}", content.chars().take(50).collect::<String>());
+                    debug!(
+                        "│ Content preview: {:?}",
+                        content.chars().take(50).collect::<String>()
+                    );
 
                     if event_tx
                         .send(CooperationEvent::KlipperContentUpdated {
                             content,
                             timestamp_ms,
                         })
-                        .is_ok()
+                        .is_err()
                     {
-                        *last_sync_time.write().await = Some(SystemTime::now());
-
-                        let mut stats_guard = stats.write().await;
-                        stats_guard.successful_syncs += 1;
-                        stats_guard.last_sync_ms = timestamp_ms;
-
-                        info!("│ ✅ Cooperation sync event sent to manager");
-                    } else {
                         warn!("│ ⚠️  Manager channel closed, stopping cooperation");
                         break;
                     }
+                    *last_sync_time.write().await = Some(SystemTime::now());
+
+                    let mut stats_guard = stats.write().await;
+                    stats_guard.successful_syncs += 1;
+                    stats_guard.last_sync_ms = timestamp_ms;
+
+                    info!("│ ✅ Cooperation sync event sent to manager");
                 }
                 Err(e) => {
                     error!("│ ❌ Failed to read from Klipper: {}", e);
 
-                    let mut stats_guard = stats.write().await;
-                    stats_guard.sync_errors += 1;
+                    stats.write().await.sync_errors += 1;
 
                     let _ = event_tx.send(CooperationEvent::CooperationFailed {
                         reason: format!("get_clipboard_contents failed: {e}"),
@@ -372,21 +380,7 @@ impl KlipperCooperationCoordinator {
                 }
             }
 
-                            info!("└─────────────────────────────────────────────────────");
-                        }
-                        None => {
-                            warn!("📭 Signal stream ended (None received)");
-                            break;
-                        }
-                    }
-                }
-
-                () = tokio::time::sleep_until(next_heartbeat) => {
-                    heartbeat_count += 1;
-                    info!("💓 Heartbeat #{}: Signal monitor task is alive and waiting for signals", heartbeat_count);
-                    next_heartbeat = tokio::time::Instant::now() + heartbeat_interval;
-                }
-            }
+            info!("└─────────────────────────────────────────────────────");
         }
 
         info!("Signal monitoring loop ended");

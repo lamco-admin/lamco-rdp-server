@@ -1,4 +1,7 @@
 //! Mutter Sensor — Mutter Direct API health with version tracking
+//!
+//! Not registered yet: docs/analysis/MULTI-PROTOCOL-HEALTH-MONITORING-RESEARCH-2026-03-23.md
+//! (Priority 1, wire the sensor framework) registers it for Mutter direct sessions.
 
 use std::collections::HashMap;
 
@@ -113,10 +116,6 @@ impl HealthSensor for MutterSensor {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::float_cmp,
-    reason = "tests assert exact float values converted from integer sensor counters"
-)]
 mod tests {
     use super::*;
 

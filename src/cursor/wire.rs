@@ -38,7 +38,7 @@ const RGBA_POINTER_MAX_DIMENSION: u32 = 96;
 const WIRE_BYTES_PER_PIXEL: usize = 4;
 
 /// A converted cursor shape, ready to hand to `ironrdp_server::RGBAPointer`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WirePointer {
     pub width: u16,
     pub height: u16,
@@ -142,8 +142,10 @@ pub fn convert_cursor_bitmap(
         let dst_pixels = &mut data[dst_off..dst_off + src_row_bytes];
         if swap_red_blue {
             for (src_px, dst_px) in src_pixels
-                .chunks_exact(4)
-                .zip(dst_pixels.chunks_exact_mut(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_pixels.as_chunks_mut::<4>().0)
             {
                 dst_px[0] = src_px[2]; // B <- R
                 dst_px[1] = src_px[1]; // G <- G
@@ -182,6 +184,51 @@ pub enum WireDisplayUpdate {
     /// shapes above `RGBA_POINTER_MAX_DIMENSION`, up to the protocol's
     /// absolute 384x384 maximum.
     Large(ironrdp_server::LargePointer),
+}
+
+/// A plain arrow for screens that have no compositor pointer of their own
+/// (the login screen): black with a white outline, hotspot at the tip.
+pub(super) fn login_arrow() -> WirePointer {
+    const ARROW: [&str; 19] = [
+        "X           ",
+        "XX          ",
+        "X.X         ",
+        "X..X        ",
+        "X...X       ",
+        "X....X      ",
+        "X.....X     ",
+        "X......X    ",
+        "X.......X   ",
+        "X........X  ",
+        "X.........X ",
+        "X......XXXXX",
+        "X...X..X    ",
+        "X..XX..X    ",
+        "X.X  X..X   ",
+        "XX   X..X   ",
+        "X     X..X  ",
+        "      X..X  ",
+        "       XX   ",
+    ];
+    let width = ARROW[0].len();
+    let mut data = Vec::with_capacity(width * ARROW.len() * WIRE_BYTES_PER_PIXEL);
+    for row in ARROW {
+        for cell in row.bytes() {
+            // BGRA: black outline, white fill, transparent elsewhere.
+            data.extend_from_slice(match cell {
+                b'X' => &[0x00, 0x00, 0x00, 0xff],
+                b'.' => &[0xff, 0xff, 0xff, 0xff],
+                _ => &[0x00, 0x00, 0x00, 0x00],
+            });
+        }
+    }
+    WirePointer {
+        width: width as u16,
+        height: ARROW.len() as u16,
+        hot_x: 0,
+        hot_y: 0,
+        data,
+    }
 }
 
 impl WirePointer {

@@ -60,9 +60,13 @@ impl DisplayProbe {
         let compositor = Self::detect_compositor();
         let portal = Self::probe_portal().await;
         let quirks = Self::detect_quirks(&compositor);
+        // The compositor's own capture protocols, where this process can see them: the native
+        // install on wlroots, niri and COSMIC captures through these, and so does a Flatpak or Snap
+        // whose compositor doesn't hide them from the sandbox.
+        let direct_capture = Self::direct_capture_visible();
 
         let (service_level, degradation_reason, unavailable_reason) =
-            Self::determine_service_level(&portal, &quirks);
+            Self::determine_service_level(&portal, &quirks, direct_capture);
 
         debug!(
             "Display probe: compositor={}, portal_v{}, service_level={:?}",
@@ -111,51 +115,79 @@ impl DisplayProbe {
     }
 
     async fn probe_portal() -> PortalInfo {
-        if let Some(info) = Self::query_portal_version_dbus().await {
-            debug!("Portal version detected via D-Bus: v{}", info.version);
-            return info;
-        }
+        let connection = match zbus::Connection::session().await {
+            Ok(connection) => connection,
+            Err(e) => {
+                debug!("Session bus unreachable ({e}); judging the portal from the environment");
+                return Self::probe_portal_from_environment();
+            }
+        };
 
-        Self::probe_portal_from_environment()
+        // A portal without RemoteDesktop (xdg-desktop-portal-wlr and -hyprland have none) still
+        // has ScreenCast, so each is asked for on its own. The bus answering at all is what
+        // separates "no such interface" from "can't tell".
+        let remote_desktop =
+            Self::interface_version(&connection, "org.freedesktop.portal.RemoteDesktop").await;
+        let screencast =
+            Self::interface_version(&connection, "org.freedesktop.portal.ScreenCast").await;
+        debug!(
+            "Portal interfaces from D-Bus: RemoteDesktop {remote_desktop:?}, ScreenCast {screencast:?}"
+        );
+
+        match (remote_desktop, screencast) {
+            (Some(version), screencast) => PortalInfo {
+                version,
+                supports_screencast: screencast.is_some(),
+                supports_remote_desktop: true,
+                // Version 2+ supports clipboard, 4+ restore tokens.
+                supports_clipboard: version >= 2,
+                supports_restore_tokens: version >= 4,
+            },
+            (None, Some(version)) => PortalInfo {
+                version,
+                supports_screencast: true,
+                supports_remote_desktop: false,
+                supports_clipboard: false,
+                supports_restore_tokens: version >= 4,
+            },
+            (None, None) => PortalInfo {
+                version: 0,
+                supports_screencast: false,
+                supports_remote_desktop: false,
+                supports_clipboard: false,
+                supports_restore_tokens: false,
+            },
+        }
     }
 
-    async fn query_portal_version_dbus() -> Option<PortalInfo> {
-        use zbus::Connection;
-
-        let connection = Connection::session().await.ok()?;
-
+    /// The `version` property of a portal interface, or None when the portal doesn't offer it.
+    async fn interface_version(connection: &zbus::Connection, interface: &str) -> Option<u32> {
         let message = connection
             .call_method(
                 Some("org.freedesktop.portal.Desktop"),
                 "/org/freedesktop/portal/desktop",
                 Some("org.freedesktop.DBus.Properties"),
                 "Get",
-                &("org.freedesktop.portal.RemoteDesktop", "version"),
+                &(interface, "version"),
             )
             .await
             .ok()?;
-
-        let version: u32 = message
+        message
             .body()
-            .deserialize::<zbus::zvariant::OwnedValue>()
+            .deserialize::<zbus::OwnedVariant>()
             .ok()?
             .try_into()
-            .ok()?;
+            .ok()
+    }
 
-        debug!("RemoteDesktop Portal version from D-Bus: {}", version);
-
-        // Version 2+ supports clipboard (added in Portal v2)
-        // Version 4+ supports restore tokens
-        let supports_clipboard = version >= 2;
-        let supports_restore_tokens = version >= 4;
-
-        Some(PortalInfo {
-            version,
-            supports_screencast: true,
-            supports_remote_desktop: true,
-            supports_clipboard,
-            supports_restore_tokens,
-        })
+    /// Whether ext-image-copy-capture or wlr-screencopy is among the globals this process sees.
+    fn direct_capture_visible() -> bool {
+        crate::compositor::visible_wayland_globals()
+            .iter()
+            .any(|g| {
+                g.interface == "ext_image_copy_capture_manager_v1"
+                    || g.interface == "zwlr_screencopy_manager_v1"
+            })
     }
 
     fn probe_portal_from_environment() -> PortalInfo {
@@ -163,17 +195,24 @@ impl DisplayProbe {
             .unwrap_or_default()
             .to_lowercase();
 
-        // Modern Flatpak runtimes have Portal v2+
+        // Reached only when the session bus can't be reached. A Flatpak reaches every portal over
+        // that bus, so it then has none: guessing a modern portal here reported one on hosts whose
+        // xdg-dbus-proxy turned the sandbox away (Ubuntu 24.04 with 1.4.6's first zbus 6 build).
         let is_flatpak =
             std::env::var("FLATPAK_ID").is_ok() || std::path::Path::new("/.flatpak-info").exists();
+        if is_flatpak {
+            debug!("Flatpak without a session bus: no portal is reachable");
+            return PortalInfo {
+                version: 0,
+                supports_screencast: false,
+                supports_remote_desktop: false,
+                supports_clipboard: false,
+                supports_restore_tokens: false,
+            };
+        }
 
         // GNOME 44+ and KDE 5.27+ have portal v4 with clipboard support
-        let (version, supports_clipboard, supports_restore_tokens) = if is_flatpak {
-            // Flatpak with org.freedesktop.Platform 24.08+ has Portal v2+ clipboard support
-            // Assume modern Flatpak = modern portal (v4)
-            debug!("Flatpak detected, assuming Portal v4 with clipboard support");
-            (4, true, true)
-        } else if desktop.contains("gnome") {
+        let (version, supports_clipboard, supports_restore_tokens) = if desktop.contains("gnome") {
             // Modern GNOME likely has v4+
             (4, true, true)
         } else if desktop.contains("kde") || desktop.contains("plasma") {
@@ -252,20 +291,31 @@ impl DisplayProbe {
     fn determine_service_level(
         portal: &PortalInfo,
         quirks: &[String],
+        direct_capture: bool,
     ) -> (ServiceLevel, Option<String>, Option<String>) {
+        // The compositor's own capture protocol serves the screen without any portal
+        // (portal-generic on wlroots, niri and COSMIC).
+        if direct_capture && !portal.supports_remote_desktop {
+            return (ServiceLevel::Full, None, None);
+        }
+
         if !portal.supports_screencast {
             return (
                 ServiceLevel::Unavailable,
                 None,
-                Some("ScreenCast portal not available".into()),
+                Some(
+                    "Neither the ScreenCast portal nor a capture protocol \
+                     (ext-image-copy-capture, wlr-screencopy) is available"
+                        .into(),
+                ),
             );
         }
 
         if !portal.supports_remote_desktop {
             return (
-                ServiceLevel::Unavailable,
+                ServiceLevel::Degraded,
+                Some("RemoteDesktop portal not available: the screen is shared view-only".into()),
                 None,
-                Some("RemoteDesktop portal not available".into()),
             );
         }
 

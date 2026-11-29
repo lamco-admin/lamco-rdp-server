@@ -11,8 +11,9 @@
 #
 # Or specify with --config flag
 
-# Configuration format version (for future migration support)
-# config_version = 1
+# Configuration format version. Files without it are treated as version 1
+# and migrated on load.
+# config_version = 2
 
 # =============================================================================
 # Server Settings
@@ -23,20 +24,66 @@
 # and IPv4 clients (IPv4 arrives as an IPv4-mapped address). Use "0.0.0.0:3389"
 # to force IPv4-only.
 listen_addr = "[::]:3389"
-# Maximum concurrent connections (0 = unlimited)
+# NOT USED. The server serves one session at a time, whatever this says; it is
+# logged at startup and nothing else reads it. What a second connection does is
+# decided by the authentication method. With auth_method = "none" the newcomer
+# takes the desktop over, and the live client is told why it was disconnected.
+# With NLA the newcomer takes over once it has authenticated; one that fails
+# leaves the live session alone. With PAM the newcomer is refused at once and the
+# live session is left alone. See GUI: Server tab, Maximum Connections.
 max_connections = 10
 # Session timeout in seconds (0 = no timeout)
+# Not used by this version of the server; a value set here is kept.
 session_timeout = 0
 # Use XDG Desktop Portals for screen capture (recommended)
+# Not used by this version of the server, which chooses portals or a direct
+# protocol for each desktop itself; a value set here is kept.
 use_portals = true
 # View-only mode: video streaming only, no input injection or clipboard
 # Useful for monitoring, presentations, or compositors without RemoteDesktop portal
 # view_only = false
 
+# When the server asks the desktop for its session, which is when a permission dialog can appear:
+#   "at-start"   - as soon as the server starts (default)
+#   "on-connect" - when the first client has signed in; nothing is asked for or shared before
+#                  anyone connects, and the session stays after that. Needs a sign-in (PAM or NLA)
+#                  unless the server listens on localhost.
+# Either way the server listens from the start, and a client sees a notice until the desktop is there.
+# desktop_session = "at-start"
+
+# With desktop_session = "on-connect": let the desktop session go once no client has been connected
+# for a minute, so the desktop shows no sharing indicator while nobody's connected, and ask again when
+# the next one has signed in (silently, once the permission is remembered). Off by default: the
+# session stays between connections, so a client that reconnects finds the desktop at once.
+# release_when_idle = false
+
+# When a client signs in while the desktop is locked, unlock it. GNOME stops sharing the screen while
+# it's locked, so otherwise a lock, including the idle lock once nobody's connected, ends remote access
+# until someone unlocks it at the computer. Only with a sign-in (PAM or an NLA password), and only at a
+# sign-in: a client already connected when the screen locks is asked to reconnect and sign in.
+# After "Switch user" a sign-in also switches back to this desktop from the login screen (never
+# from another person's session, which keeps the screen until they switch back).
+# While a client is connected the desktop doesn't idle or lock for idleness.
+# unlock_on_sign_in = true
+
+# COSMIC only: use the route that never asks for permission (screen capture, virtual keyboard and a
+# pointer through /dev/uinput) instead of COSMIC's RemoteDesktop portal and its dialog. Needs access
+# to /dev/uinput; with several monitors COSMIC puts the pointer on the focused one.
+# prefer_no_dialog = false
+
 # =============================================================================
 # Security Configuration
 # =============================================================================
 [security]
+# Security mode:
+#   "hybrid": NLA/CredSSP (Network Level Authentication)
+#   "tls": TLS only; credentials arrive in the Client Info PDU (PAM uses this)
+#   "auto": hybrid when credssp_credentials are configured and auth_method is
+#     not "pam", tls otherwise (default)
+#   "rdp" (alias "none"): Standard RDP Security — no TLS, no encryption.
+#     Required by Hyper-V Enhanced Session Mode (VMConnect speaks plaintext
+#     RDP). Only safe over hypervisor-isolated transports (vsock) or loopback.
+security_mode = "auto"
 # TLS certificate path (PEM format)
 # Native (root): /etc/lamco-rdp-server/cert.pem
 # Native (user): ~/.config/lamco-rdp-server/cert.pem
@@ -46,19 +93,34 @@ cert_path = "/etc/lamco-rdp-server/cert.pem"
 # Same directory as certificate
 key_path = "/etc/lamco-rdp-server/key.pem"
 
+# Flatpak only: the Secret portal hands out a per-app secret, held by the desktop's
+# keyring (GNOME Keyring, KDE Wallet), that restore tokens are encrypted with.
+#   "auto": ask and wait up to 5 s at startup; if the keyring is locked, start with
+#     the machine key and switch when it is unlocked (default)
+#   "always": ask and wait at startup until the keyring answers
+#   "never": don't ask (no unlock dialog); tokens use the machine key
+secret_portal = "auto"
+
 # Enable Network Level Authentication (requires auth_method = "pam")
 # NLA authenticates before establishing the RDP session
 enable_nla = false
 
 # Authentication method:
-#   "none" - No authentication required (default)
+#   "pam"  - PAM authentication against system accounts (default)
+#            Only the desktop owner's account can sign in. A client that
+#            sends its password (e.g. xfreerdp /u /p) is signed in directly;
+#            one that sends none (mstsc without a saved password) gets a
+#            server-drawn login screen and sees nothing of the desktop until
+#            PAM accepts it. The login screen also handles extra PAM prompts
+#            such as one-time codes. Nothing is stored.
+#            Native installs only. The Flatpak and the Snap can't use PAM,
+#            so there "pam" means NLA: the desktop user's name and a
+#            password set in the GUI or with --set-nla-password. A native
+#            install with no PAM service file refuses to start.
+#   "none" - No authentication required
 #            Anyone who can reach the server can view your desktop.
-#            Appropriate for: personal use, trusted networks, Flatpak.
-#   "pam"  - PAM authentication against system accounts
-#            Requires valid system username/password to connect.
-#            Only available in native installs (not Flatpak).
-#            If configured but unavailable, falls back to "none" with warning.
-auth_method = "none"
+#            Appropriate for: personal use, trusted networks.
+auth_method = "pam"
 
 # Require TLS 1.3 (more secure but may have compatibility issues)
 require_tls_13 = false
@@ -70,9 +132,13 @@ require_tls_13 = false
 #
 # Leave this section out for tls-only operation.
 #
+# Only the username goes here. Store the password in the secret store
+# (Secret Service, TPM, or machine-bound encrypted file) with:
+#   lamco-rdp-server --set-nla-password
+# A password line here is still read, with a warning, but sits in plain text.
+#
 # [security.credssp_credentials]
 # username = "your-user"
-# password = "your-password"
 # domain = ""  # optional
 
 # =============================================================================
@@ -84,7 +150,10 @@ require_tls_13 = false
 [video]
 # Target frames per second
 target_fps = 30
-# Cursor mode: "metadata" (separate), "embedded" (in frame), "hidden"
+# How the capture carries the pointer: "metadata" (separate from the picture),
+# "embedded" (drawn into it) or "hidden". [cursor] mode = "painted" or
+# "hidden" decides this itself. Where the compositor doesn't offer the mode
+# asked for, the server takes metadata, then embedded, then hidden.
 cursor_mode = "metadata"
 
 # =============================================================================
@@ -96,10 +165,12 @@ enabled = true
 # Preferred codec: "opus", "pcm", "adpcm", "auto"
 # - opus: High quality, low bandwidth (recommended)
 # - pcm: Uncompressed, highest quality
-# - adpcm: Legacy compatibility
+# - adpcm: IMA ADPCM, about a quarter of PCM's bandwidth, for Windows clients
+#   without Opus; FreeRDP can't play it, so its clients get no sound with this
 # - auto: Client chooses best supported codec
 codec = "auto"
-# Sample rate in Hz: 8000, 16000, 22050, 44100, 48000
+# Sample rate in Hz: 8000, 16000, 22050, 24000, 44100, 48000. The server offers this
+# rate to the client beside 44100, so another rate works, but these are the usual ones.
 sample_rate = 48000
 # Channels: 1 (mono), 2 (stereo)
 channels = 2
@@ -107,6 +178,22 @@ channels = 2
 frame_ms = 20
 # OPUS bitrate in bps (32000-256000 typical)
 opus_bitrate = 64000
+
+# =============================================================================
+# Audio Input (Microphone Redirection, MS-RDPEAI)
+# =============================================================================
+[audio_input]
+# Enable microphone redirection from the RDP client to this session.
+# The client still chooses whether to send its microphone. While it records,
+# its microphone is the desktop's default microphone; your own default comes
+# back when it stops, and a microphone you chose explicitly stays the default.
+enabled = true
+# Sample rate in Hz
+sample_rate = 48000
+# Channels: 1 (mono), 2 (stereo)
+channels = 1
+# Frame duration in ms
+frame_ms = 20
 
 # =============================================================================
 # Capture Protocol Configuration (portal-generic strategy)
@@ -165,7 +252,8 @@ handshake_timeout_ms = 5000
 # Input injection protocol: "auto" (compositor-preferred), "libei" (Wayland
 # native), or "wlr" (wlr-virtual-pointer/keyboard, wlroots compositors only)
 input_protocol = "auto"
-# Keyboard layout: "auto" (detect from client) or specific layout
+# Keyboard layout: "auto" (detect from client) or an XKB layout name, such as "us",
+# "gb", "de", "fr", "es", "it", "pt", "nl", "pl", "ru", "jp", "kr" or "cn"
 keyboard_layout = "auto"
 # Enable touch input support
 enable_touch = false
@@ -180,7 +268,11 @@ enabled = true
 max_size = 10485760
 # Rate limit between clipboard operations in ms
 rate_limit_ms = 200
-# Allowed MIME types (empty = all types allowed)
+# Kinds of content that cross the connection, in both directions, named by
+# MIME type (empty = everything). Each entry admits its kind: text/plain for
+# plain text, text/html, text/rtf, any image/ type for images (they go as a
+# group, since the server converts between image formats) and text/uri-list
+# for files. A kind with no entry doesn't cross.
 # Example: ["text/plain", "text/html", "image/png"]
 allowed_types = []
 # Clipboard protocol preference: "auto", "ext", "wlr"
@@ -199,6 +291,15 @@ allow_fallback = true
 # file_transfer_mode = "auto"
 # Download directory for staging file transfer
 # file_transfer_download_dir = "~/Downloads"
+# Where files pasted from the client are kept, in every package:
+#   "session": in memory, in your runtime directory (/run/user/<uid>), readable only
+#     by you and emptied at logout; nothing pasted reaches the disk (default)
+#   "disk": in your cache folder, so pasted files outlive a logout
+pasted_files = "session"
+# Hours a pasted file is kept (default 24). 0 keeps it until logout with "session",
+# and with no time limit with "disk". Nothing is deleted when the client
+# disconnects, when a new paste replaces the clipboard or when the server restarts.
+pasted_file_hours = 24
 # Strategy override (for development/testing): "portal", "mutter", "data_control", "wl_clipboard"
 # strategy_override = ""
 
@@ -219,6 +320,8 @@ kde_syncselection_hint = false
 # =============================================================================
 # Multi-Monitor Configuration
 # =============================================================================
+# Not used by this version of the server (display.monitors decides what a
+# client gets); values set here are kept.
 [multimon]
 # Enable multi-monitor support
 enabled = true
@@ -232,11 +335,24 @@ max_monitors = 4
 # Encoder threads (0 = auto-detect)
 encoder_threads = 0
 # Network threads (0 = auto-detect)
+# Not used by this version of the server; a value set here is kept.
 network_threads = 0
 # Frame buffer pool size
+# Not used by this version of the server; a value set here is kept.
 buffer_pool_size = 16
-# Enable zero-copy frame passing
+# Let capture take DMA-BUF buffers from the compositor where the GPU supports it.
+# false forces memory buffers (MemFd), for a GPU or driver whose DMA-BUF gives no or broken frames.
 zero_copy = true
+# Cap adaptive FPS to adaptive_fps.min_fps while live session health shows
+# the platform is struggling (a sustained direct-scanout freeze or a
+# frame-ack stall). Has no effect while healthy. A software-rendered
+# compositor on its own does not cap the rate.
+health_aware_backoff = true
+# While a compositor that keeps sending frames shows a still desktop, take one
+# captured frame per this many milliseconds instead of every frame, so the
+# frames nothing changed in are never copied or compared. Capture returns to
+# full rate at the first change and at any client input. 0 takes every frame.
+idle_capture_interval_ms = 100
 
 # Adaptive FPS - dynamically adjust framerate based on activity
 [performance.adaptive_fps]
@@ -252,6 +368,8 @@ low_activity_threshold = 0.01
 [performance.latency]
 # Mode: "interactive" (gaming), "balanced", "quality"
 mode = "balanced"
+# The five values below are not used by this version of the server, which
+# uses fixed values per mode; values set here are kept.
 interactive_max_delay_ms = 16
 balanced_max_delay_ms = 33
 quality_max_delay_ms = 100
@@ -269,6 +387,7 @@ level = "info"
 # Native (user): ~/.local/share/lamco-rdp-server/logs
 # Flatpak: ~/.var/app/io.lamco.rdp-server/data/logs
 # log_dir = "/var/log/lamco-rdp-server"
+# Not used by this version of the server; a value set here is kept.
 # Enable metrics collection
 metrics = true
 
@@ -279,6 +398,7 @@ metrics = true
 # Enable EGFX channel for improved graphics
 enabled = true
 # H.264 profile level: "auto", "4.1", "4.2", "5.0", "5.1"
+# Not used by this version of the server; a value set here is kept.
 h264_level = "auto"
 # H.264 bitrate in kbps
 h264_bitrate = 5000
@@ -292,18 +412,28 @@ frame_ack_timeout = 5000
 periodic_idr_interval = 5
 # Codec selection: "avc420", "avc444", "auto"
 codec = "auto"
+# OpenH264 content tuning (software encoder only):
+#   "camera" - keeps AVC444's switches between the main and aux pictures as
+#              P-frames, so far fewer keyframes (default).
+#   "screen" - tuned for text and UI, but codes every such switch as a keyframe.
+h264_content_mode = "camera"
 # Quality parameters (lower = better quality, larger files)
 qp_min = 10
 qp_max = 40
+# Not used by this version of the server; a value set here is kept.
 qp_default = 23
 # AVC444 for full chroma (better color accuracy)
 avc444_enabled = true
+# Not used by this version of the server. One encoder serves both AVC444
+# streams. A value set here is kept.
 avc444_aux_bitrate_ratio = 0.5
 color_matrix = "auto"
 color_range = "auto"
 # Aux omission optimization
 avc444_enable_aux_omission = true
 avc444_max_aux_interval = 30
+# Fraction of the frame (16x16 blocks) whose colour detail must change before
+# the aux picture is sent early; smaller changes wait for avc444_max_aux_interval.
 avc444_aux_change_threshold = 0.05
 # Must be false: forcing an IDR on aux-stream return only makes sense with a
 # second encoder instance to force. A single encoder can't honor this.
@@ -314,8 +444,8 @@ avc444_force_aux_idr_on_return = false
 # client decode queue depth. This prevents overwhelming slow clients while
 # maximizing quality for fast clients.
 [egfx.encoding_adaptation]
-# Enable adaptive QP (disabled by default — opt-in after validation)
-enabled = false
+# Adapt QP and bitrate to client feedback, round-trip time and bandwidth
+enabled = true
 # Base QP value (used when queue is normal, replaces hardcoded default)
 base_qp = 22
 # Minimum QP (highest quality)
@@ -329,6 +459,53 @@ evaluation_interval_ms = 500
 moderate_queue_threshold = 3
 # Queue depth threshold for severe backpressure (QP +10)
 severe_queue_threshold = 6
+# Starting bitrate before the first network measurement arrives (kbps)
+base_bitrate_kbps = 5000
+# Bitrate floor — the AIMD controller never adapts below this (kbps)
+min_bitrate_kbps = 1000
+# Bitrate ceiling — the AIMD controller never adapts above this (kbps)
+max_bitrate_kbps = 10000
+# Measurement windows kept for the bandwidth ceiling (higher = more stable,
+# slower to detect a real drop)
+bandwidth_window_samples = 8
+# What counts as congestion and cuts the bitrate:
+#   "rtt"              - round trip stays above the floor and 1.5x the learned
+#                        baseline for congestion_persistence evaluations in a row
+#   "client-bandwidth" - never cut on round trip; only the client's bandwidth
+#                        estimate caps the bitrate
+congestion_signal = "rtt"
+# Evaluations in a row (each evaluation_interval_ms) the round trip must stay
+# high before it counts as congestion
+congestion_persistence = 3
+# Round trips below this (ms) never count as congestion
+congestion_rtt_floor_ms = 20
+# Bandwidth measurement windows needed before the client's bandwidth estimate
+# is used at all. With congestion_signal = "rtt" the estimate only caps the
+# bitrate while the link is congested, since it measures what was sent
+bandwidth_min_samples = 4
+
+# Mixed-codec frames: text and flat UI go lossless (ClearCodec) while
+# motion and photos go H.264, in the same frame. Needs a client at EGFX 10.4
+# or later (mstsc, Windows App, xfreerdp3 with /gfx:AVC444); others keep
+# receiving H.264 only. When on, the H.264 part is AVC420 even if AVC444 is
+# available. Default off while it is being validated.
+[egfx.multicodec]
+enabled = false
+# A tile that keeps changing this long moves to H.264 ...
+h264_enter_ms = 500
+# ... and returns to lossless after this long without changes.
+h264_leave_ms = 1000
+# If at least this share of the screen changes at once (window switch,
+# scrolling), the change goes out as H.264.
+large_change_percent = 25
+# A changed 64x64 tile whose lossless encoding is larger than this goes to
+# H.264 instead (photos, gradients).
+lossless_tile_max_bytes = 6144
+# Bandwidth for replacing settled H.264 tiles with lossless ones, text first.
+refresh_kbps = 2000
+# A tile must be unchanged this long (and at least two round trips) before
+# it is refreshed.
+settle_ms = 200
 
 # =============================================================================
 # Damage Tracking Configuration
@@ -336,9 +513,17 @@ severe_queue_threshold = 6
 [damage_tracking]
 # Enable damage tracking (highly recommended)
 enabled = true
-# Method: "pipewire", "diff", "hybrid"
-method = "diff"
-# Tile size for damage detection
+# Where damage regions come from:
+#   "hybrid":   the compositor's damage hints, cross-checked every ~2 s
+#               against a pixel diff; hints that keep disagreeing are dropped
+#               for the rest of the connection
+#   "pipewire": always trust the compositor's hints (no cross-check)
+#   "diff":     ignore compositor hints and pixel-diff every frame
+# Frames that arrive without hints are pixel-diffed in every mode.
+method = "hybrid"
+# Tile size for pixel-diff damage detection. 16 matches FreeRDP and catches
+# single-character edits; 32 or 64 cut the diff cost on large screens at the
+# price of coarser regions.
 tile_size = 16
 # Difference threshold to trigger update
 diff_threshold = 0.01
@@ -360,21 +545,27 @@ compositor_hint_distrust_consecutive_samples = 3
 # Hardware Encoding Configuration
 # =============================================================================
 [hardware_encoding]
-# Enable hardware encoding (VA-API, NVENC, Vulkan Video)
-enabled = false
-# VA-API device path
-vaapi_device = "/dev/dri/renderD128"
-# Enable DMA-BUF zero-copy capture
-enable_dmabuf_zerocopy = true
+# Enable hardware encoding (VA-API, NVENC, Vulkan Video). Falls back to
+# software OpenH264 when no usable encoder is found.
+enabled = true
+# VA-API device: "auto" uses the render node found with H.264 encode at
+# startup, or give a path such as "/dev/dri/renderD129"
+vaapi_device = "auto"
 # Fall back to software if hardware fails
 fallback_to_software = true
 # Quality preset: "speed", "balanced", "quality"
 quality_preset = "balanced"
-# Prefer NVENC over VA-API if available
+# Legacy and ignored: backend_priority below decides the order
 prefer_nvenc = true
-# Backend probe order when multiple hardware encoders are available
-backend_priority = ["vulkan-video", "nvenc", "vaapi"]
-# Vulkan device selection: "auto" or an explicit device index/name
+# Hardware backends in the order they are tried; the first that opens wins.
+# Empty (the default) is automatic: the encoder of the GPU vendor found is tried
+# first (NVIDIA nvenc, Intel vaapi, AMD vulkan-video), then the others. Give a
+# list such as ["vaapi", "nvenc"] to pin an order.
+backend_priority = []
+# Vulkan Video device: "auto" (first adapter that can encode), "discrete",
+# "integrated", an index into the encode-capable adapters (listed in the debug
+# log), or part of an adapter's name, e.g. "RTX 4060". A value that matches
+# nothing fails Vulkan Video and the next backend in backend_priority is tried.
 vulkan_device = "auto"
 
 # =============================================================================
@@ -386,7 +577,9 @@ allow_resize = true
 # Allowed resolutions (empty = any)
 # Example: ["1920x1080", "2560x1440", "3840x2160"]
 allowed_resolutions = []
-# Enable DPI-aware scaling
+# Give a client's display scale to the desktop it's viewing. Only a GNOME 50 or
+# later virtual monitor (a headless session) can take one; on a real monitor the
+# scale is the local user's and stays as it is.
 dpi_aware = false
 # Frame transform applied to captured frames: "auto", "none", or an explicit
 # rotation/flip (compositor-dependent)
@@ -405,10 +598,21 @@ resize_drives_output_mode = true
 # default: enable only if your compositor sends PQ/HLG pixels over the capture
 # stream (many tone-map to SDR themselves, where this would wash the image out).
 hdr_tone_mapping = false
+# Which of the host's outputs a connection presents to its client. Every output
+# stays captured either way.
+#   "client" (default):  as many outputs as the client announces monitors, the
+#                        primary first. A client that announces none gets the
+#                        primary alone. A client given every output of a
+#                        multi-output host would get a canvas twice its size,
+#                        with the second output past its right edge.
+#   "primary":           the primary output alone, whatever the client has.
+#   "all":               every output to every client.
+monitors = "client"
 
 # =============================================================================
 # Advanced Video Configuration
 # =============================================================================
+# Not used by this version of the server; values set here are kept.
 [advanced_video]
 # Enable frame skipping under load
 enable_frame_skip = true
@@ -423,10 +627,15 @@ enable_adaptive_quality = false
 # Cursor Configuration
 # =============================================================================
 [cursor]
-# Cursor strategy: "metadata", "painted", "hidden", "predictive"
+# How the pointer reaches the client: "metadata" (the client draws it),
+# "painted" (the desktop draws it into the picture, the client shows none of
+# its own), "hidden" or "predictive". Painted needs a capture that can draw the
+# pointer; where it can't, the server sends it as metadata and says so.
 mode = "metadata"
-# Auto-select mode based on latency
-auto_mode = true
+# Switch to predictive mode while latency exceeds the threshold below. Off by
+# default: clients that draw the cursor themselves already show it where the
+# user points, and predicted positions pull it back.
+auto_mode = false
 # Latency threshold for predictive mode (ms)
 predictive_latency_threshold_ms = 100
 # Cursor update rate (Hz)
@@ -445,6 +654,8 @@ stop_convergence_rate = 0.5
 # =============================================================================
 # Video Pipeline Configuration (Advanced)
 # =============================================================================
+# Not used by this version of the server; values set in these three sections
+# are kept.
 [video_pipeline.processor]
 target_fps = 30
 max_queue_depth = 30
@@ -469,13 +680,31 @@ damage_threshold = 0.75
 enable_statistics = true
 
 # =============================================================================
-# Notification Configuration (Flatpak portal notifications)
+# UDP Sideband Transport (MS-RDPEUDP/MS-RDPEMT multitransport)
+# =============================================================================
+[udp_transport]
+# Advertise and accept the UDP sideband transport alongside the main TCP
+# connection. Falls back to TCP-only if the client can't establish it.
+# Only the picture (the graphics pipeline) moves to UDP; sound, keyboard,
+# mouse and the clipboard stay on TCP. The log says "The picture now goes
+# over the UDP side channel" when a session moves. A firewall must let UDP
+# through on the same port as TCP.
+enabled = false
+# UDP bind address (format: IP:PORT). Defaults to the main server's listen
+# address with the same port when unset.
+# bind_addr = "[::]:3389"
+
+# =============================================================================
+# Notification Configuration (portal notifications, Snap and Flatpak only)
 # =============================================================================
 [notifications]
 # Notify on server errors
 on_error = true
 # Notify on TLS certificate expiry warnings
+# Not used by this version of the server; a value set here is kept.
 on_cert_expiry = true
+# Notify when a client connects to this desktop and when it leaves
+on_connect = true
 
 # =============================================================================
 # Monitoring and Metrics Configuration
@@ -485,8 +714,10 @@ on_cert_expiry = true
 enabled = true
 # Interval for periodic performance snapshots to D-Bus subscribers (seconds)
 snapshot_interval_secs = 5
-# HTTP metrics server bind address (Prometheus + /health endpoint)
-# Only active when the metrics-server feature is enabled
+# Serve Prometheus /metrics and a JSON /health over HTTP at metrics_bind.
+# Anyone who can reach the address can read them, so keep it on loopback
+# unless a scraper elsewhere needs it.
+metrics_endpoint = false
 metrics_bind = "127.0.0.1:9100"
 
 # =============================================================================
@@ -517,6 +748,9 @@ log_filter_level = "info"
 # Close behavior: true = closing GUI stops server (default)
 #                 false = GUI closes but server keeps running (detach mode)
 close_stops_server = true
+# Whether the GUI has set the server to start at login (it arranges the start itself;
+# changing this line alone starts nothing)
+start_at_login = false
 
 # =============================================================================
 # Diagnostics (troubleshooting only — not exposed in the GUI)
@@ -527,5 +761,18 @@ close_stops_server = true
 [diagnostics]
 # Verify encoder output by decoding every frame server-side
 decode_self_test = false
-# Write the raw H.264 bitstream to this file for offline inspection
+# Write the raw H.264 bitstream to this file for offline inspection (with
+# AVC444, the second view goes to the same name with .aux added)
 # dump_h264_to = "/tmp/lamco-rdp-server-h264.dump"
+
+# =============================================================================
+# Capabilities — automated mitigations for detected capability risks
+# =============================================================================
+[capabilities]
+# When capability probing detects the hardware encoding GPU differs from the
+# desktop's display GPU (the "Hardware encoding GPU" degradation), automatically
+# apply GSK_RENDERER=cairo -- the known workaround for the GTK4 crash risk that
+# mismatch causes -- via an environment.d drop-in (future logins) and
+# `systemctl --user set-environment` (current session). Disable if you manage
+# GSK_RENDERER yourself.
+auto_mitigate_gpu_mismatch = true

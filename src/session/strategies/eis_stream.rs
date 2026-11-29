@@ -38,8 +38,17 @@ pub struct EisEventStream {
 }
 
 impl EisEventStream {
+    #[expect(
+        unsafe_code,
+        reason = "tokio 1.54 made AsyncFd registration unsafe (RUSTSEC-2026-0386)"
+    )]
     pub fn new(context: ei::Context) -> io::Result<Self> {
-        AsyncFd::with_interest(context, Interest::READABLE).map(|fd| Self { fd })
+        // SAFETY: The context owns its EI socket and moves into the AsyncFd,
+        // so the descriptor stays open and is the same one for the AsyncFd's
+        // whole life; as_raw_fd always returns that socket's descriptor.
+        unsafe { AsyncFd::register_with_interest(context, Interest::READABLE) }
+            .map(|fd| Self { fd })
+            .map_err(io::Error::from)
     }
 }
 

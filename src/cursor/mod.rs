@@ -43,7 +43,7 @@ mod strategy;
 mod wire;
 
 pub use predictor::{CursorPredictor, PredictorConfig};
-pub use strategy::{CursorMode, CursorShape, CursorStrategy, CursorStrategyConfig};
+pub use strategy::{CursorMode, CursorShape, CursorStrategy, CursorStrategyConfig, ShapeUpdate};
 pub use wire::{CursorWireError, WireDisplayUpdate, WirePointer, convert_cursor_bitmap};
 
 /// Default lookahead for predictive cursor (ms)

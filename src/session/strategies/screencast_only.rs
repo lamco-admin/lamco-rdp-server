@@ -29,6 +29,8 @@ pub struct ScreenCastOnlySessionHandle {
     pipewire_fd: i32,
     streams: Vec<StreamInfo>,
     health_reporter: Arc<std::sync::OnceLock<HealthReporter>>,
+    /// The task that owns the portal session and listens for its Closed signal.
+    closed_listener: Option<tokio::task::AbortHandle>,
 }
 
 #[async_trait]
@@ -39,6 +41,15 @@ impl SessionHandle for ScreenCastOnlySessionHandle {
 
     fn pipewire_access(&self) -> PipeWireAccess {
         PipeWireAccess::FileDescriptor(self.pipewire_fd)
+    }
+
+    /// Let the session go before a new one replaces it: The listener task owns it, so stopping
+    /// the task drops it, and the Closed it would see isn't taken for a stop at the host.
+    async fn close_capture(&self) -> Result<()> {
+        if let Some(listener) = &self.closed_listener {
+            listener.abort();
+        }
+        Ok(())
     }
 
     fn streams(&self) -> Vec<StreamInfo> {
@@ -80,7 +91,16 @@ pub struct ScreenCastOnlyStrategy {
     /// Cursor modes the portal actually supports (from capability detection).
     /// Empty means unknown — defaults to Metadata for backward compat.
     available_cursor_modes: Vec<crate::compositor::CursorMode>,
+    /// How the settings ask the capture to carry the pointer.
+    preferred: crate::session::strategy::CursorMode,
+    /// Where the portal's permission is kept between starts, so a portal that can restore it
+    /// (GNOME's with "remember", xdg-desktop-portal-wlr with XDPW_PERSIST_MODE) shows its dialog
+    /// or chooser only once. None keeps nothing.
+    tokens: Option<Arc<crate::session::Tokens>>,
 }
+
+/// Name of the stored ScreenCast permission, apart from the RemoteDesktop one.
+pub const SCREENCAST_TOKEN: &str = "screencast-only";
 
 impl Default for ScreenCastOnlyStrategy {
     fn default() -> Self {
@@ -89,39 +109,58 @@ impl Default for ScreenCastOnlyStrategy {
 }
 
 impl ScreenCastOnlyStrategy {
+    /// The strategy's name, which the attach also uses to tell when it is the fallback already.
+    pub const NAME: &'static str = "ScreenCast-only (view-only)";
+
     pub fn new() -> Self {
         Self {
             available_cursor_modes: Vec::new(),
+            preferred: crate::session::strategy::CursorMode::Metadata,
+            tokens: None,
         }
     }
 
     pub fn with_cursor_modes(available_cursor_modes: Vec<crate::compositor::CursorMode>) -> Self {
         Self {
             available_cursor_modes,
+            preferred: crate::session::strategy::CursorMode::Metadata,
+            tokens: None,
         }
     }
 
-    /// Pick the best cursor mode from what the portal supports.
-    /// Preference: Metadata > Embedded > Hidden
+    /// Keep the portal's permission in `tokens` between starts.
+    #[must_use]
+    pub fn with_tokens(mut self, tokens: Arc<crate::session::Tokens>) -> Self {
+        self.tokens = Some(tokens);
+        self
+    }
+
+    /// How the capture carries the pointer (`CursorMode::from_settings`).
+    #[must_use]
+    pub fn with_capture_cursor(mut self, mode: crate::session::strategy::CursorMode) -> Self {
+        self.preferred = mode;
+        self
+    }
+
+    /// The preferred cursor mode if the portal offers it, else the best it does offer
+    /// (metadata, then embedded, then hidden). Nothing known about the portal: as preferred.
     fn best_cursor_mode(&self) -> CursorMode {
         use crate::compositor::CursorMode as CompCursorMode;
 
         if self.available_cursor_modes.is_empty() {
-            return CursorMode::Metadata;
+            return self.preferred.to_portal();
         }
-        if self
-            .available_cursor_modes
-            .contains(&CompCursorMode::Metadata)
-        {
-            CursorMode::Metadata
-        } else if self
-            .available_cursor_modes
-            .contains(&CompCursorMode::Embedded)
-        {
-            CursorMode::Embedded
-        } else {
-            CursorMode::Hidden
-        }
+        let offers = |m| self.available_cursor_modes.contains(&m);
+        self.preferred
+            .choose(
+                crate::session::strategy::OfferedCursorModes {
+                    embedded: offers(CompCursorMode::Embedded),
+                    metadata: offers(CompCursorMode::Metadata),
+                    hidden: offers(CompCursorMode::Hidden),
+                },
+                false,
+            )
+            .to_portal()
     }
 
     /// Check if ScreenCast portal is available (without requiring RemoteDesktop)
@@ -139,7 +178,7 @@ impl ScreenCastOnlyStrategy {
 #[async_trait]
 impl SessionStrategy for ScreenCastOnlyStrategy {
     fn name(&self) -> &'static str {
-        "ScreenCast-only (view-only)"
+        Self::NAME
     }
 
     fn requires_initial_setup(&self) -> bool {
@@ -147,12 +186,52 @@ impl SessionStrategy for ScreenCastOnlyStrategy {
     }
 
     fn supports_unattended_restore(&self) -> bool {
-        false // No token persistence for ScreenCast-only
+        self.tokens.is_some()
     }
 
     async fn create_session(&self) -> Result<Arc<dyn SessionHandle>> {
         info!("Creating ScreenCast-only session (view-only mode)");
+        let stored = match &self.tokens {
+            Some(tokens) => tokens
+                .load_token(SCREENCAST_TOKEN)
+                .await
+                .unwrap_or_else(|e| {
+                    warn!("Couldn't load the stored ScreenCast permission ({e:#}); asking again");
+                    None
+                }),
+            None => None,
+        };
+        let (handle, token) = match self.open(stored.as_deref()).await {
+            // A stored permission the portal no longer takes: ask again, once. A person who
+            // answered No has answered.
+            Err(e) if stored.is_some() && !crate::server::permission_declined(&e) => {
+                warn!("The stored ScreenCast permission didn't restore ({e:#}); asking again");
+                self.open(None).await?
+            }
+            other => other?,
+        };
+        if let (Some(tokens), Some(token)) = (&self.tokens, token) {
+            match tokens.save_token(SCREENCAST_TOKEN, &token).await {
+                Ok(()) => info!("ScreenCast permission stored for the next start"),
+                Err(e) => warn!("Couldn't store the ScreenCast permission: {e:#}"),
+            }
+        }
+        Ok(handle)
+    }
 
+    async fn cleanup(&self, _session: &dyn SessionHandle) -> Result<()> {
+        info!("ScreenCast-only session cleanup");
+        Ok(())
+    }
+}
+
+impl ScreenCastOnlyStrategy {
+    /// Open the ScreenCast session, restoring `restore` where given. Returns the session and the
+    /// token the portal gave for next time, if it gave one.
+    async fn open(
+        &self,
+        restore: Option<&str>,
+    ) -> Result<(Arc<dyn SessionHandle>, Option<String>)> {
         let screencast = Screencast::new()
             .await
             .context("Failed to connect to ScreenCast portal")?;
@@ -171,9 +250,14 @@ impl SessionStrategy for ScreenCastOnlyStrategy {
                 &session,
                 SelectSourcesOptions::default()
                     .set_cursor_mode(cursor_mode)
-                    .set_sources(enumflags2::BitFlags::from(SourceType::Monitor))
+                    .set_sources(SourceType::MONITOR)
                     .set_multiple(false)
-                    .set_persist_mode(PersistMode::DoNot),
+                    .set_persist_mode(if self.tokens.is_some() {
+                        PersistMode::ExplicitlyRevoked
+                    } else {
+                        PersistMode::DoNot
+                    })
+                    .set_restore_token(restore),
             )
             .await
             .context("Failed to select ScreenCast sources")?;
@@ -189,6 +273,7 @@ impl SessionStrategy for ScreenCastOnlyStrategy {
             .response()
             .context("ScreenCast start rejected by user")?;
 
+        let token = response.restore_token().map(ToOwned::to_owned);
         let portal_streams = response.streams();
         if portal_streams.is_empty() {
             return Err(anyhow!("No streams available from ScreenCast"));
@@ -205,6 +290,7 @@ impl SessionStrategy for ScreenCastOnlyStrategy {
                     height: height as u32,
                     position_x: x,
                     position_y: y,
+                    pipewire_serial: s.pipewire_serial(),
                 }
             })
             .collect();
@@ -234,18 +320,38 @@ impl SessionStrategy for ScreenCastOnlyStrategy {
 
         info!("PipeWire FD: {}", raw_fd);
 
+        let health_reporter: Arc<std::sync::OnceLock<HealthReporter>> =
+            Arc::new(std::sync::OnceLock::new());
+        // The portal closes the session when someone at the computer stops the share (GNOME's
+        // sharing indicator); the stream only pauses, so without this the client would keep a
+        // frozen picture. A portal that crashes sends nothing.
+        let closed_reporter = Arc::clone(&health_reporter);
+        let closed_listener = tokio::spawn(async move {
+            use futures_util::StreamExt;
+            let Ok(closed) = session.receive_closed().await else {
+                warn!("ScreenCast: couldn't subscribe to the session's Closed signal");
+                return;
+            };
+            futures_util::pin_mut!(closed);
+            if closed.next().await.is_some() {
+                warn!("ScreenCast: the portal closed the session");
+                crate::session::strategy::session_closed_unasked().await;
+                if let Some(reporter) = closed_reporter.get() {
+                    reporter.report(crate::health::HealthEvent::SessionInvalidated {
+                        reason: "the portal closed the ScreenCast session".into(),
+                    });
+                }
+            }
+        });
+
         let handle = ScreenCastOnlySessionHandle {
             pipewire_fd: raw_fd,
             streams,
-            health_reporter: Arc::new(std::sync::OnceLock::new()),
+            health_reporter,
+            closed_listener: Some(closed_listener.abort_handle()),
         };
 
-        Ok(Arc::new(handle))
-    }
-
-    async fn cleanup(&self, _session: &dyn SessionHandle) -> Result<()> {
-        info!("ScreenCast-only session cleanup");
-        Ok(())
+        Ok((Arc::new(handle), token))
     }
 }
 
@@ -253,12 +359,19 @@ impl SessionStrategy for ScreenCastOnlyStrategy {
 mod tests {
     use super::*;
 
+    /// `--clear-tokens` clears the names in that list only.
+    #[test]
+    fn the_screencast_permission_is_cleared_with_the_others() {
+        assert!(crate::session::RESTORE_TOKEN_NAMES.contains(&SCREENCAST_TOKEN));
+    }
+
     #[test]
     fn test_session_type() {
         let handle = ScreenCastOnlySessionHandle {
             pipewire_fd: 0,
             streams: vec![],
             health_reporter: Arc::new(std::sync::OnceLock::new()),
+            closed_listener: None,
         };
         assert_eq!(handle.session_type(), SessionType::ScreenCastOnly);
     }
@@ -269,6 +382,7 @@ mod tests {
             pipewire_fd: 0,
             streams: vec![],
             health_reporter: Arc::new(std::sync::OnceLock::new()),
+            closed_listener: None,
         };
         assert!(matches!(
             handle.clipboard_source(),
@@ -286,7 +400,7 @@ mod tests {
             CompCursorMode::Embedded,
             CompCursorMode::Metadata,
         ]);
-        assert_eq!(strategy.best_cursor_mode(), CursorMode::Metadata);
+        assert_eq!(strategy.best_cursor_mode(), CursorMode::METADATA);
     }
 
     #[test]
@@ -298,7 +412,7 @@ mod tests {
             CompCursorMode::Hidden,
             CompCursorMode::Embedded,
         ]);
-        assert_eq!(strategy.best_cursor_mode(), CursorMode::Embedded);
+        assert_eq!(strategy.best_cursor_mode(), CursorMode::EMBEDDED);
     }
 
     #[test]
@@ -306,13 +420,13 @@ mod tests {
         use crate::compositor::CursorMode as CompCursorMode;
 
         let strategy = ScreenCastOnlyStrategy::with_cursor_modes(vec![CompCursorMode::Hidden]);
-        assert_eq!(strategy.best_cursor_mode(), CursorMode::Hidden);
+        assert_eq!(strategy.best_cursor_mode(), CursorMode::HIDDEN);
     }
 
     #[test]
     fn test_best_cursor_mode_empty_defaults_metadata() {
         let strategy = ScreenCastOnlyStrategy::new();
-        assert_eq!(strategy.best_cursor_mode(), CursorMode::Metadata);
+        assert_eq!(strategy.best_cursor_mode(), CursorMode::METADATA);
     }
 
     #[tokio::test]
@@ -321,6 +435,7 @@ mod tests {
             pipewire_fd: 0,
             streams: vec![],
             health_reporter: Arc::new(std::sync::OnceLock::new()),
+            closed_listener: None,
         };
         assert!(handle.notify_keyboard_keycode(42, true).await.is_err());
         assert!(

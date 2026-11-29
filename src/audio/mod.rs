@@ -17,10 +17,10 @@
 //! │          │                      │                      │        │
 //! │          ▼                      ▼                      ▼        │
 //! │  ┌─────────────────────────────────────────────────────────────┐│
-//! │  │              Audio Pipeline Manager (pipeline.rs)          ││
+//! │  │           PipeWireAudioHandler (handler.rs)                ││
 //! │  │  - Format negotiation                                       ││
-//! │  │  - Latency management                                       ││
-//! │  │  - Volume sync                                              ││
+//! │  │  - Capture start and stop                                   ││
+//! │  │  - Wave PDUs through ServerEvent::Rdpsnd                    ││
 //! │  └─────────────────────────────────────────────────────────────┘│
 //! └─────────────────────────────────────────────────────────────────┘
 //!          │
@@ -72,10 +72,12 @@
 //! - Memory: ~8MB additional (PipeWire + encoder + buffers)
 
 pub mod capture;
+mod catch_up;
 pub mod codecs;
 pub mod factory;
 pub mod handler;
-pub mod pipeline;
+pub mod microphone;
+pub mod route;
 
 pub use capture::{AudioCapture, AudioCaptureHandle, AudioFormat, AudioSamples, CaptureConfig};
 pub use codecs::{
@@ -84,16 +86,17 @@ pub use codecs::{
 };
 pub use factory::{LamcoSoundFactory, create_sound_factory};
 pub use handler::PipeWireAudioHandler;
-pub use pipeline::{AudioPipeline, FrameBuffer, PipelineConfig, PipelineState, PipelineStats};
+pub use microphone::{
+    ClientCapture, LamcoMicrophoneFactory, LamcoMicrophoneHandler, create_microphone_factory,
+    create_microphone_factory_on, microphone_config,
+};
+pub use route::{AudioRoute, HandedAudio, MicrophoneFeed};
 
+/// Whether PipeWire's socket is there, found the way libpipewire finds it
+/// (`PIPEWIRE_REMOTE`, `PIPEWIRE_RUNTIME_DIR`, then `XDG_RUNTIME_DIR`), so a
+/// Snap whose launcher points it at the host's runtime directory is counted.
 pub fn audio_available() -> bool {
-    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-        let socket_path = format!("{runtime_dir}/pipewire-0");
-        if std::path::Path::new(&socket_path).exists() {
-            return true;
-        }
-    }
-    false
+    route::pipewire_socket().exists()
 }
 
 pub fn default_audio_config() -> CaptureConfig {

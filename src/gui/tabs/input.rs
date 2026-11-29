@@ -12,20 +12,7 @@ use crate::gui::{message::Message, state::AppState, theme, widgets, widgets::spa
 /// Superset of video.rs modes: adds "painted" and "predictive" for advanced use.
 const CURSOR_MODES: &[&str] = &["metadata", "painted", "hidden", "predictive"];
 
-const KEYBOARD_LAYOUTS: &[&str] = &[
-    "auto", "us", // US English
-    "gb", // UK English
-    "de", // German
-    "fr", // French
-    "es", // Spanish
-    "it", // Italian
-    "pt", // Portuguese
-    "nl", // Dutch
-    "ru", // Russian
-    "ja", // Japanese
-    "ko", // Korean
-    "zh", // Chinese
-];
+use crate::gui::validation::KEYBOARD_LAYOUTS;
 
 const INPUT_PROTOCOLS: &[&str] = &["auto", "libei", "wlr"];
 
@@ -100,15 +87,15 @@ fn view_cursor_config(state: &AppState) -> Element<'_, Message> {
 
     column![
         space().height(8.0),
-        text("Cursor handling uses metadata mode (lowest latency). Advanced modes need implementation.")
+        text("How the pointer reaches the client. Painted and hidden decide the capture themselves; metadata and predictive use \"Capture cursor as\" on the Video tab, which should be metadata for them.")
             .size(12)
             .style(|_theme| text::Style {
                 color: Some(theme::colors::TEXT_MUTED),
             }),
         space().height(12.0),
         widgets::labeled_row_with_help(
-            "Cursor Mode:",
-            150.0,
+            "Send cursor to client as:",
+            190.0,
             pick_list(CURSOR_MODES.to_vec(), Some(cursor.mode.as_str()), |s| {
                 Message::CursorModeChanged(s.to_string())
             },)
@@ -119,7 +106,7 @@ fn view_cursor_config(state: &AppState) -> Element<'_, Message> {
         space().height(8.0),
         text(
             "Metadata - Client renders cursor (lowest latency)\n\
-              Painted - Cursor composited into video\n\
+              Painted - The desktop draws the pointer into the picture\n\
               Hidden - No cursor (touch/pen)\n\
               Predictive - Physics-based prediction"
         )
@@ -131,7 +118,7 @@ fn view_cursor_config(state: &AppState) -> Element<'_, Message> {
         widgets::toggle_with_help(
             "Auto Mode Selection",
             cursor.auto_mode,
-            "Automatically switch cursor mode based on measured latency",
+            "Switch to predictive mode on high latency. Leave off for clients that draw their own cursor (mstsc, Android)",
             Message::CursorAutoModeToggled,
         ),
         space().height(8.0),
@@ -152,7 +139,7 @@ fn view_cursor_config(state: &AppState) -> Element<'_, Message> {
             "Latency above this triggers predictive cursor rendering",
         ),
         space().height(8.0),
-        widgets::labeled_row_pending_with_note(
+        widgets::labeled_row_with_help(
             "Cursor Update FPS:",
             150.0,
             widgets::number_input(
@@ -161,7 +148,7 @@ fn view_cursor_config(state: &AppState) -> Element<'_, Message> {
                 60.0,
                 Message::CursorUpdateFpsChanged,
             ),
-            "Painted mode cursor compositing not yet implemented",
+            "How often the predicted cursor position is sent, in predictive mode",
         ),
         space().height(12.0),
         // Predictor sub-section

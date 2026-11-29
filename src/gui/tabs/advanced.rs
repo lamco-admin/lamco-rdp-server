@@ -26,7 +26,8 @@ pub fn view_advanced_tab(state: &AppState) -> Element<'_, Message> {
             Message::VideoPipelineToggleExpanded,
         ),
         if state.video_pipeline_expanded {
-            view_video_pipeline_config(state)
+            // Nothing in the server reads these yet: shown with their values, inert.
+            view_video_pipeline_config(state).map(|_| Message::Noop)
         } else {
             column![].into()
         },
@@ -64,10 +65,10 @@ pub fn view_advanced_tab(state: &AppState) -> Element<'_, Message> {
 fn view_video_pipeline_config(state: &AppState) -> Element<'_, Message> {
     column![
         space().height(8.0),
-        text("Video pipeline architecture reserved for future use")
+        text(format!("⚠ {}", widgets::NOT_USED))
             .size(12)
             .style(|_theme| text::Style {
-                color: Some(theme::colors::TEXT_MUTED),
+                color: Some(theme::colors::WARNING.scale_alpha(0.7)),
             }),
         space().height(12.0),
         // Processor section
@@ -231,24 +232,19 @@ fn view_advanced_video_config(state: &AppState) -> Element<'_, Message> {
 
     column![
         space().height(8.0),
-        widgets::toggle_with_help(
-            "Enable Frame Skip",
-            av.enable_frame_skip,
-            "Allow OpenH264 encoder to skip frames under load",
-            Message::AdvancedVideoEnableFrameSkipToggled,
-        ),
+        widgets::not_used_toggle("Enable Frame Skip", av.enable_frame_skip, widgets::NOT_USED),
         space().height(8.0),
-        widgets::labeled_row_pending_with_note(
+        widgets::not_used_row(
             "Scene Change Threshold:",
             180.0,
             widgets::float_slider(
                 av.scene_change_threshold,
                 Message::AdvancedVideoSceneChangeThresholdChanged,
             ),
-            "Scene detection not implemented; damage tracking handles this indirectly",
+            widgets::NOT_USED,
         ),
         space().height(8.0),
-        widgets::labeled_row_pending_with_note(
+        widgets::not_used_row(
             "Intra Refresh Interval:",
             180.0,
             row![
@@ -262,14 +258,15 @@ fn view_advanced_video_config(state: &AppState) -> Element<'_, Message> {
             ]
             .align_y(Alignment::Center)
             .into(),
-            "Use Periodic Keyframe in EGFX tab instead (controls IDR interval)",
+            "Not used by this version of the server. Periodic Keyframe in the EGFX tab sets the \
+             keyframe interval.",
         ),
         space().height(8.0),
-        widgets::toggle_pending_with_note(
+        widgets::not_used_toggle(
             "Enable Adaptive Quality",
             av.enable_adaptive_quality,
-            Message::AdvancedVideoEnableAdaptiveQualityToggled,
-            "Needs network bandwidth feedback to dynamically adjust QP",
+            "Not used by this version of the server. Encoding Adaptation in the EGFX tab adjusts \
+             quality to the network.",
         ),
     ]
     .padding([0, 16])
@@ -351,11 +348,10 @@ fn view_logging_config(state: &AppState) -> Element<'_, Message> {
         log_dir_widget,
         space().height(16.0),
         // Metrics toggle
-        widgets::toggle_pending_with_note(
+        widgets::not_used_toggle(
             "Enable Performance Metrics",
             state.config.logging.metrics,
-            Message::LoggingMetricsToggled,
-            "Metrics collection not yet implemented",
+            widgets::NOT_USED,
         ),
     ]
     .padding([0, 16])

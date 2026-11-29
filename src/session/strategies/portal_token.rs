@@ -79,6 +79,13 @@ pub struct PortalSessionHandleImpl {
     /// Health reporter for session lifecycle events (set once after construction).
     /// Arc-wrapped so spawned tasks (e.g., Closed listener) can read it lazily.
     pub(crate) health_reporter: Arc<std::sync::OnceLock<HealthReporter>>,
+    /// Cursor mode the ScreenCast half was asked for.
+    pub(crate) capture_cursor_mode: Option<crate::session::strategy::CursorMode>,
+    /// Whether the portal granted any input device, when it said.
+    pub(crate) input_granted: Option<bool>,
+    /// The Closed listener, stopped before this server closes the session itself, so its own
+    /// close isn't taken for a stop at the host.
+    pub(crate) closed_listener: parking_lot::Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 impl PortalSessionHandleImpl {
@@ -103,6 +110,9 @@ impl PortalSessionHandleImpl {
             session_valid: Arc::new(AtomicBool::new(true)),
             stream_active: Arc::new(AtomicBool::new(true)),
             health_reporter: Arc::new(std::sync::OnceLock::new()),
+            capture_cursor_mode: None,
+            input_granted: None,
+            closed_listener: parking_lot::Mutex::new(None),
         }
     }
 
@@ -119,7 +129,7 @@ impl PortalSessionHandleImpl {
         let session_valid = Arc::clone(&self.session_valid);
         let health_reporter = Arc::clone(&self.health_reporter);
 
-        tokio::spawn(async move {
+        let listener = tokio::spawn(async move {
             // Acquire read lock inside the spawned task so the stream's borrow
             // of the session guard lives for the task's entire lifetime.
             let session_guard = session.read().await;
@@ -137,17 +147,24 @@ impl PortalSessionHandleImpl {
 
             error!("Portal session Closed signal received — session destroyed by compositor");
             session_valid.store(false, Ordering::Release);
+            // The portal is still there to send this: Someone at the computer stopped the
+            // session, so it must not be restored without asking, unless the desktop locked.
+            crate::session::strategy::session_closed_unasked().await;
 
             // Read the reporter lazily — it may not have been set at spawn time,
             // but will be populated by set_health_reporter() before the compositor
             // destroys the session (which happens minutes/hours later).
+            // A portal session lives as long as the process, so a close is a
+            // failure even with no client connected (SessionClosed would read an
+            // idle close as Mutter's per-connection teardown).
             if let Some(reporter) = health_reporter.get() {
-                reporter.report(HealthEvent::SessionClosed {
+                reporter.report(HealthEvent::SessionInvalidated {
                     reason: "Portal Closed signal received from compositor".into(),
                 });
             }
         });
 
+        *self.closed_listener.lock() = Some(listener.abort_handle());
         info!("Portal session Closed listener started");
     }
 
@@ -256,6 +273,22 @@ impl SessionHandle for PortalSessionHandleImpl {
 
     fn session_type(&self) -> SessionType {
         self.session_type
+    }
+
+    fn capture_cursor_mode(&self) -> Option<crate::session::strategy::CursorMode> {
+        self.capture_cursor_mode
+    }
+
+    fn input_granted(&self) -> Option<bool> {
+        self.input_granted
+    }
+
+    /// Close the portal session on purpose, before a new one replaces it.
+    async fn close_capture(&self) -> Result<()> {
+        if let Some(listener) = self.closed_listener.lock().take() {
+            listener.abort();
+        }
+        self.close_portal_session().await
     }
 
     async fn notify_keyboard_keycode(&self, keycode: i32, pressed: bool) -> Result<()> {
@@ -384,6 +417,13 @@ impl PortalTokenStrategy {
             factory,
             service_registry,
         }
+    }
+
+    /// How the capture carries the pointer.
+    #[must_use]
+    pub fn with_capture_cursor(mut self, mode: crate::session::strategy::CursorMode) -> Self {
+        self.factory.set_capture_cursor(mode);
+        self
     }
 }
 

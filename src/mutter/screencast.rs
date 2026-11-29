@@ -7,10 +7,7 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use zbus::{
-    Connection,
-    zvariant::{OwnedObjectPath, OwnedValue, Value},
-};
+use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant};
 
 /// Main ScreenCast interface proxy
 ///
@@ -26,9 +23,9 @@ pub struct MutterScreenCast<'a> {
 impl MutterScreenCast<'_> {
     pub async fn new(connection: &Connection) -> Result<Self> {
         let proxy = zbus::proxy::Builder::new(connection)
-            .interface("org.gnome.Mutter.ScreenCast")?
-            .path("/org/gnome/Mutter/ScreenCast")?
-            .destination("org.gnome.Mutter.ScreenCast")?
+            .interface("org.gnome.Mutter.ScreenCast")
+            .path("/org/gnome/Mutter/ScreenCast")
+            .destination("org.gnome.Mutter.ScreenCast")
             .build()
             .await
             .context("Failed to create Mutter ScreenCast proxy")?;
@@ -45,7 +42,7 @@ impl MutterScreenCast<'_> {
     /// the ScreenCast session to an existing RemoteDesktop session.
     pub async fn create_session(
         &self,
-        properties: HashMap<String, Value<'_>>,
+        properties: HashMap<String, Variant<'_>>,
     ) -> Result<OwnedObjectPath> {
         let response = self
             .proxy
@@ -85,9 +82,9 @@ impl MutterScreenCastSession<'_> {
     /// Create a session proxy for an existing session
     pub async fn new(connection: &Connection, session_path: OwnedObjectPath) -> Result<Self> {
         let proxy = zbus::proxy::Builder::new(connection)
-            .interface("org.gnome.Mutter.ScreenCast.Session")?
-            .path(session_path)?
-            .destination("org.gnome.Mutter.ScreenCast")?
+            .interface("org.gnome.Mutter.ScreenCast.Session")
+            .path(session_path)
+            .destination("org.gnome.Mutter.ScreenCast")
             .build()
             .await
             .context("Failed to create ScreenCast Session proxy")?;
@@ -111,7 +108,7 @@ impl MutterScreenCastSession<'_> {
     pub async fn record_monitor(
         &self,
         connector: &str,
-        properties: HashMap<String, Value<'_>>,
+        properties: HashMap<String, Variant<'_>>,
     ) -> Result<OwnedObjectPath> {
         let response = self
             .proxy
@@ -158,7 +155,7 @@ impl MutterScreenCastSession<'_> {
         y: i32,
         width: i32,
         height: i32,
-        properties: HashMap<String, Value<'_>>,
+        properties: HashMap<String, Variant<'_>>,
     ) -> Result<OwnedObjectPath> {
         let response = self
             .proxy
@@ -185,7 +182,7 @@ impl MutterScreenCastSession<'_> {
     /// Object path to the stream
     pub async fn record_virtual(
         &self,
-        properties: HashMap<String, Value<'_>>,
+        properties: HashMap<String, Variant<'_>>,
     ) -> Result<OwnedObjectPath> {
         let response = self
             .proxy
@@ -245,9 +242,9 @@ impl MutterScreenCastStream<'_> {
     /// Create a stream proxy for an existing stream
     pub async fn new(connection: &Connection, stream_path: OwnedObjectPath) -> Result<Self> {
         let proxy = zbus::proxy::Builder::new(connection)
-            .interface("org.gnome.Mutter.ScreenCast.Stream")?
-            .path(stream_path)?
-            .destination("org.gnome.Mutter.ScreenCast")?
+            .interface("org.gnome.Mutter.ScreenCast.Stream")
+            .path(stream_path)
+            .destination("org.gnome.Mutter.ScreenCast")
             .build()
             .await
             .context("Failed to create ScreenCast Stream proxy")?;
@@ -270,7 +267,7 @@ impl MutterScreenCastStream<'_> {
 
     /// Get stream parameters (resolution, position, etc.)
     pub async fn parameters(&self) -> Result<StreamParameters> {
-        let params: HashMap<String, OwnedValue> = self
+        let params: HashMap<String, OwnedVariant> = self
             .proxy
             .get_property("Parameters")
             .await
@@ -294,7 +291,7 @@ pub struct StreamParameters {
 }
 
 impl StreamParameters {
-    fn from_dict(dict: HashMap<String, OwnedValue>) -> Self {
+    fn from_dict(dict: HashMap<String, OwnedVariant>) -> Self {
         // Parse Mutter's parameter dictionary with proper zvariant handling
         // Mutter provides: "size" as (ii), "position" as (ii)
 
@@ -313,37 +310,35 @@ impl StreamParameters {
 
     /// Parse a tuple field from a zvariant Structure
     ///
-    /// Mutter returns tuples like (width, height) as zvariant::Structure.
+    /// Mutter returns tuples like (width, height) as Structure.
     /// This helper rigorously extracts and validates the i32 value at a given index.
     fn parse_struct_tuple_i32(
-        dict: &HashMap<String, OwnedValue>,
+        dict: &HashMap<String, OwnedVariant>,
         key: &str,
         index: usize,
     ) -> Option<i32> {
-        use zbus::zvariant::Structure;
+        use zbus::Structure;
 
         dict.get(key).and_then(|value| {
             match value.downcast_ref::<Structure<'_>>() {
                 Ok(structure) => {
                     let fields = structure.fields();
 
-                    fields
-                        .get(index)
-                        .and_then(|field: &zbus::zvariant::Value<'_>| {
-                            match field.downcast_ref::<i32>() {
-                                Ok(val) => Some(val),
-                                Err(_) => {
-                                    // Log unexpected type for debugging
-                                    tracing::debug!(
-                                        "Mutter parameter '{}' index {} has unexpected type: {:?}",
-                                        key,
-                                        index,
-                                        field.value_signature()
-                                    );
-                                    None
-                                }
+                    fields.get(index).and_then(|field: &zbus::Variant<'_>| {
+                        match field.downcast_ref::<i32>() {
+                            Ok(val) => Some(val),
+                            Err(_) => {
+                                // Log unexpected type for debugging
+                                tracing::debug!(
+                                    "Mutter parameter '{}' index {} has unexpected type: {:?}",
+                                    key,
+                                    index,
+                                    field.value_signature()
+                                );
+                                None
                             }
-                        })
+                        }
+                    })
                 }
                 Err(_) => {
                     // Not a structure, log for debugging

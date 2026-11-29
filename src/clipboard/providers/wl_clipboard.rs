@@ -1,64 +1,187 @@
-//! Standalone Wayland Data-Control Clipboard Provider (via wl-clipboard-rs)
+//! Standalone Wayland Data-Control Clipboard Provider
 //!
-//! Uses `wl-clipboard-rs` to interact with the Wayland clipboard via the
-//! ext-data-control-v1 or wlr-data-control-v1 protocol. Unlike the
-//! `DataControlClipboardProvider` (which wraps portal-generic's
-//! `ClipboardBackend`), this provider is self-contained and composable
-//! with any session strategy.
+//! Owns an ext-data-control-v1 (or wlr-data-control-v1) device and source on
+//! its own Wayland connection, so it composes with any session strategy.
+//! Unlike the `DataControlClipboardProvider` (which wraps portal-generic's
+//! `ClipboardBackend`), it needs no portal-generic session.
 //!
-//! # Clipboard Change Detection
+//! # Delayed rendering
 //!
-//! When the `wayland` feature is enabled, a persistent wlr-data-control-v1
-//! connection receives compositor `selection` events for reliable clipboard
-//! change detection. Without `wayland`, falls back to ephemeral polling via
-//! `wl-clipboard-rs::paste::get_mime_types`.
+//! MS-RDPECLIP sends clipboard data "only if a paste operation is executed"
+//! (§1.3.1.4). A data-control source answers a paste by writing to the fd it
+//! is handed in `send`, and nothing in the protocol requires that write to be
+//! immediate. So a remote copy is announced as formats only; a local paste
+//! parks its fd and raises one `SelectionTransfer`, and the answer from the
+//! RDP client is written to every fd waiting on that format. UTF-8 text is
+//! the one format fetched right away: Klipper and KSystemClipboard read every
+//! new text selection synchronously, so a round trip at that moment would
+//! stall plasmashell. Images, HTML and files cross the network only when
+//! something pastes them.
+//!
+//! # Clipboard change detection
+//!
+//! The same connection receives the device's `selection` events. Our own
+//! offers carry a private marker type; an unmarked selection whose bytes
+//! equal what we delivered is a clipboard manager re-offering it. Without a
+//! usable data-control global the provider falls back to polling
+//! `wl-paste` for changes and cannot set the selection.
 
 use std::{
     collections::{HashMap, HashSet},
     io::Read,
+    os::fd::OwnedFd,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
 };
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
-use tracing::{debug, error, info, warn};
-use wl_clipboard_rs::{copy as wl_copy, paste as wl_paste};
+use tracing::{debug, info, warn};
+use wl_clipboard_rs::paste as wl_paste;
 
 use crate::clipboard::{
     error::{ClipboardError, Result},
-    provider::{ClipboardProvider, ClipboardProviderEvent},
+    provider::{ClipboardProvider, ClipboardProviderEvent, OwnerChangeOrigin},
 };
 
-/// Polling interval for clipboard change detection (persistent monitor
-/// uses this as the roundtrip cadence; ephemeral fallback uses it as
-/// the sleep between queries).
+/// Polling interval of the fallback change detector.
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// Private MIME type carried by every selection the server sets. A local copy
+/// can offer exactly the types we last set (a VM HTML copy after a client HTML
+/// copy), so the type set alone cannot tell our own offer from a new one.
+const OWN_SELECTION_MARKER: &str = "application/x-lamco-rdp-server-selection";
+
+/// How long the owner of an unmarked selection gets to hand over its bytes
+/// when checking whether it is re-offering what we set.
+const ECHO_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The text format the clipboard manager announces for CF_UNICODETEXT.
+const UTF8_TEXT: &str = "text/plain;charset=utf-8";
+
+/// Text targets Wayland and XWayland apps ask for, all served from the
+/// UTF-8 text.
+const TEXT_ALIASES: [&str; 4] = ["text/plain", "UTF8_STRING", "STRING", "TEXT"];
+
+/// Bytes delivered per format, shared with the change detector.
+type Delivered = Arc<Mutex<HashMap<String, Arc<Vec<u8>>>>>;
+
+/// Whether a selection is one we set (directly, or re-offered unchanged by a
+/// clipboard manager) or a new local copy.
+fn selection_is_ours(
+    types: &HashSet<String>,
+    delivered: &Mutex<HashMap<String, Arc<Vec<u8>>>>,
+) -> bool {
+    if types.contains(OWN_SELECTION_MARKER) {
+        return true;
+    }
+    let candidate = {
+        let guard = delivered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        types.iter().find_map(|mime| {
+            guard
+                .get(mime)
+                .map(|bytes| (mime.clone(), Arc::clone(bytes)))
+        })
+    };
+    let Some((mime, ours)) = candidate else {
+        return false;
+    };
+    read_selection_bounded(mime).is_some_and(|bytes| bytes == *ours)
+}
+
+/// Read the current selection in `mime` on a helper thread, so an owner that
+/// never writes cannot stall the caller.
+fn read_selection_bounded(mime: String) -> Option<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("wl-clipboard-echo-read".into())
+        .spawn(move || {
+            let bytes = wl_paste::get_contents(
+                wl_paste::ClipboardType::Regular,
+                wl_paste::Seat::Unspecified,
+                wl_paste::MimeType::Specific(&mime),
+            )
+            .ok()
+            .and_then(|(mut pipe, _)| {
+                let mut buf = Vec::new();
+                pipe.read_to_end(&mut buf).ok().map(|_| buf)
+            });
+            let _ = tx.send(bytes);
+        })
+        .ok()?;
+    rx.recv_timeout(ECHO_READ_TIMEOUT).ok().flatten()
+}
+
+/// The format a paste request is served from: text aliases share the UTF-8
+/// text.
+fn canonical_mime(mime: &str) -> &str {
+    if TEXT_ALIASES.contains(&mime) {
+        UTF8_TEXT
+    } else {
+        mime
+    }
+}
+
+/// Everything our source offers for an announced format list: the formats
+/// themselves, the text aliases when UTF-8 text is among them, and the marker.
+fn offered_mimes(announced: &[String]) -> Vec<String> {
+    let mut offered: Vec<String> = Vec::with_capacity(announced.len() + TEXT_ALIASES.len() + 1);
+    for mime in announced {
+        if !offered.contains(mime) {
+            offered.push(mime.clone());
+        }
+    }
+    if announced.iter().any(|m| m == UTF8_TEXT) {
+        for alias in TEXT_ALIASES {
+            if !offered.iter().any(|m| m == alias) {
+                offered.push(alias.to_string());
+            }
+        }
+    }
+    offered.push(OWN_SELECTION_MARKER.to_string());
+    offered
+}
+
+/// Work for the clipboard thread, which owns every Wayland object.
+enum Command {
+    /// Take the selection with these formats.
+    SetSelection { mime_types: Vec<String> },
+    /// The answer to a `SelectionTransfer`; `None` means no data.
+    Complete { serial: u32, data: Option<Vec<u8>> },
+    /// The RDP client is gone: give up the selection and waiting pastes.
+    Release,
+}
+
+/// Command channel plus a pipe that wakes the thread out of `poll`.
+struct CommandSender {
+    tx: std::sync::mpsc::Sender<Command>,
+    wake: OwnedFd,
+}
+
+impl CommandSender {
+    fn send(&self, command: Command) -> Result<()> {
+        self.tx
+            .send(command)
+            .map_err(|_| ClipboardError::PortalError("wl-clipboard thread has exited".into()))?;
+        // A full pipe already holds a pending wake-up.
+        let _ = nix::unistd::write(&self.wake, &[1]);
+        Ok(())
+    }
+}
+
 /// Standalone data-control clipboard provider.
-///
-/// Connects directly to the compositor's Wayland socket via `wl-clipboard-rs`.
-/// No portal daemon or embedded backend required — works with any session
-/// strategy as long as the compositor exposes ext-data-control-v1 or
-/// wlr-data-control-v1.
 pub struct WlClipboardProvider {
-    /// Channel to emit SelectionTransfer events from announce_formats
-    event_tx: mpsc::UnboundedSender<ClipboardProviderEvent>,
-    /// Receiver end (taken by subscribe())
     event_rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<ClipboardProviderEvent>>>,
-    /// Shutdown signal for the polling thread
     shutdown: Arc<AtomicBool>,
-    /// Background polling thread handle
-    poll_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
-    /// MIME types we most recently announced (to filter out our own changes)
-    our_mime_types: Arc<Mutex<HashSet<String>>>,
-    /// Accumulated data from RDP client for each format (built up across
-    /// complete_transfer calls, used to call copy_multi with real bytes)
-    pending_data: Arc<Mutex<HashMap<String, Vec<u8>>>>,
-    /// Serial counter for SelectionTransfer events emitted by announce_formats
-    next_serial: Arc<AtomicU32>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    commands: CommandSender,
+    /// Set once the thread holds a data-control device; without one the
+    /// selection cannot be set.
+    can_own_selection: Arc<AtomicBool>,
 }
 
 impl Default for WlClipboardProvider {
@@ -68,269 +191,624 @@ impl Default for WlClipboardProvider {
 }
 
 impl WlClipboardProvider {
+    #[expect(
+        clippy::expect_used,
+        reason = "pipe creation fails only on fd exhaustion at startup"
+    )]
     pub fn new() -> Self {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let shutdown = Arc::new(AtomicBool::new(false));
-        let our_mime_types: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        let can_own_selection = Arc::new(AtomicBool::new(false));
+        let (command_tx, command_rx) = std::sync::mpsc::channel();
+        let (wake_rx, wake_tx) =
+            nix::unistd::pipe2(nix::fcntl::OFlag::O_NONBLOCK | nix::fcntl::OFlag::O_CLOEXEC)
+                .expect("wl-clipboard wake pipe");
 
-        let poll_shutdown = Arc::clone(&shutdown);
-        let poll_tx = event_tx.clone();
-        let poll_ours = Arc::clone(&our_mime_types);
-
-        let poll_handle = std::thread::Builder::new()
-            .name("wl-clipboard-monitor".into())
+        let thread_shutdown = Arc::clone(&shutdown);
+        let thread_can_own = Arc::clone(&can_own_selection);
+        let thread = std::thread::Builder::new()
+            .name("wl-clipboard".into())
             .spawn(move || {
-                clipboard_monitor_loop(poll_shutdown, poll_tx, poll_ours);
+                clipboard_thread(
+                    thread_shutdown,
+                    event_tx,
+                    command_rx,
+                    wake_rx,
+                    thread_can_own,
+                );
             })
             .ok();
 
-        let wayland_display = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
         info!(
-            "wl-clipboard-rs clipboard provider created (WAYLAND_DISPLAY={:?})",
-            wayland_display
+            "wl-clipboard clipboard provider created (WAYLAND_DISPLAY={:?})",
+            std::env::var("WAYLAND_DISPLAY").unwrap_or_default()
         );
 
         Self {
-            event_tx,
             event_rx: std::sync::Mutex::new(Some(event_rx)),
             shutdown,
-            poll_handle: Mutex::new(poll_handle),
-            our_mime_types,
-            pending_data: Arc::new(Mutex::new(HashMap::new())),
-            next_serial: Arc::new(AtomicU32::new(1)),
+            thread: Mutex::new(thread),
+            commands: CommandSender {
+                tx: command_tx,
+                wake: wake_tx,
+            },
+            can_own_selection,
         }
     }
 }
 
-// ─── Persistent data-control monitor (requires `wayland` feature) ──────────
-//
-// Maintains a single Wayland connection and listens for `selection` events
-// from the compositor. Much more reliable than creating ephemeral connections
-// for each poll, which can miss clipboard changes on some compositors.
+fn clipboard_thread(
+    shutdown: Arc<AtomicBool>,
+    events: mpsc::UnboundedSender<ClipboardProviderEvent>,
+    commands: std::sync::mpsc::Receiver<Command>,
+    wake: OwnedFd,
+    can_own_selection: Arc<AtomicBool>,
+) {
+    let delivered: Delivered = Arc::default();
+
+    #[cfg(feature = "wayland")]
+    match data_control::Session::connect(events.clone(), Arc::clone(&delivered)) {
+        Some(session) => {
+            can_own_selection.store(true, Ordering::Relaxed);
+            info!("wl-clipboard: data-control device ready");
+            session.run(&shutdown, &commands, &wake);
+            can_own_selection.store(false, Ordering::Relaxed);
+            debug!("wl-clipboard thread exiting");
+            return;
+        }
+        None => info!("wl-clipboard: no data-control device; polling for changes only"),
+    }
+
+    #[cfg(not(feature = "wayland"))]
+    let _ = (&commands, &wake, &can_own_selection);
+
+    poll_for_changes(&shutdown, &events, &delivered);
+}
+
+// ─── Data-control session (requires `wayland` feature) ─────────────────────
 
 #[cfg(feature = "wayland")]
-mod monitor {
-    use std::collections::HashMap;
+mod data_control {
+    use std::{
+        collections::HashMap,
+        io::Write,
+        os::fd::{AsFd, OwnedFd},
+        sync::{Arc, atomic::AtomicBool},
+    };
 
+    use nix::poll::{PollFd, PollFlags, PollTimeout};
+    use tokio::sync::mpsc;
     use wayland_client::{
         Connection, Dispatch, EventQueue, Proxy, QueueHandle, event_created_child,
         globals::{GlobalListContents, registry_queue_init},
-        protocol::{
-            wl_registry::WlRegistry,
-            wl_seat::{self, WlSeat},
-        },
+        protocol::{wl_registry::WlRegistry, wl_seat::WlSeat},
     };
     use wayland_protocols::ext::data_control::v1::client::{
         ext_data_control_device_v1::{self, ExtDataControlDeviceV1},
         ext_data_control_manager_v1::ExtDataControlManagerV1,
         ext_data_control_offer_v1::{self, ExtDataControlOfferV1},
+        ext_data_control_source_v1::{self, ExtDataControlSourceV1},
     };
     use wayland_protocols_wlr::data_control::v1::client::{
         zwlr_data_control_device_v1::{self, ZwlrDataControlDeviceV1},
         zwlr_data_control_manager_v1::ZwlrDataControlManagerV1,
         zwlr_data_control_offer_v1::{self, ZwlrDataControlOfferV1},
+        zwlr_data_control_source_v1::{self, ZwlrDataControlSourceV1},
     };
 
-    use super::{HashSet, debug, warn};
+    use super::{
+        ClipboardProviderEvent, Command, Delivered, HashSet, OwnerChangeOrigin, UTF8_TEXT,
+        canonical_mime, debug, info, offered_mimes, selection_is_ours, warn,
+    };
 
-    /// State for the persistent clipboard monitor.
-    pub(super) struct MonitorState {
-        /// MIME types for each pending wlr offer (populated by Offer events)
-        offers: HashMap<ZwlrDataControlOfferV1, Vec<String>>,
-        /// MIME types for each pending ext offer (populated by Offer events)
-        ext_offers: HashMap<ExtDataControlOfferV1, Vec<String>>,
-        /// Current selection's MIME types (set when Selection event fires)
-        pub(super) current_mime_types: HashSet<String>,
-        /// True when the selection changed since last check
-        pub(super) selection_changed: bool,
-        /// Whether we've seen at least one seat
-        has_seat: bool,
+    enum Manager {
+        Ext(ExtDataControlManagerV1),
+        Wlr(ZwlrDataControlManagerV1),
     }
 
-    impl MonitorState {
-        fn new() -> Self {
-            Self {
-                offers: HashMap::new(),
+    enum Device {
+        Ext(ExtDataControlDeviceV1),
+        Wlr(ZwlrDataControlDeviceV1),
+    }
+
+    enum Source {
+        Ext(ExtDataControlSourceV1),
+        Wlr(ZwlrDataControlSourceV1),
+    }
+
+    impl Source {
+        fn offer(&self, mime: String) {
+            match self {
+                Self::Ext(s) => s.offer(mime),
+                Self::Wlr(s) => s.offer(mime),
+            }
+        }
+
+        fn destroy(&self) {
+            match self {
+                Self::Ext(s) => s.destroy(),
+                Self::Wlr(s) => s.destroy(),
+            }
+        }
+
+        fn id(&self) -> wayland_client::backend::ObjectId {
+            match self {
+                Self::Ext(s) => s.id(),
+                Self::Wlr(s) => s.id(),
+            }
+        }
+    }
+
+    /// A format being fetched from the RDP client and the pastes waiting on it.
+    struct Fetch {
+        serial: u32,
+        waiters: Vec<OwnedFd>,
+    }
+
+    pub(super) struct State {
+        manager: Manager,
+        device: Device,
+        events: mpsc::UnboundedSender<ClipboardProviderEvent>,
+        delivered: Delivered,
+        next_serial: u32,
+
+        // Our selection
+        source: Option<Source>,
+        offered: Vec<String>,
+        cache: HashMap<String, Arc<Vec<u8>>>,
+        fetches: HashMap<String, Fetch>,
+
+        // The compositor's selection
+        wlr_offers: HashMap<ZwlrDataControlOfferV1, Vec<String>>,
+        ext_offers: HashMap<ExtDataControlOfferV1, Vec<String>>,
+        current_mime_types: HashSet<String>,
+        selection_changed: bool,
+    }
+
+    impl State {
+        fn set_selection(&mut self, mime_types: &[String], qh: &QueueHandle<Self>) {
+            let source = match &self.manager {
+                Manager::Ext(m) => Source::Ext(m.create_data_source(qh, ())),
+                Manager::Wlr(m) => Source::Wlr(m.create_data_source(qh, ())),
+            };
+            let offered = offered_mimes(mime_types);
+            for mime in &offered {
+                source.offer(mime.clone());
+            }
+            match (&self.device, &source) {
+                (Device::Ext(d), Source::Ext(s)) => d.set_selection(Some(s)),
+                (Device::Wlr(d), Source::Wlr(s)) => d.set_selection(Some(s)),
+                _ => unreachable!("source and device come from the same manager"),
+            }
+            // Replace, then destroy: destroying the current source first would
+            // leave an empty clipboard for a moment, which Klipper answers by
+            // re-offering its last history item.
+            self.forget_selection();
+            self.source = Some(source);
+            self.offered = offered;
+
+            if mime_types.iter().any(|m| m == UTF8_TEXT) {
+                let serial = self.request(UTF8_TEXT.to_string(), Vec::new());
+                debug!("wl-clipboard: fetching the text up front (serial {serial})");
+            }
+        }
+
+        /// Drop our selection state. Waiting pastes see end-of-file.
+        fn forget_selection(&mut self) {
+            if let Some(old) = self.source.take() {
+                old.destroy();
+            }
+            self.offered.clear();
+            self.cache.clear();
+            self.fetches.clear();
+            self.delivered
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        }
+
+        /// Ask the manager for `mime` from the RDP client.
+        fn request(&mut self, mime: String, waiters: Vec<OwnedFd>) -> u32 {
+            let serial = self.next_serial;
+            self.next_serial = self.next_serial.wrapping_add(1);
+            self.fetches.insert(mime.clone(), Fetch { serial, waiters });
+            let _ = self.events.send(ClipboardProviderEvent::SelectionTransfer {
+                serial,
+                mime_type: mime,
+            });
+            serial
+        }
+
+        fn on_send(&mut self, mime: &str, fd: OwnedFd) {
+            if !self.offered.iter().any(|m| m == mime) {
+                debug!("wl-clipboard: paste asked for {mime}, which we do not offer");
+                return;
+            }
+            let format = canonical_mime(mime).to_string();
+            if let Some(bytes) = self.cache.get(&format) {
+                write_in_background(fd, Arc::clone(bytes));
+            } else if let Some(fetch) = self.fetches.get_mut(&format) {
+                fetch.waiters.push(fd);
+            } else {
+                let serial = self.request(format.clone(), vec![fd]);
+                info!(
+                    "wl-clipboard: paste of {format} requested from the client (serial {serial})"
+                );
+            }
+        }
+
+        fn complete(&mut self, serial: u32, data: Option<Vec<u8>>) {
+            let Some(format) = self
+                .fetches
+                .iter()
+                .find(|(_, fetch)| fetch.serial == serial)
+                .map(|(format, _)| format.clone())
+            else {
+                debug!(
+                    "wl-clipboard: answer for serial {serial} arrived after its selection was replaced"
+                );
+                return;
+            };
+            let Some(fetch) = self.fetches.remove(&format) else {
+                return;
+            };
+            let Some(data) = data.filter(|d| !d.is_empty()) else {
+                debug!(
+                    "wl-clipboard: no {format} from the client; {} paste(s) get nothing",
+                    fetch.waiters.len()
+                );
+                return;
+            };
+            let bytes = Arc::new(data);
+            debug!(
+                "wl-clipboard: {} bytes of {format} for {} waiting paste(s)",
+                bytes.len(),
+                fetch.waiters.len()
+            );
+            for fd in fetch.waiters {
+                write_in_background(fd, Arc::clone(&bytes));
+            }
+            self.delivered
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(format.clone(), Arc::clone(&bytes));
+            self.cache.insert(format, bytes);
+        }
+
+        fn on_cancelled(&mut self, id: &wayland_client::backend::ObjectId) {
+            if self.source.as_ref().is_some_and(|s| s.id() == *id) {
+                debug!("wl-clipboard: another client took the selection");
+                self.forget_selection();
+            }
+        }
+
+        fn apply(&mut self, command: Command, qh: &QueueHandle<Self>) {
+            match command {
+                Command::SetSelection { mime_types } => self.set_selection(&mime_types, qh),
+                Command::Complete { serial, data } => self.complete(serial, data),
+                Command::Release => {
+                    if self.source.is_some() {
+                        debug!("wl-clipboard: RDP client gone, releasing the selection");
+                    }
+                    self.forget_selection();
+                }
+            }
+        }
+
+        fn on_selection(&mut self, types: HashSet<String>) {
+            // A new copy can offer the same types as the last one (VM text
+            // after VM text), so every Selection event counts.
+            self.current_mime_types = types;
+            self.selection_changed = true;
+        }
+
+        fn report_selection_change(&mut self) {
+            if !std::mem::take(&mut self.selection_changed) {
+                return;
+            }
+            let current = &self.current_mime_types;
+            if current.is_empty() {
+                debug!("wl-clipboard: clipboard cleared");
+            } else if selection_is_ours(current, &self.delivered) {
+                debug!(
+                    "wl-clipboard: selection change is ours ({} types)",
+                    current.len()
+                );
+            } else {
+                info!(
+                    "wl-clipboard: selection changed ({} types: {:?})",
+                    current.len(),
+                    current
+                );
+                let _ = self.events.send(ClipboardProviderEvent::SelectionChanged {
+                    mime_types: current.iter().cloned().collect(),
+                    origin: OwnerChangeOrigin::ConfirmedForeign,
+                });
+            }
+        }
+    }
+
+    /// Answer a paste without holding up the Wayland thread; a 16 MB image
+    /// into a slow reader would otherwise block every other event.
+    fn write_in_background(fd: OwnedFd, bytes: Arc<Vec<u8>>) {
+        let spawned = std::thread::Builder::new()
+            .name("wl-clipboard-send".into())
+            .spawn(move || {
+                let mut file = std::fs::File::from(fd);
+                if let Err(e) = file.write_all(&bytes) {
+                    debug!("wl-clipboard: paste reader went away: {e}");
+                }
+            });
+        if let Err(e) = spawned {
+            warn!("wl-clipboard: could not start a paste writer: {e}");
+        }
+    }
+
+    pub(super) struct Session {
+        queue: EventQueue<State>,
+        state: State,
+    }
+
+    impl Session {
+        pub(super) fn connect(
+            events: mpsc::UnboundedSender<ClipboardProviderEvent>,
+            delivered: Delivered,
+        ) -> Option<Self> {
+            let conn = Connection::connect_to_env()
+                .map_err(|e| warn!("wl-clipboard: Wayland connection failed: {e}"))
+                .ok()?;
+            let (globals, mut queue) = registry_queue_init::<State>(&conn)
+                .map_err(|e| warn!("wl-clipboard: registry init failed: {e}"))
+                .ok()?;
+            let qh = queue.handle();
+
+            let registry = globals.registry();
+            let seat: Option<WlSeat> = globals.contents().with_list(|list| {
+                list.iter()
+                    .find(|g| g.interface == WlSeat::interface().name && g.version >= 2)
+                    .map(|g| registry.bind(g.name, 2, &qh, ()))
+            });
+            let Some(seat) = seat else {
+                warn!("wl-clipboard: no seat found");
+                return None;
+            };
+
+            // Prefer the standardized ext-data-control-v1; KWin exposes only
+            // ext-, wlroots compositors may expose only wlr-.
+            let (manager, device) = if let Ok(m) =
+                globals.bind::<ExtDataControlManagerV1, _, _>(&qh, 1..=1, ())
+            {
+                let device = m.get_data_device(&seat, &qh, ());
+                debug!("wl-clipboard: bound ext-data-control-v1");
+                (Manager::Ext(m), Device::Ext(device))
+            } else if let Ok(m) = globals.bind::<ZwlrDataControlManagerV1, _, _>(&qh, 1..=2, ()) {
+                let device = m.get_data_device(&seat, &qh, ());
+                debug!("wl-clipboard: bound wlr-data-control-v1");
+                (Manager::Wlr(m), Device::Wlr(device))
+            } else {
+                warn!("wl-clipboard: compositor lacks ext-data-control-v1 and wlr-data-control-v1");
+                return None;
+            };
+
+            let mut state = State {
+                manager,
+                device,
+                events,
+                delivered,
+                next_serial: 1,
+                source: None,
+                offered: Vec::new(),
+                cache: HashMap::new(),
+                fetches: HashMap::new(),
+                wlr_offers: HashMap::new(),
                 ext_offers: HashMap::new(),
                 current_mime_types: HashSet::new(),
                 selection_changed: false,
-                has_seat: false,
-            }
+            };
+            // The first roundtrip delivers the selection current at startup.
+            queue
+                .roundtrip(&mut state)
+                .map_err(|e| warn!("wl-clipboard: initial roundtrip failed: {e}"))
+                .ok()?;
+            Some(Self { queue, state })
         }
-    }
 
-    // WlRegistry dispatch — no-op, globals are handled by registry_queue_init
-    impl Dispatch<WlRegistry, GlobalListContents> for MonitorState {
-        fn event(
-            _state: &mut Self,
-            _proxy: &WlRegistry,
-            _event: <WlRegistry as wayland_client::Proxy>::Event,
-            _data: &GlobalListContents,
-            _conn: &Connection,
-            _qh: &QueueHandle<Self>,
+        pub(super) fn run(
+            mut self,
+            shutdown: &AtomicBool,
+            commands: &std::sync::mpsc::Receiver<Command>,
+            wake: &OwnedFd,
         ) {
-        }
-    }
-
-    // WlSeat dispatch — track seat presence
-    impl Dispatch<WlSeat, ()> for MonitorState {
-        fn event(
-            state: &mut Self,
-            _proxy: &WlSeat,
-            event: <WlSeat as wayland_client::Proxy>::Event,
-            _data: &(),
-            _conn: &Connection,
-            _qh: &QueueHandle<Self>,
-        ) {
-            if let wl_seat::Event::Name { name } = event {
-                debug!("wl-clipboard monitor: seat '{name}' found");
-                state.has_seat = true;
-            }
-        }
-    }
-
-    // ZwlrDataControlManagerV1 dispatch — no events defined
-    impl Dispatch<ZwlrDataControlManagerV1, ()> for MonitorState {
-        fn event(
-            _state: &mut Self,
-            _proxy: &ZwlrDataControlManagerV1,
-            _event: <ZwlrDataControlManagerV1 as wayland_client::Proxy>::Event,
-            _data: &(),
-            _conn: &Connection,
-            _qh: &QueueHandle<Self>,
-        ) {
-        }
-    }
-
-    // ZwlrDataControlDeviceV1 dispatch — handles selection changes
-    impl Dispatch<ZwlrDataControlDeviceV1, ()> for MonitorState {
-        fn event(
-            state: &mut Self,
-            _proxy: &ZwlrDataControlDeviceV1,
-            event: <ZwlrDataControlDeviceV1 as wayland_client::Proxy>::Event,
-            _data: &(),
-            _conn: &Connection,
-            _qh: &QueueHandle<Self>,
-        ) {
-            match event {
-                zwlr_data_control_device_v1::Event::DataOffer { id } => {
-                    state.offers.insert(id, Vec::new());
+            let qh = self.queue.handle();
+            while !shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Err(e) = self.queue.dispatch_pending(&mut self.state) {
+                    warn!("wl-clipboard: dispatch failed: {e}");
+                    break;
                 }
-                zwlr_data_control_device_v1::Event::Selection { id } => {
-                    let new_types: HashSet<String> = match id {
-                        Some(offer) => state
-                            .offers
-                            .remove(&offer)
-                            .unwrap_or_default()
-                            .into_iter()
-                            .collect(),
-                        None => HashSet::new(),
-                    };
-                    if new_types != state.current_mime_types {
-                        state.current_mime_types = new_types;
-                        state.selection_changed = true;
+                drain_wake_pipe(wake);
+                while let Ok(command) = commands.try_recv() {
+                    self.state.apply(command, &qh);
+                }
+                self.state.report_selection_change();
+                if let Err(e) = self.queue.flush() {
+                    warn!("wl-clipboard: flush failed: {e}");
+                    break;
+                }
+
+                // Events already queued: dispatch them before sleeping.
+                let Some(guard) = self.queue.prepare_read() else {
+                    continue;
+                };
+                let (wayland_ready, error) = {
+                    let mut fds = [
+                        PollFd::new(guard.connection_fd(), PollFlags::POLLIN),
+                        PollFd::new(wake.as_fd(), PollFlags::POLLIN),
+                    ];
+                    match nix::poll::poll(&mut fds, PollTimeout::from(500u16)) {
+                        Ok(_) => (fds[0].revents().is_some_and(|r| !r.is_empty()), None),
+                        Err(nix::errno::Errno::EINTR) => (false, None),
+                        Err(e) => (false, Some(e)),
                     }
-                    // Clean up stale offers
-                    state.offers.retain(|_, _| false);
+                };
+                if let Some(e) = error {
+                    warn!("wl-clipboard: poll failed: {e}");
+                    break;
                 }
-                zwlr_data_control_device_v1::Event::Finished => {
-                    warn!(
-                        "wl-clipboard monitor: data-control device finished (compositor restarted?)"
-                    );
+                if wayland_ready {
+                    if let Err(e) = guard.read() {
+                        warn!("wl-clipboard: reading Wayland events failed: {e}");
+                        break;
+                    }
+                } else {
+                    drop(guard);
                 }
-                _ => {}
             }
-        }
-
-        event_created_child!(MonitorState, ZwlrDataControlDeviceV1, [
-            zwlr_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ZwlrDataControlOfferV1, ()),
-        ]);
-    }
-
-    // ZwlrDataControlOfferV1 dispatch — collects MIME types from offers
-    impl Dispatch<ZwlrDataControlOfferV1, ()> for MonitorState {
-        fn event(
-            state: &mut Self,
-            proxy: &ZwlrDataControlOfferV1,
-            event: <ZwlrDataControlOfferV1 as wayland_client::Proxy>::Event,
-            _data: &(),
-            _conn: &Connection,
-            _qh: &QueueHandle<Self>,
-        ) {
-            if let zwlr_data_control_offer_v1::Event::Offer { mime_type } = event
-                && let Some(types) = state.offers.get_mut(proxy)
-            {
-                types.push(mime_type);
-            }
+            self.state.forget_selection();
+            let _ = self.queue.flush();
         }
     }
 
-    // ExtDataControlManagerV1 dispatch — no events defined
-    impl Dispatch<ExtDataControlManagerV1, ()> for MonitorState {
+    fn drain_wake_pipe(wake: &OwnedFd) {
+        let mut buf = [0u8; 64];
+        while matches!(nix::unistd::read(wake, &mut buf), Ok(n) if n > 0) {}
+    }
+
+    impl Dispatch<WlRegistry, GlobalListContents> for State {
         fn event(
-            _state: &mut Self,
-            _proxy: &ExtDataControlManagerV1,
-            _event: <ExtDataControlManagerV1 as wayland_client::Proxy>::Event,
-            _data: &(),
-            _conn: &Connection,
-            _qh: &QueueHandle<Self>,
+            _: &mut Self,
+            _: &WlRegistry,
+            _: <WlRegistry as Proxy>::Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
         ) {
         }
     }
 
-    // ExtDataControlDeviceV1 dispatch — handles selection changes
-    impl Dispatch<ExtDataControlDeviceV1, ()> for MonitorState {
+    impl Dispatch<WlSeat, ()> for State {
+        fn event(
+            _: &mut Self,
+            _: &WlSeat,
+            _: <WlSeat as Proxy>::Event,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<ExtDataControlManagerV1, ()> for State {
+        fn event(
+            _: &mut Self,
+            _: &ExtDataControlManagerV1,
+            _: <ExtDataControlManagerV1 as Proxy>::Event,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<ZwlrDataControlManagerV1, ()> for State {
+        fn event(
+            _: &mut Self,
+            _: &ZwlrDataControlManagerV1,
+            _: <ZwlrDataControlManagerV1 as Proxy>::Event,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<ExtDataControlDeviceV1, ()> for State {
         fn event(
             state: &mut Self,
-            _proxy: &ExtDataControlDeviceV1,
-            event: <ExtDataControlDeviceV1 as wayland_client::Proxy>::Event,
-            _data: &(),
-            _conn: &Connection,
-            _qh: &QueueHandle<Self>,
+            _: &ExtDataControlDeviceV1,
+            event: ext_data_control_device_v1::Event,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
         ) {
             match event {
                 ext_data_control_device_v1::Event::DataOffer { id } => {
                     state.ext_offers.insert(id, Vec::new());
                 }
                 ext_data_control_device_v1::Event::Selection { id } => {
-                    let new_types: HashSet<String> = match id {
-                        Some(offer) => state
-                            .ext_offers
-                            .remove(&offer)
-                            .unwrap_or_default()
-                            .into_iter()
-                            .collect(),
+                    let types = match id {
+                        Some(offer) => {
+                            let types = state.ext_offers.remove(&offer).unwrap_or_default();
+                            // Only the types are needed; contents are read over
+                            // wl-paste's own connection.
+                            offer.destroy();
+                            types.into_iter().collect()
+                        }
                         None => HashSet::new(),
                     };
-                    if new_types != state.current_mime_types {
-                        state.current_mime_types = new_types;
-                        state.selection_changed = true;
+                    for (stale, _) in state.ext_offers.drain() {
+                        stale.destroy();
                     }
-                    state.ext_offers.retain(|_, _| false);
+                    state.on_selection(types);
                 }
                 ext_data_control_device_v1::Event::Finished => {
-                    warn!(
-                        "wl-clipboard monitor: data-control device finished (compositor restarted?)"
-                    );
+                    warn!("wl-clipboard: data-control device finished (compositor restarted?)");
                 }
                 _ => {}
             }
         }
 
-        event_created_child!(MonitorState, ExtDataControlDeviceV1, [
+        event_created_child!(State, ExtDataControlDeviceV1, [
             ext_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ExtDataControlOfferV1, ()),
         ]);
     }
 
-    // ExtDataControlOfferV1 dispatch — collects MIME types from offers
-    impl Dispatch<ExtDataControlOfferV1, ()> for MonitorState {
+    impl Dispatch<ZwlrDataControlDeviceV1, ()> for State {
+        fn event(
+            state: &mut Self,
+            _: &ZwlrDataControlDeviceV1,
+            event: zwlr_data_control_device_v1::Event,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match event {
+                zwlr_data_control_device_v1::Event::DataOffer { id } => {
+                    state.wlr_offers.insert(id, Vec::new());
+                }
+                zwlr_data_control_device_v1::Event::Selection { id } => {
+                    let types = match id {
+                        Some(offer) => {
+                            let types = state.wlr_offers.remove(&offer).unwrap_or_default();
+                            offer.destroy();
+                            types.into_iter().collect()
+                        }
+                        None => HashSet::new(),
+                    };
+                    for (stale, _) in state.wlr_offers.drain() {
+                        stale.destroy();
+                    }
+                    state.on_selection(types);
+                }
+                zwlr_data_control_device_v1::Event::Finished => {
+                    warn!("wl-clipboard: data-control device finished (compositor restarted?)");
+                }
+                _ => {}
+            }
+        }
+
+        event_created_child!(State, ZwlrDataControlDeviceV1, [
+            zwlr_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ZwlrDataControlOfferV1, ()),
+        ]);
+    }
+
+    impl Dispatch<ExtDataControlOfferV1, ()> for State {
         fn event(
             state: &mut Self,
             proxy: &ExtDataControlOfferV1,
-            event: <ExtDataControlOfferV1 as wayland_client::Proxy>::Event,
-            _data: &(),
-            _conn: &Connection,
-            _qh: &QueueHandle<Self>,
+            event: ext_data_control_offer_v1::Event,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
         ) {
             if let ext_data_control_offer_v1::Event::Offer { mime_type } = event
                 && let Some(types) = state.ext_offers.get_mut(proxy)
@@ -340,227 +818,92 @@ mod monitor {
         }
     }
 
-    /// Try to create a persistent data-control monitor.
-    ///
-    /// Returns the event queue and initial state, or None if the compositor
-    /// doesn't support wlr-data-control-v1.
-    pub(super) fn create_monitor() -> Option<(EventQueue<MonitorState>, MonitorState)> {
-        let conn = match Connection::connect_to_env() {
-            Ok(c) => c,
-            Err(e) => {
-                warn!("wl-clipboard monitor: Wayland connection failed: {e}");
-                return None;
+    impl Dispatch<ZwlrDataControlOfferV1, ()> for State {
+        fn event(
+            state: &mut Self,
+            proxy: &ZwlrDataControlOfferV1,
+            event: zwlr_data_control_offer_v1::Event,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let zwlr_data_control_offer_v1::Event::Offer { mime_type } = event
+                && let Some(types) = state.wlr_offers.get_mut(proxy)
+            {
+                types.push(mime_type);
             }
-        };
-
-        let (globals, queue) = match registry_queue_init::<MonitorState>(&conn) {
-            Ok(x) => x,
-            Err(e) => {
-                warn!("wl-clipboard monitor: registry init failed: {e}");
-                return None;
-            }
-        };
-
-        let qh = queue.handle();
-
-        // Find the first seat (needed for either protocol).
-        let registry = globals.registry();
-        let seat: Option<WlSeat> = globals.contents().with_list(|list| {
-            list.iter()
-                .find(|g| g.interface == WlSeat::interface().name && g.version >= 2)
-                .map(|g| registry.bind(g.name, 2, &qh, ()))
-        });
-
-        let Some(seat) = seat else {
-            warn!("wl-clipboard monitor: no seat found");
-            return None;
-        };
-
-        // Prefer the standardized ext-data-control-v1; fall back to
-        // wlr-data-control-v1. KWin (and other modern compositors) expose only
-        // ext-, so binding wlr first is why the monitor previously dropped to
-        // ephemeral polling on Plasma.
-        if let Ok(manager) = globals.bind::<ExtDataControlManagerV1, _, _>(&qh, 1..=1, ()) {
-            manager.get_data_device(&seat, &qh, ());
-            debug!("wl-clipboard monitor: bound ext-data-control-v1");
-        } else if let Ok(manager) = globals.bind::<ZwlrDataControlManagerV1, _, _>(&qh, 1..=2, ()) {
-            manager.get_data_device(&seat, &qh, ());
-            debug!("wl-clipboard monitor: bound wlr-data-control-v1");
-        } else {
-            warn!(
-                "wl-clipboard monitor: compositor lacks ext-data-control-v1 and wlr-data-control-v1"
-            );
-            return None;
         }
-
-        let state = MonitorState::new();
-        Some((queue, state))
     }
-}
 
-/// Clipboard monitor loop — runs on a dedicated thread.
-///
-/// With `wayland` feature: creates a persistent wlr-data-control-v1
-/// connection and dispatches events via roundtrip. This reliably receives
-/// `selection` events from the compositor.
-///
-/// Without `wayland` feature: falls back to ephemeral polling via
-/// `wl-clipboard-rs::paste::get_mime_types`.
-fn clipboard_monitor_loop(
-    shutdown: Arc<AtomicBool>,
-    tx: mpsc::UnboundedSender<ClipboardProviderEvent>,
-    our_mime_types: Arc<Mutex<HashSet<String>>>,
-) {
-    #[cfg(feature = "wayland")]
-    {
-        match monitor::create_monitor() {
-            Some((mut queue, mut state)) => {
-                info!("wl-clipboard: persistent data-control monitor started");
-
-                // Initial roundtrip to get current selection state
-                if let Err(e) = queue.roundtrip(&mut state) {
-                    warn!("wl-clipboard monitor: initial roundtrip failed: {e}");
-                    // Fall through to ephemeral polling
-                } else {
-                    if !state.current_mime_types.is_empty() {
-                        debug!(
-                            "wl-clipboard monitor: initial clipboard has {} types",
-                            state.current_mime_types.len()
-                        );
-                    } else {
-                        debug!("wl-clipboard monitor: initial clipboard empty");
-                    }
-
-                    // Persistent monitor loop
-                    let mut last_emitted: HashSet<String> = HashSet::new();
-                    while !shutdown.load(Ordering::Relaxed) {
-                        std::thread::sleep(POLL_INTERVAL);
-                        if shutdown.load(Ordering::Relaxed) {
-                            break;
-                        }
-
-                        match queue.roundtrip(&mut state) {
-                            Ok(_) => {}
-                            Err(e) => {
-                                error!("wl-clipboard monitor: roundtrip error: {e}");
-                                break;
-                            }
-                        }
-
-                        if !state.selection_changed {
-                            continue;
-                        }
-                        state.selection_changed = false;
-
-                        let current = &state.current_mime_types;
-
-                        // Skip if unchanged from what we last emitted
-                        if *current == last_emitted {
-                            continue;
-                        }
-
-                        // Filter out our own clipboard changes
-                        let is_ours = {
-                            let guard = our_mime_types
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            !guard.is_empty() && *current == *guard
-                        };
-
-                        if is_ours {
-                            debug!(
-                                "wl-clipboard monitor: selection change is ours (filtered), {} types",
-                                current.len()
-                            );
-                        } else if !current.is_empty() {
-                            info!(
-                                "wl-clipboard monitor: selection changed ({} types: {:?})",
-                                current.len(),
-                                current
-                            );
-                            let mime_list: Vec<String> = current.iter().cloned().collect();
-                            let _ = tx.send(ClipboardProviderEvent::SelectionChanged {
-                                mime_types: mime_list,
-                                force: true,
-                            });
-                        } else {
-                            debug!("wl-clipboard monitor: clipboard cleared");
-                        }
-
-                        last_emitted.clone_from(current);
-                    }
-
-                    debug!("wl-clipboard monitor thread exiting");
-                    return;
+    impl Dispatch<ExtDataControlSourceV1, ()> for State {
+        fn event(
+            state: &mut Self,
+            proxy: &ExtDataControlSourceV1,
+            event: ext_data_control_source_v1::Event,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match event {
+                ext_data_control_source_v1::Event::Send { mime_type, fd } => {
+                    state.on_send(&mime_type, fd);
                 }
-            }
-            _ => {
-                info!(
-                    "wl-clipboard: persistent monitor unavailable, falling back to ephemeral polling"
-                );
+                ext_data_control_source_v1::Event::Cancelled => {
+                    state.on_cancelled(&proxy.id());
+                    proxy.destroy();
+                }
+                _ => {}
             }
         }
     }
 
-    // Ephemeral polling fallback (or non-wayland feature)
-    clipboard_poll_loop_ephemeral(shutdown, tx, our_mime_types);
+    impl Dispatch<ZwlrDataControlSourceV1, ()> for State {
+        fn event(
+            state: &mut Self,
+            proxy: &ZwlrDataControlSourceV1,
+            event: zwlr_data_control_source_v1::Event,
+            (): &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match event {
+                zwlr_data_control_source_v1::Event::Send { mime_type, fd } => {
+                    state.on_send(&mime_type, fd);
+                }
+                zwlr_data_control_source_v1::Event::Cancelled => {
+                    state.on_cancelled(&proxy.id());
+                    proxy.destroy();
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
-/// Ephemeral polling fallback for clipboard change detection.
-///
-/// Each poll creates a new Wayland connection via `wl_paste::get_mime_types`.
-/// Less reliable than the persistent monitor but works without the `wayland`
-/// feature crate dependency.
-fn clipboard_poll_loop_ephemeral(
-    shutdown: Arc<AtomicBool>,
-    tx: mpsc::UnboundedSender<ClipboardProviderEvent>,
-    our_mime_types: Arc<Mutex<HashSet<String>>>,
+/// Fallback change detector for compositors without a data-control global
+/// we can bind. Each poll opens a new Wayland connection through
+/// `wl_paste::get_mime_types`, so a new offer with the same types as the
+/// last one goes unseen.
+fn poll_for_changes(
+    shutdown: &AtomicBool,
+    tx: &mpsc::UnboundedSender<ClipboardProviderEvent>,
+    delivered: &Mutex<HashMap<String, Arc<Vec<u8>>>>,
 ) {
-    info!("wl-clipboard: ephemeral polling mode active");
-
     let mut last_mime_types: HashSet<String> = HashSet::new();
-    let mut first_success = false;
     let mut error_streak: u32 = 0;
 
     while !shutdown.load(Ordering::Relaxed) {
         std::thread::sleep(POLL_INTERVAL);
-
-        if shutdown.load(Ordering::Relaxed) {
-            break;
-        }
 
         let current = match wl_paste::get_mime_types(
             wl_paste::ClipboardType::Regular,
             wl_paste::Seat::Unspecified,
         ) {
             Ok(types) => {
-                if !first_success {
-                    debug!(
-                        "wl-clipboard poll: first successful query ({} types)",
-                        types.len()
-                    );
-                    first_success = true;
-                }
                 error_streak = 0;
                 types
             }
-            Err(wl_paste::Error::ClipboardEmpty) => {
-                if !first_success {
-                    debug!(
-                        "wl-clipboard poll: first query returned ClipboardEmpty (protocol works, no content)"
-                    );
-                    first_success = true;
-                }
-                error_streak = 0;
-                HashSet::new()
-            }
-            Err(wl_paste::Error::NoSeats) => {
-                if !first_success {
-                    warn!(
-                        "wl-clipboard poll: first query returned NoSeats (data-control seat binding failed)"
-                    );
-                    first_success = true;
-                }
+            Err(wl_paste::Error::ClipboardEmpty | wl_paste::Error::NoSeats) => {
                 error_streak = 0;
                 HashSet::new()
             }
@@ -568,46 +911,27 @@ fn clipboard_poll_loop_ephemeral(
                 error_streak += 1;
                 if error_streak == 20 {
                     warn!("wl-clipboard poll: {error_streak} consecutive errors, latest: {e}");
-                } else if error_streak.is_multiple_of(100) {
-                    debug!("wl-clipboard poll: {error_streak} consecutive errors, latest: {e}");
                 }
                 continue;
             }
         };
 
-        if current != last_mime_types {
-            let is_ours = {
-                let guard = our_mime_types
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                !guard.is_empty() && current == *guard
-            };
-
-            if is_ours {
-                debug!(
-                    "wl-clipboard poll: selection change is ours (filtered), {} types",
-                    current.len()
-                );
-            } else if !current.is_empty() {
-                info!(
-                    "wl-clipboard poll: selection changed ({} types: {:?})",
-                    current.len(),
-                    current
-                );
-                let mime_list: Vec<String> = current.iter().cloned().collect();
-                let _ = tx.send(ClipboardProviderEvent::SelectionChanged {
-                    mime_types: mime_list,
-                    force: true,
-                });
-            } else {
-                debug!("wl-clipboard poll: clipboard cleared");
-            }
-
-            last_mime_types = current;
+        if current == last_mime_types {
+            continue;
         }
+        if !current.is_empty() && !selection_is_ours(&current, delivered) {
+            info!(
+                "wl-clipboard poll: selection changed ({} types: {:?})",
+                current.len(),
+                current
+            );
+            let _ = tx.send(ClipboardProviderEvent::SelectionChanged {
+                mime_types: current.iter().cloned().collect(),
+                origin: OwnerChangeOrigin::ConfirmedForeign,
+            });
+        }
+        last_mime_types = current;
     }
-
-    debug!("wl-clipboard poll thread exiting");
 }
 
 #[async_trait]
@@ -621,67 +945,30 @@ impl ClipboardProvider for WlClipboardProvider {
         true
     }
 
+    fn wants_every_offered_format(&self) -> bool {
+        // Each transfer request is a paste in its own right (Klipper reading
+        // the text, an app pasting the HTML), not an alternative of one paste.
+        true
+    }
+
     async fn announce_formats(&self, mime_types: Vec<String>) -> Result<()> {
         if mime_types.is_empty() {
             return Ok(());
         }
-
-        // Clear any previous pending data from a prior RDP copy
-        {
-            let mut guard = self
-                .pending_data
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.clear();
+        if !self.can_own_selection.load(Ordering::Relaxed) {
+            return Err(ClipboardError::PortalError(
+                "wl-clipboard has no data-control device; cannot take the selection".into(),
+            ));
         }
-
-        // Record what we're announcing so the poll thread can filter it out
-        {
-            let mut guard = self
-                .our_mime_types
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *guard = mime_types.iter().cloned().collect();
-        }
-
-        // wl-clipboard-rs requires data upfront (no delayed rendering callback).
-        // Instead of copying empty bytes, emit SelectionTransfer events to trigger
-        // the orchestrator's existing flow: it fetches data from the RDP client and
-        // calls complete_transfer() with real bytes, which then calls copy_multi.
-        debug!(
-            "wl-clipboard: requesting eager data fetch for {} formats",
-            mime_types.len()
-        );
-
-        for mime_type in &mime_types {
-            let serial = self.next_serial.fetch_add(1, Ordering::Relaxed);
-            let _ = self
-                .event_tx
-                .send(ClipboardProviderEvent::SelectionTransfer {
-                    serial,
-                    mime_type: mime_type.clone(),
-                });
-        }
-
-        Ok(())
+        debug!("wl-clipboard: announcing {} formats", mime_types.len());
+        self.commands.send(Command::SetSelection { mime_types })
     }
 
     async fn on_remote_gone(&self) -> Result<()> {
-        // complete_transfer materializes the remote payload into self-contained
-        // local bytes (copy_multi → Source::Bytes), so the selection is valid
-        // local data that outlives the remote — nothing is held "on the remote's
-        // behalf" to relinquish. A wl_copy::clear() here would force
-        // set_selection(None) on every seat regardless of owner, destroying
-        // whatever a local app may now own. So only drop our in-memory caches.
-        self.pending_data
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-        self.our_mime_types
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-        Ok(())
+        // Nothing but the client can supply formats not fetched yet, so the
+        // selection it owned goes too. Klipper keeps the text it already read
+        // and re-offers it when the clipboard empties.
+        self.commands.send(Command::Release)
     }
 
     async fn read_data(&self, mime_type: &str) -> Result<Vec<u8>> {
@@ -718,143 +1005,15 @@ impl ClipboardProvider for WlClipboardProvider {
 
     async fn complete_transfer(
         &self,
-        _serial: u32,
-        mime_type: &str,
+        serial: u32,
+        _mime_type: &str,
         data: Vec<u8>,
         success: bool,
     ) -> Result<()> {
-        if !success || data.is_empty() {
-            return Ok(());
-        }
-
-        // Accumulate this format's data
-        let all_data = {
-            let mut guard = self
-                .pending_data
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.insert(mime_type.to_string(), data);
-            guard.clone()
-        };
-
-        debug!(
-            "wl-clipboard: complete_transfer for {}, copying {} formats to Wayland clipboard",
-            mime_type,
-            all_data.len()
-        );
-
-        // Build sources from all accumulated data and copy to Wayland clipboard.
-        // Each complete_transfer call re-copies everything so the clipboard always
-        // has the full set of formats received so far.
-        let sources: Vec<wl_copy::MimeSource> = all_data
-            .into_iter()
-            .map(|(mime, bytes)| wl_copy::MimeSource {
-                source: wl_copy::Source::Bytes(bytes.into_boxed_slice()),
-                mime_type: wl_copy::MimeType::Specific(mime),
-            })
-            .collect();
-
-        // Update our_mime_types so the monitor thread filters out this change.
-        // Include the text aliases that copy_multi will add automatically.
-        {
-            let mut guard = self
-                .our_mime_types
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut expected: HashSet<String> = sources
-                .iter()
-                .map(|s| match &s.mime_type {
-                    wl_copy::MimeType::Specific(m) => m.clone(),
-                    _ => String::new(),
-                })
-                .collect();
-            // copy_multi adds these aliases for any text source
-            let has_text = expected.iter().any(|m| is_text_mime(m));
-            if has_text {
-                expected.insert("text/plain;charset=utf-8".into());
-                expected.insert("text/plain".into());
-                expected.insert("STRING".into());
-                expected.insert("UTF8_STRING".into());
-                expected.insert("TEXT".into());
-            }
-            *guard = expected;
-        }
-
-        let source_count = sources.len();
-        let total_bytes: usize = sources
-            .iter()
-            .map(|s| match &s.source {
-                wl_copy::Source::Bytes(b) => b.len(),
-                _ => 0,
-            })
-            .sum();
-
-        let first_mime = sources
-            .first()
-            .map(|s| match &s.mime_type {
-                wl_copy::MimeType::Specific(m) => m.clone(),
-                _ => String::new(),
-            })
-            .unwrap_or_default();
-
-        tokio::task::spawn_blocking(move || {
-            // Allow wl-clipboard-rs to add standard text aliases
-            // (text/plain, UTF8_STRING, STRING, TEXT) so all Linux apps
-            // can paste regardless of which MIME type they prefer.
-            let opts = wl_copy::Options::new();
-
-            match wl_copy::copy_multi(opts, sources) {
-                Ok(()) => {
-                    info!(
-                        "wl-clipboard: copy_multi OK ({} sources, {} bytes total)",
-                        source_count, total_bytes
-                    );
-
-                    // Self-paste test: verify the serve thread responds to
-                    // paste requests. This exercises the full path through
-                    // the compositor (data-control source → Send event →
-                    // serve thread → pipe read).
-                    match wl_paste::get_contents(
-                        wl_paste::ClipboardType::Regular,
-                        wl_paste::Seat::Unspecified,
-                        wl_paste::MimeType::Specific(&first_mime),
-                    ) {
-                        Ok((mut pipe, _actual_mime)) => {
-                            let mut buf = Vec::new();
-                            match pipe.read_to_end(&mut buf) {
-                                Ok(_) => {
-                                    info!(
-                                        "wl-clipboard: self-paste OK ({} bytes for {})",
-                                        buf.len(),
-                                        first_mime
-                                    );
-                                }
-                                Err(e) => {
-                                    warn!(
-                                        "wl-clipboard: self-paste read failed: {e}"
-                                    );
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            warn!(
-                                "wl-clipboard: self-paste FAILED: {e} (serve thread may not be responding)"
-                            );
-                        }
-                    }
-
-                    Ok(())
-                }
-                Err(e) => {
-                    error!("wl-clipboard: copy_multi FAILED: {e}");
-                    Err(ClipboardError::PortalError(format!(
-                        "wl-clipboard complete_transfer failed: {e}"
-                    )))
-                }
-            }
+        self.commands.send(Command::Complete {
+            serial,
+            data: success.then_some(data),
         })
-        .await
-        .map_err(|e| ClipboardError::PortalError(format!("complete_transfer task panicked: {e}")))?
     }
 
     #[expect(
@@ -891,9 +1050,9 @@ impl ClipboardProvider for WlClipboardProvider {
 
     async fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Relaxed);
+        let _ = nix::unistd::write(&self.commands.wake, &[1]);
 
-        // Wait for the monitor thread to exit
-        if let Ok(mut guard) = self.poll_handle.lock()
+        if let Ok(mut guard) = self.thread.lock()
             && let Some(handle) = guard.take()
         {
             let _ = handle.join();
@@ -901,12 +1060,6 @@ impl ClipboardProvider for WlClipboardProvider {
 
         debug!("wl-clipboard provider shut down");
     }
-}
-
-/// Check if a MIME type is a text type (used to predict which aliases
-/// copy_multi will add for echo-protection filtering).
-fn is_text_mime(mime: &str) -> bool {
-    mime.starts_with("text/") || mime == "STRING" || mime == "UTF8_STRING" || mime == "TEXT"
 }
 
 #[cfg(test)]
@@ -919,14 +1072,52 @@ mod tests {
         assert_provider::<WlClipboardProvider>();
     }
 
+    fn types(list: &[&str]) -> HashSet<String> {
+        list.iter().map(|t| (*t).to_string()).collect()
+    }
+
     #[test]
-    fn test_is_text_mime() {
-        assert!(is_text_mime("text/plain"));
-        assert!(is_text_mime("text/plain;charset=utf-8"));
-        assert!(is_text_mime("UTF8_STRING"));
-        assert!(is_text_mime("STRING"));
-        assert!(is_text_mime("TEXT"));
-        assert!(!is_text_mime("image/png"));
-        assert!(!is_text_mime("application/octet-stream"));
+    fn marked_selection_is_ours_whatever_its_types() {
+        let delivered = Mutex::new(HashMap::new());
+        assert!(selection_is_ours(
+            &types(&["text/html", OWN_SELECTION_MARKER]),
+            &delivered
+        ));
+    }
+
+    #[test]
+    fn unmarked_selection_sharing_no_format_with_ours_is_foreign() {
+        // Same shape as our last copy would once have been judged ours by
+        // type set alone; without the marker and with nothing to compare it
+        // is a new local copy.
+        let delivered = Mutex::new(HashMap::from([(
+            "image/png".to_string(),
+            Arc::new(vec![1, 2, 3]),
+        )]));
+        assert!(!selection_is_ours(&types(&["text/html"]), &delivered));
+        assert!(!selection_is_ours(
+            &types(&["text/html"]),
+            &Mutex::new(HashMap::new())
+        ));
+    }
+
+    #[test]
+    fn text_is_offered_under_every_alias_and_served_from_one_format() {
+        let offered = offered_mimes(&[UTF8_TEXT.to_string(), "text/html".to_string()]);
+        for alias in TEXT_ALIASES {
+            assert!(offered.iter().any(|m| m == alias), "{alias} not offered");
+            assert_eq!(canonical_mime(alias), UTF8_TEXT);
+        }
+        assert!(offered.iter().any(|m| m == OWN_SELECTION_MARKER));
+        assert_eq!(canonical_mime("text/html"), "text/html");
+    }
+
+    #[test]
+    fn an_image_only_copy_offers_no_text_aliases() {
+        let offered = offered_mimes(&["image/png".to_string()]);
+        assert_eq!(
+            offered,
+            vec!["image/png".to_string(), OWN_SELECTION_MARKER.to_string()]
+        );
     }
 }

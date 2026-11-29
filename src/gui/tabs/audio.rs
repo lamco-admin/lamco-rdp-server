@@ -1,19 +1,20 @@
 //! Audio Configuration Tab
 //!
-//! RDPSND audio output settings including codec selection, sample rate, and quality.
+//! RDPSND audio output settings (codec, sample rate, quality) and microphone
+//! redirection (AUDIO_INPUT).
 
 use iced::{
     Alignment, Element, Length,
-    widget::{column, pick_list, row, text},
+    widget::{button, column, pick_list, row, text},
 };
 
-use crate::gui::{message::Message, state::AppState, widgets, widgets::space};
+use crate::gui::{message::Message, state::AppState, theme, widgets, widgets::space};
 
 /// Available audio codecs
 const AUDIO_CODECS: &[&str] = &["auto", "opus", "pcm", "adpcm"];
 
 /// Available sample rates
-const SAMPLE_RATES: &[u32] = &[8000, 16000, 22050, 44100, 48000];
+use crate::gui::validation::SAMPLE_RATES;
 
 /// Available channel configurations
 const CHANNELS: &[u8] = &[1, 2];
@@ -52,7 +53,7 @@ pub fn view_audio_tab(state: &AppState) -> Element<'_, Message> {
             "• auto: Client chooses best supported codec\n\
              • opus: High quality, low bandwidth (recommended)\n\
              • pcm: Uncompressed, highest quality\n\
-             • adpcm: Legacy compatibility"
+             • adpcm: IMA ADPCM, for Windows clients without Opus (FreeRDP can't play it)"
         ),
         space().height(16.0),
         // Sample rate
@@ -136,8 +137,94 @@ pub fn view_audio_tab(state: &AppState) -> Element<'_, Message> {
              • Channels: 2 (stereo)\n\
              • Frame Duration: 20 ms"
         ),
+        space().height(24.0),
+        widgets::section_header("Microphone (AUDIO_INPUT)"),
+        space().height(20.0),
+        widgets::toggle_with_help(
+            "Enable Microphone Redirection",
+            state.config.audio_input.enabled,
+            "Offer the client's microphone to the desktop; the client still decides whether to send it",
+            Message::AudioInputEnabledToggled,
+        ),
+        space().height(4.0),
+        widgets::info_box(
+            "While a client records, its microphone is this desktop's default microphone, \
+             so applications that use the default hear the remote user. Your own default \
+             comes back when the recording stops, and a microphone you chose explicitly in \
+             the sound settings stays the default."
+        ),
+        space().height(16.0),
+        button(text(if state.expert_mode {
+            "Hide Expert Settings"
+        } else {
+            "Show Expert Settings"
+        }))
+        .on_press(Message::ToggleExpertMode)
+        .padding([8, 16])
+        .style(theme::secondary_button_style),
+        if state.expert_mode {
+            view_microphone_expert_settings(state)
+        } else {
+            column![].into()
+        },
     ]
     .spacing(4)
     .padding(20)
+    .into()
+}
+
+fn view_microphone_expert_settings(state: &AppState) -> Element<'_, Message> {
+    let mic = &state.config.audio_input;
+    column![
+        space().height(12.0),
+        widgets::labeled_row_with_help(
+            "Mic Sample Rate:",
+            150.0,
+            row![
+                pick_list(
+                    SAMPLE_RATES.to_vec(),
+                    Some(mic.sample_rate),
+                    Message::AudioInputSampleRateChanged,
+                )
+                .width(Length::Fixed(100.0)),
+                text(" Hz"),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .into(),
+            "Rate offered to the client",
+        ),
+        space().height(12.0),
+        widgets::labeled_row_with_help(
+            "Mic Channels:",
+            150.0,
+            pick_list(
+                CHANNELS.to_vec(),
+                Some(mic.channels),
+                Message::AudioInputChannelsChanged,
+            )
+            .width(Length::Fixed(100.0))
+            .into(),
+            "1 = Mono (typical for a microphone), 2 = Stereo",
+        ),
+        space().height(12.0),
+        widgets::labeled_row_with_help(
+            "Mic Frame Duration:",
+            150.0,
+            row![
+                pick_list(
+                    FRAME_DURATIONS.to_vec(),
+                    Some(mic.frame_ms),
+                    Message::AudioInputFrameMsChanged,
+                )
+                .width(Length::Fixed(80.0)),
+                text(" ms"),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .into(),
+            "Packet length requested from the client",
+        ),
+    ]
     .into()
 }

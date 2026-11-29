@@ -8,16 +8,15 @@ use std::{collections::HashMap, sync::Arc};
 
 use lamco_clipboard_core::{
     ClipboardFormat, FormatConverter, TransferEngine,
-    formats::{CF_DIB, CF_DIBV5, CF_GIF, CF_HTML, CF_JPEG, CF_PNG},
-    image::{dib_to_png, dibv5_to_png},
-    sanitize::{parse_file_uris, sanitize_text_for_linux, sanitize_text_for_windows},
+    formats::{CF_DIB, CF_DIBV5},
+    sanitize::{sanitize_text_for_linux, sanitize_text_for_windows},
 };
 use tokio::sync::RwLock;
 use tracing::{debug, error, info, trace, warn};
 
 use super::{
-    ClipboardOrchestrator, ClipboardOrchestratorConfig, EAGER_FETCH_SERIAL, EagerFetchKind,
-    PendingEagerFetches, PendingPortalRequests, ServerEventSender, SharedClipboardProvider,
+    ClipboardOrchestrator, ClipboardOrchestratorConfig, LocalOffer, PendingPortalRequests,
+    ServerEventSender, SharedClipboardProvider,
 };
 use crate::clipboard::{
     FormatConverterExt,
@@ -56,10 +55,7 @@ impl ClipboardOrchestrator {
         cooperation_coordinator: &Arc<
             RwLock<Option<crate::clipboard::KlipperCooperationCoordinator>>,
         >,
-        server_event_sender: &ServerEventSender,
-        pending_portal_requests: &PendingPortalRequests,
-        pending_eager_fetches: &PendingEagerFetches,
-        local_advertised_formats: &Arc<RwLock<Vec<ClipboardFormat>>>,
+        local_advertised_formats: &Arc<RwLock<LocalOffer>>,
         remote_owns_selection: &Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
         debug!("RDP format list received: {:?}", formats);
@@ -110,7 +106,7 @@ impl ClipboardOrchestrator {
         // re-announce can't claim we still hold formats the live selection no
         // longer has — that mismatch made SelectionRead fail and mstsc
         // retry-loop. A fresh local copy repopulates this via handle_portal_formats.
-        local_advertised_formats.write().await.clear();
+        *local_advertised_formats.write().await = LocalOffer::default();
 
         if config.kde_syncselection_hint {
             let klipper_detected = {
@@ -168,157 +164,13 @@ impl ClipboardOrchestrator {
                 "RDP clipboard formats announced via {} provider",
                 provider.name()
             );
-
-            // Data-control path: Wayland `send` is synchronous, so data must be in memory
-            // before the compositor requests it. Eagerly fetch text, HTML, and images from
-            // the RDP client now. IronRDP only supports one outstanding data request at a
-            // time, so these are queued and fired one at a time, chained from
-            // handle_rdp_data_response (see fire_eager_fetch).
-            if provider.requires_upfront_data() {
-                let has_text = mime_types.iter().any(|m| m.starts_with("text/plain"));
-                let has_cf_unicodetext = formats.iter().any(|f| f.id == 13);
-
-                let mut eager_queue: std::collections::VecDeque<EagerFetchKind> =
-                    std::collections::VecDeque::new();
-
-                if has_text && has_cf_unicodetext {
-                    eager_queue.push_back(EagerFetchKind::Text);
-                }
-
-                if config.enable_html && mime_types.iter().any(|m| m == "text/html") {
-                    let html_format_id = formats
-                        .iter()
-                        .find(|f| f.id == CF_HTML || f.name.as_deref() == Some("HTML Format"))
-                        .map(|f| f.id);
-                    if let Some(format_id) = html_format_id {
-                        eager_queue.push_back(EagerFetchKind::Html { format_id });
-                    }
-                }
-
-                if config.enable_images {
-                    // Prefer formats that need no conversion, then richest-to-plainest DIB.
-                    let image_format_id = [CF_PNG, CF_DIBV5, CF_DIB, CF_JPEG, CF_GIF]
-                        .into_iter()
-                        .find_map(|wanted| formats.iter().find(|f| f.id == wanted).map(|f| f.id));
-                    if let Some(format_id) = image_format_id {
-                        eager_queue.push_back(EagerFetchKind::Image { format_id });
-                    }
-                }
-
-                if let Some(first) = eager_queue.pop_front() {
-                    *pending_eager_fetches.write().await = eager_queue;
-                    Self::fire_eager_fetch(
-                        first,
-                        pending_portal_requests,
-                        pending_eager_fetches,
-                        server_event_sender,
-                    )
-                    .await;
-                }
-
-                // Files: trigger the FileGroupDescriptorW paste so IronRDP fetches
-                // the remote file list. IronRDP does not fetch it on FormatList; the
-                // result arrives via `on_remote_file_list` → `RdpRemoteFileList`,
-                // which pre-populates the eager data-control source with file URIs.
-                // No pending-queue entry: the response is delivered through the
-                // file-list callback, not the FIFO request queue.
-                let has_file_mime = mime_types
-                    .iter()
-                    .any(|m| m == "text/uri-list" || m == "x-special/gnome-copied-files");
-                if has_file_mime
-                    && let Some(fgd_id) = formats
-                        .iter()
-                        .find(|f| f.name.as_deref() == Some("FileGroupDescriptorW"))
-                        .map(|f| f.id)
-                {
-                    info!(
-                        "Data-control provider: initiating FileGroupDescriptorW paste to fetch remote file list"
-                    );
-                    let sender_opt = server_event_sender.read().await.clone();
-                    if let Some(sender) = sender_opt {
-                        use ironrdp_cliprdr::{backend::ClipboardMessage, pdu::ClipboardFormatId};
-
-                        if let Err(e) = sender.send(ironrdp_server::ServerEvent::Clipboard(
-                            ClipboardMessage::SendInitiatePaste(ClipboardFormatId(fgd_id)),
-                        )) {
-                            warn!("Failed to initiate FileGroupDescriptorW paste: {:?}", e);
-                        }
-                    }
-                }
-            }
         } else {
-            debug!("No clipboard provider available (normal during startup)");
+            // Before the desktop attaches there's no provider yet; after it, a session may have
+            // none at all (the attach logs why, at WARN). Either way this copy goes nowhere.
+            debug!("No clipboard provider: the client's copy doesn't reach the desktop");
         }
 
         Ok(())
-    }
-
-    /// Fire the RDP data request for one data-control eager-fetch item, encoding which
-    /// kind it is into the pending-request's mime-type slot so `handle_rdp_data_response`
-    /// can decode it correctly when the response arrives (IronRDP doesn't correlate
-    /// requests/responses itself, hence the existing FIFO queue).
-    ///
-    /// On send failure, drops the sentinel and tries the next queued item instead of
-    /// stalling the rest of the round eager-fetch entirely.
-    async fn fire_eager_fetch(
-        first: EagerFetchKind,
-        pending_portal_requests: &PendingPortalRequests,
-        pending_eager_fetches: &PendingEagerFetches,
-        server_event_sender: &ServerEventSender,
-    ) {
-        let mut kind = first;
-        loop {
-            let (format_id, encoded_mime) = match kind {
-                EagerFetchKind::Text => (13, "text/plain".to_string()),
-                EagerFetchKind::Html { format_id } => {
-                    (format_id, format!("eager-html:{format_id}"))
-                }
-                EagerFetchKind::Image { format_id } => {
-                    (format_id, format!("eager-image:{format_id}"))
-                }
-            };
-
-            info!(
-                "Data-control provider: eagerly fetching {:?} (format {}) from RDP client",
-                kind, format_id
-            );
-
-            pending_portal_requests.write().await.push_back((
-                EAGER_FETCH_SERIAL,
-                encoded_mime,
-                std::time::Instant::now(),
-            ));
-
-            let sender_opt = server_event_sender.read().await.clone();
-            let Some(sender) = sender_opt else {
-                warn!("ServerEvent sender not available for eager fetch");
-                pending_portal_requests
-                    .write()
-                    .await
-                    .retain(|(s, _, _)| *s != EAGER_FETCH_SERIAL);
-                return;
-            };
-
-            use ironrdp_cliprdr::{backend::ClipboardMessage, pdu::ClipboardFormatId};
-            let send_result = sender.send(ironrdp_server::ServerEvent::Clipboard(
-                ClipboardMessage::SendInitiatePaste(ClipboardFormatId(format_id)),
-            ));
-
-            match send_result {
-                Ok(()) => return,
-                Err(e) => {
-                    warn!("Failed to send eager fetch for {:?}: {:?}", kind, e);
-                    pending_portal_requests
-                        .write()
-                        .await
-                        .retain(|(s, _, _)| *s != EAGER_FETCH_SERIAL);
-                    match pending_eager_fetches.write().await.pop_front() {
-                        Some(next) => kind = next,
-                        None => return,
-                    }
-                }
-            }
-        }
     }
 
     /// Log a provider read failure, collapsing an identical retry burst.
@@ -365,7 +217,7 @@ impl ClipboardOrchestrator {
         _sync_manager: &Arc<RwLock<SyncManager>>,
         clipboard_provider: &SharedClipboardProvider,
         server_event_sender: &ServerEventSender,
-        local_advertised_formats: &Arc<RwLock<Vec<ClipboardFormat>>>,
+        local_advertised_formats: &Arc<RwLock<LocalOffer>>,
         file_transfer_backend: &Arc<
             tokio::sync::RwLock<Box<dyn crate::clipboard::file_transfer::FileTransferBackend>>,
         >,
@@ -434,9 +286,11 @@ impl ClipboardOrchestrator {
         // Normal path: read from Portal clipboard
         let advertised = local_advertised_formats.read().await;
         let format_name = advertised
+            .formats
             .iter()
             .find(|f| f.id == format_id || (format_id == 0 && f.name.is_some()))
             .and_then(|f| f.name.clone());
+        let offered_image = image_source_mime(&advertised.mime_types).map(str::to_owned);
         drop(advertised);
 
         if let Some(ref name) = format_name
@@ -467,6 +321,12 @@ impl ClipboardOrchestrator {
                 return Ok(());
             }
         };
+        // CF_DIB/CF_DIBV5 map to image/png by default, but the local selection
+        // may only offer JPEG or BMP; read what it actually has.
+        let mime_type = match offered_image {
+            Some(source) if format_id == CF_DIB || format_id == CF_DIBV5 => source,
+            _ => mime_type,
+        };
         debug!("Format {} maps to MIME: {}", format_id, mime_type);
 
         // Check the cache first, regardless of `remote_owns_selection`: if we
@@ -488,6 +348,7 @@ impl ClipboardOrchestrator {
                 format_id,
                 &mime_type,
                 data,
+                converter,
                 server_event_sender,
             )
             .await;
@@ -530,8 +391,14 @@ impl ClipboardOrchestrator {
             }
         };
 
-        Self::send_converted_format_data(format_id, &mime_type, portal_data, server_event_sender)
-            .await
+        Self::send_converted_format_data(
+            format_id,
+            &mime_type,
+            portal_data,
+            converter,
+            server_event_sender,
+        )
+        .await
     }
 
     /// Convert Linux clipboard bytes to the format the RDP client asked for and
@@ -543,77 +410,18 @@ impl ClipboardOrchestrator {
         format_id: u32,
         mime_type: &str,
         portal_data: Vec<u8>,
+        converter: &FormatConverter,
         server_event_sender: &ServerEventSender,
     ) -> Result<()> {
-        let rdp_data = if format_id == 13 {
-            // CF_UNICODETEXT - Convert UTF-8 to UTF-16LE with line ending conversion
-            let text = String::from_utf8_lossy(&portal_data);
-            // Sanitize text for Windows: LF → CRLF, remove null bytes
-            let sanitized = sanitize_text_for_windows(&text);
-            let utf16: Vec<u16> = sanitized.encode_utf16().collect();
-            let mut bytes = Vec::with_capacity(utf16.len() * 2 + 2);
-            for c in utf16 {
-                bytes.extend_from_slice(&c.to_le_bytes());
+        let rdp_data = match convert_for_rdp(format_id, mime_type, portal_data, converter) {
+            Ok(data) => data,
+            Err(e) => {
+                // The remote is waiting on this request; answer it rather
+                // than leave it to time out.
+                warn!("Cannot convert {mime_type} to RDP format {format_id}: {e}");
+                Self::send_format_data_error(server_event_sender).await;
+                return Ok(());
             }
-            bytes.extend_from_slice(&[0, 0]); // Null terminator
-            debug!(
-                "Converted UTF-8 ({} bytes) to UTF-16LE ({} bytes) with CRLF line endings",
-                portal_data.len(),
-                bytes.len()
-            );
-            bytes
-        } else if format_id == 8 {
-            // CF_DIB - Windows wants DIB, Portal has image format
-            if mime_type.starts_with("image/png") {
-                trace!(" Converting PNG to DIB for Windows");
-                lamco_clipboard_core::image::png_to_dib(&portal_data)
-                    .map_err(ClipboardError::Core)?
-            } else if mime_type.starts_with("image/jpeg") {
-                trace!(" Converting JPEG to DIB for Windows");
-                lamco_clipboard_core::image::jpeg_to_dib(&portal_data)
-                    .map_err(ClipboardError::Core)?
-            } else if mime_type.starts_with("image/bmp") || mime_type.starts_with("image/x-bmp") {
-                trace!(" Converting BMP to DIB for Windows");
-                lamco_clipboard_core::image::bmp_to_dib(&portal_data)
-                    .map_err(ClipboardError::Core)?
-            } else {
-                debug!("Unknown image MIME for DIB: {}, passing through", mime_type);
-                portal_data
-            }
-        } else if format_id == 17 {
-            // CF_DIBV5 - Windows wants DIBV5 with alpha channel support
-            if mime_type.starts_with("image/png") {
-                trace!(" Converting PNG to DIBV5 for Windows (with alpha)");
-                lamco_clipboard_core::image::png_to_dibv5(&portal_data)
-                    .map_err(ClipboardError::Core)?
-            } else if mime_type.starts_with("image/jpeg") {
-                trace!(" Converting JPEG to DIBV5 for Windows");
-                lamco_clipboard_core::image::jpeg_to_dibv5(&portal_data)
-                    .map_err(ClipboardError::Core)?
-            } else {
-                // Unsupported MIME for DIBV5, fall back to raw data
-                debug!(
-                    "Unknown image MIME for DIBV5: {}, passing through",
-                    mime_type
-                );
-                portal_data
-            }
-        } else if format_id == 0xD011 {
-            // CF_PNG - Windows wants PNG
-            if mime_type.starts_with("image/png") {
-                debug!("PNG to PNG - pass through");
-                portal_data
-            } else {
-                debug!("Unsupported conversion to PNG from {}", mime_type);
-                portal_data
-            }
-        } else {
-            debug!(
-                "Format {} - pass through {} bytes",
-                format_id,
-                portal_data.len()
-            );
-            portal_data
         };
 
         let data_len = rdp_data.len();
@@ -647,37 +455,46 @@ impl ClipboardOrchestrator {
         Ok(())
     }
 
-    /// Pre-populate an eager clipboard source with file URIs when the remote
-    /// sends its file list ([MS-RDPECLIP] 2.2.5.2), surfaced via IronRDP's
-    /// `on_remote_file_list`. This is the Windows → Linux file paste path for
-    /// synchronous data-control clipboards (e.g. COSMIC / `ext-data-control`),
-    /// whose `send` handler serves from pre-loaded data and cannot fetch on
-    /// demand. On-demand providers (GNOME/KDE) skip this and render lazily via
-    /// their SelectionWrite path.
+    /// The remote's file list ([MS-RDPECLIP] 2.2.5.2), surfaced via IronRDP's
+    /// `on_remote_file_list`, is the answer to our pending FileGroupDescriptorW
+    /// request: IronRDP delivers it here, not as a FormatDataResponse. Stages
+    /// the files and answers that request; returns whether it answered one.
     pub(super) async fn handle_rdp_remote_file_list(
         files: Vec<lamco_rdp_clipboard::RemoteFileMetadata>,
         clip_data_id: Option<u32>,
         clipboard_provider: &SharedClipboardProvider,
+        pending_portal_requests: &PendingPortalRequests,
         file_transfer_backend: &Arc<
             tokio::sync::RwLock<Box<dyn crate::clipboard::file_transfer::FileTransferBackend>>,
         >,
         server_event_sender: &ServerEventSender,
         transfer_data_cache: &Arc<RwLock<HashMap<String, Vec<u8>>>>,
-    ) -> Result<()> {
-        let provider_opt = clipboard_provider.read().await;
-        let Some(provider) = provider_opt.as_ref() else {
-            return Ok(());
+    ) -> Result<bool> {
+        let Some(provider) = clipboard_provider.read().await.clone() else {
+            return Ok(false);
         };
-        if !provider.requires_upfront_data() || files.is_empty() {
-            return Ok(());
+        if files.is_empty() {
+            return Ok(false);
         }
+
+        let request = {
+            let mut pending = pending_portal_requests.write().await;
+            let wants_files = pending.front().is_some_and(|(_, mime, _)| {
+                mime == "text/uri-list" || mime == "x-special/gnome-copied-files"
+            });
+            if wants_files {
+                pending.pop_front()
+            } else {
+                None
+            }
+        };
+        let Some((serial, requested_mime, _)) = request else {
+            return Ok(false);
+        };
 
         use lamco_clipboard_core::sanitize::sanitize_filename_for_linux;
 
-        use crate::clipboard::file_transfer::{
-            PrepareResult, TransferFileDescriptor, generate_gnome_copied_files_content,
-            generate_uri_list_content,
-        };
+        use crate::clipboard::file_transfer::TransferFileDescriptor;
 
         let transfer_descriptors: Vec<TransferFileDescriptor> = files
             .iter()
@@ -690,50 +507,18 @@ impl ClipboardOrchestrator {
             })
             .collect();
 
-        let sender = match server_event_sender.read().await.as_ref() {
-            Some(s) => s.clone(),
-            None => {
-                warn!("RemoteFileList: ServerEvent sender not available");
-                return Ok(());
-            }
-        };
-
-        let backend = file_transfer_backend.read().await;
-        match backend
-            .prepare_files(&transfer_descriptors, 0, &sender)
-            .await?
-        {
-            PrepareResult::Ready(paths) => {
-                let urilist_bytes = generate_uri_list_content(&paths).into_bytes();
-                let gnome_bytes = generate_gnome_copied_files_content(&paths).into_bytes();
-                if let Err(e) = provider
-                    .provide_data("text/uri-list", urilist_bytes.clone())
-                    .await
-                {
-                    warn!("RemoteFileList: provide text/uri-list failed: {e}");
-                }
-                if let Err(e) = provider
-                    .provide_data("x-special/gnome-copied-files", gnome_bytes.clone())
-                    .await
-                {
-                    warn!("RemoteFileList: provide gnome-copied-files failed: {e}");
-                }
-                info!(
-                    "RemoteFileList: provided {} file URI(s) to eager clipboard source",
-                    paths.len()
-                );
-                let mut cache = transfer_data_cache.write().await;
-                cache.insert("text/uri-list".to_string(), urilist_bytes);
-                cache.insert("x-special/gnome-copied-files".to_string(), gnome_bytes);
-            }
-            PrepareResult::Pending => {
-                warn!("RemoteFileList: staging backend pending; eager source needs upfront data");
-            }
-            PrepareResult::Failed(reason) => {
-                error!("RemoteFileList: prepare_files failed: {reason}");
-            }
-        }
-        Ok(())
+        stage_remote_files(
+            transfer_descriptors,
+            serial,
+            &requested_mime,
+            Some(&provider),
+            pending_portal_requests,
+            file_transfer_backend,
+            server_event_sender,
+            transfer_data_cache,
+        )
+        .await?;
+        Ok(true)
     }
 
     /// Handle FileGroupDescriptorW request from Windows (Linux → Windows file transfer)
@@ -786,13 +571,13 @@ impl ClipboardOrchestrator {
             }
         };
 
-        let mut file_paths = parse_file_uris(&uri_data);
-        let before = file_paths.len();
-        file_paths.retain(|p| !crate::clipboard::file_transfer::is_stale_foreign_fuse_path(p));
-        if file_paths.len() != before {
+        let crate::clipboard::file_transfer::ResolvedFileUris {
+            paths: file_paths,
+            dead_fuse,
+        } = crate::clipboard::file_transfer::resolve_file_uris(&uri_data);
+        if dead_fuse > 0 {
             debug!(
-                "Dropped {} stale FUSE path(s) from a prior server instance",
-                before - file_paths.len()
+                "Dropped {dead_fuse} FUSE path(s) that are gone (another server instance, or already cleared)"
             );
         }
 
@@ -891,8 +676,6 @@ impl ClipboardOrchestrator {
         _transfer_engine: &TransferEngine,
         clipboard_provider: &SharedClipboardProvider,
         pending_portal_requests: &PendingPortalRequests,
-        pending_eager_fetches: &PendingEagerFetches,
-        config: &ClipboardOrchestratorConfig,
         file_transfer_backend: &Arc<
             tokio::sync::RwLock<Box<dyn crate::clipboard::file_transfer::FileTransferBackend>>,
         >,
@@ -937,113 +720,6 @@ impl ClipboardOrchestrator {
             data.len()
         );
 
-        // Eager fetch for data-control: provide data upfront instead of completing a transfer
-        if serial == EAGER_FETCH_SERIAL {
-            let provider = provider_opt.as_ref().expect("provider checked above");
-
-            if requested_mime == "text/plain" {
-                // Convert UTF-16LE from CF_UNICODETEXT to UTF-8
-                if data.len() >= 2 {
-                    let utf16_data: Vec<u16> = data
-                        .chunks_exact(2)
-                        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
-                        .take_while(|&c| c != 0)
-                        .collect();
-
-                    let text = String::from_utf16_lossy(&utf16_data);
-                    let sanitized = sanitize_text_for_linux(&text);
-                    let utf8_bytes = sanitized.as_bytes().to_vec();
-
-                    info!(
-                        "Eager fetch: {} UTF-16 chars → {} UTF-8 bytes for data-control source",
-                        utf16_data.len(),
-                        utf8_bytes.len()
-                    );
-
-                    // Also populate transfer_data_cache, mirroring the file-transfer
-                    // eager path below: the `remote_owns_selection` read-back serves
-                    // straight from this cache, so a get-clipboard immediately after
-                    // this set works without round-tripping to the compositor (which
-                    // would fail outright on providers that refuse to read back a
-                    // selection they don't currently own).
-                    {
-                        let mut cache = transfer_data_cache.write().await;
-                        cache.insert("text/plain".to_string(), utf8_bytes.clone());
-                        cache.insert("text/plain;charset=utf-8".to_string(), utf8_bytes.clone());
-                    }
-
-                    // Provide under both bare and charset-qualified MIME types so the
-                    // compositor finds data regardless of which key it requests via `send`
-                    if let Err(e) = provider
-                        .provide_data("text/plain", utf8_bytes.clone())
-                        .await
-                    {
-                        warn!("Failed to provide eager-fetched text to data-control: {e}");
-                    }
-                    if let Err(e) = provider
-                        .provide_data("text/plain;charset=utf-8", utf8_bytes)
-                        .await
-                    {
-                        warn!("Failed to provide eager-fetched text (charset): {e}");
-                    }
-                } else {
-                    debug!(
-                        "Eager fetch: data too small ({} bytes), skipping",
-                        data.len()
-                    );
-                }
-            } else if requested_mime.starts_with("eager-html:") {
-                match converter.cf_html_to_html(&data) {
-                    Ok(html) => {
-                        info!(
-                            "Eager fetch: decoded {} bytes of CF_HTML for data-control source",
-                            html.len()
-                        );
-                        if let Err(e) = provider.provide_data("text/html", html.into_bytes()).await
-                        {
-                            warn!("Failed to provide eager-fetched HTML to data-control: {e}");
-                        }
-                    }
-                    Err(e) => warn!("Failed to decode eager-fetched CF_HTML: {e}"),
-                }
-            } else if let Some(id_str) = requested_mime.strip_prefix("eager-image:") {
-                let format_id: u32 = id_str.parse().unwrap_or_default();
-                match decode_eager_image(format_id, &data, config.max_data_size) {
-                    EagerImageDecode::Publish { mime, bytes } => {
-                        info!(
-                            "Eager fetch: {} bytes decoded for data-control image source ({mime})",
-                            bytes.len()
-                        );
-                        if let Err(e) = provider.provide_data(mime, bytes).await {
-                            warn!("Failed to provide eager-fetched image to data-control: {e}");
-                        }
-                    }
-                    EagerImageDecode::TooLarge { size } => debug!(
-                        "Eager fetch: decoded image is {size} bytes, over max_data_size \
-                         ({}) - not publishing to data-control",
-                        config.max_data_size
-                    ),
-                    EagerImageDecode::Unsupported => {
-                        warn!("Failed to decode eager-fetched image (format {format_id})");
-                    }
-                }
-            }
-
-            // Chain the next queued eager fetch, if any (IronRDP only supports one
-            // outstanding data request at a time).
-            if let Some(next) = pending_eager_fetches.write().await.pop_front() {
-                Self::fire_eager_fetch(
-                    next,
-                    pending_portal_requests,
-                    pending_eager_fetches,
-                    server_event_sender,
-                )
-                .await;
-            }
-
-            return Ok(());
-        }
-
         // Special handling for file transfer formats
         if requested_mime == "text/uri-list" || requested_mime == "x-special/gnome-copied-files" {
             info!(
@@ -1069,7 +745,7 @@ impl ClipboardOrchestrator {
 
                     use lamco_clipboard_core::sanitize::sanitize_filename_for_linux;
 
-                    use crate::clipboard::file_transfer::{PrepareResult, TransferFileDescriptor};
+                    use crate::clipboard::file_transfer::TransferFileDescriptor;
 
                     let transfer_descriptors: Vec<TransferFileDescriptor> = descriptors
                         .iter()
@@ -1082,109 +758,17 @@ impl ClipboardOrchestrator {
                         })
                         .collect();
 
-                    let sender = match server_event_sender.read().await.as_ref() {
-                        Some(s) => s.clone(),
-                        None => {
-                            error!("ServerEvent sender not available");
-                            if let Some(ref provider) = provider_opt {
-                                let _ = provider
-                                    .complete_transfer(serial, &requested_mime, vec![], false)
-                                    .await;
-                            }
-                            return Ok(());
-                        }
-                    };
-
-                    let backend = file_transfer_backend.read().await;
-                    match backend
-                        .prepare_files(&transfer_descriptors, serial, &sender)
-                        .await?
-                    {
-                        PrepareResult::Ready(paths) => {
-                            // GNOME announces both text/uri-list and x-special/gnome-copied-files
-                            // and its clipboard-manager poll loop fires SelectionTransfers that
-                            // race the user's actual paste. Unlike the generic-data path below,
-                            // this branch used to answer only the serial that triggered the RDP
-                            // fetch and return — leaving the paste's serial unanswered, so Files
-                            // pasted nothing. Answer every pending file-MIME serial from the same
-                            // data and cache both variants for GNOME's subsequent requests.
-                            use crate::clipboard::file_transfer::{
-                                generate_gnome_copied_files_content, generate_uri_list_content,
-                            };
-                            let gnome_bytes =
-                                generate_gnome_copied_files_content(&paths).into_bytes();
-                            let urilist_bytes = generate_uri_list_content(&paths).into_bytes();
-                            let content_for = |mime: &str| match mime {
-                                "text/uri-list" => Some(urilist_bytes.clone()),
-                                "x-special/gnome-copied-files" => Some(gnome_bytes.clone()),
-                                _ => None,
-                            };
-
-                            if let Some(ref provider) = provider_opt {
-                                let first = content_for(&requested_mime)
-                                    .unwrap_or_else(|| gnome_bytes.clone());
-                                provider
-                                    .complete_transfer(serial, &requested_mime, first, true)
-                                    .await?;
-
-                                let others: Vec<(u32, String)> = {
-                                    let mut pending = pending_portal_requests.write().await;
-                                    let drained = pending
-                                        .iter()
-                                        .filter(|(s, _, _)| *s != serial)
-                                        .map(|(s, m, _)| (*s, m.clone()))
-                                        .collect();
-                                    pending.clear();
-                                    drained
-                                };
-                                for (other_serial, other_mime) in others {
-                                    let result = match content_for(&other_mime) {
-                                        Some(bytes) => {
-                                            provider
-                                                .complete_transfer(
-                                                    other_serial,
-                                                    &other_mime,
-                                                    bytes,
-                                                    true,
-                                                )
-                                                .await
-                                        }
-                                        None => {
-                                            provider
-                                                .complete_transfer(
-                                                    other_serial,
-                                                    &other_mime,
-                                                    vec![],
-                                                    false,
-                                                )
-                                                .await
-                                        }
-                                    };
-                                    if let Err(e) = result {
-                                        warn!(
-                                            "Failed to answer pending serial {other_serial}: {e}"
-                                        );
-                                    }
-                                }
-                            }
-
-                            let mut cache = transfer_data_cache.write().await;
-                            cache.insert("x-special/gnome-copied-files".to_string(), gnome_bytes);
-                            cache.insert("text/uri-list".to_string(), urilist_bytes);
-                        }
-                        PrepareResult::Pending => {
-                            // Staging backend will notify via event channel
-                        }
-                        PrepareResult::Failed(reason) => {
-                            error!("File transfer backend failed: {}", reason);
-                            if let Some(ref provider) = provider_opt {
-                                let _ = provider
-                                    .complete_transfer(serial, &requested_mime, vec![], false)
-                                    .await;
-                            }
-                        }
-                    }
-                    return Ok(());
+                    return stage_remote_files(
+                        transfer_descriptors,
+                        serial,
+                        &requested_mime,
+                        provider_opt.as_ref(),
+                        pending_portal_requests,
+                        file_transfer_backend,
+                        server_event_sender,
+                        transfer_data_cache,
+                    )
+                    .await;
                 }
                 Err(e) => {
                     error!("Failed to parse FileGroupDescriptorW: {:?}", e);
@@ -1193,86 +777,13 @@ impl ClipboardOrchestrator {
             }
         }
 
-        let portal_data = if requested_mime.starts_with("image/png") {
-            // Portal wants PNG, Windows sent DIB or DIBV5
-            // Auto-detect format based on header size
-            if data.len() >= 4 {
-                let header_size = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                match header_size {
-                    124 => {
-                        // DIBV5 format with alpha channel
-                        trace!(" Converting DIBV5 to PNG for Portal (with alpha)");
-                        lamco_clipboard_core::image::dibv5_to_png(&data).map_err(|e| {
-                            error!("DIBV5 to PNG conversion failed: {}", e);
-                            ClipboardError::Core(e)
-                        })?
-                    }
-                    40 => {
-                        // Standard DIB format
-                        trace!(" Converting DIB to PNG for Portal");
-                        lamco_clipboard_core::image::dib_to_png(&data).map_err(|e| {
-                            error!("DIB to PNG conversion failed: {}", e);
-                            ClipboardError::Core(e)
-                        })?
-                    }
-                    _ => {
-                        // Unknown header size, try DIBV5 parser which handles both
-                        debug!(
-                            "Unknown bitmap header size {}, trying auto-detect",
-                            header_size
-                        );
-                        lamco_clipboard_core::image::dibv5_to_png(&data).map_err(|e| {
-                            error!("Bitmap to PNG conversion failed: {}", e);
-                            ClipboardError::Core(e)
-                        })?
-                    }
-                }
-            } else {
-                error!(
-                    "Image data too small for bitmap header: {} bytes",
-                    data.len()
-                );
-                return Err(ClipboardError::Core(
-                    lamco_clipboard_core::ClipboardError::ImageDecode(
-                        "Data too small for bitmap".to_string(),
-                    ),
-                ));
-            }
-        } else if requested_mime.starts_with("image/jpeg") {
-            // Portal wants JPEG, Windows sent DIB or DIBV5
-            if data.len() >= 4 {
-                let header_size = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                if header_size == 124 {
-                    trace!(" Converting DIBV5 to JPEG for Portal");
-                    lamco_clipboard_core::image::dibv5_to_jpeg(&data).map_err(|e| {
-                        error!("DIBV5 to JPEG conversion failed: {}", e);
-                        ClipboardError::Core(e)
-                    })?
-                } else {
-                    trace!(" Converting DIB to JPEG for Portal");
-                    lamco_clipboard_core::image::dib_to_jpeg(&data).map_err(|e| {
-                        error!("DIB to JPEG conversion failed: {}", e);
-                        ClipboardError::Core(e)
-                    })?
-                }
-            } else {
-                error!(
-                    "Image data too small for bitmap header: {} bytes",
-                    data.len()
-                );
-                return Err(ClipboardError::Core(
-                    lamco_clipboard_core::ClipboardError::ImageDecode(
-                        "Data too small for bitmap".to_string(),
-                    ),
-                ));
-            }
-        } else if requested_mime.starts_with("image/bmp")
+        let portal_data = if requested_mime.starts_with("image/png")
+            || requested_mime.starts_with("image/jpeg")
+            || requested_mime.starts_with("image/bmp")
             || requested_mime.starts_with("image/x-bmp")
         {
-            // Portal wants BMP, Windows sent DIB
-            trace!(" Converting DIB to BMP for Portal");
-            lamco_clipboard_core::image::dib_to_bmp(&data).map_err(|e| {
-                error!("DIB to BMP conversion failed: {}", e);
+            client_image_as(&requested_mime, &data).map_err(|e| {
+                error!("Converting the client's image to {requested_mime} failed: {e}");
                 ClipboardError::Core(e)
             })?
         } else if requested_mime == "text/rtf" || requested_mime == "application/rtf" {
@@ -1328,7 +839,9 @@ impl ClipboardOrchestrator {
             // MIME may have charset suffix like "text/plain;charset=utf-8"
             // Convert UTF-16LE to UTF-8 with line ending conversion
             let utf16_data: Vec<u16> = data
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
                 .take_while(|&c| c != 0) // Stop at null terminator
                 .collect();
@@ -1348,7 +861,7 @@ impl ClipboardOrchestrator {
                 utf8_bytes.len()
             );
             if !sanitized.is_empty() {
-                debug!("Text preview: {:?}", &sanitized[..sanitized.len().min(50)]);
+                debug!("Text preview: {:?}", char_preview(&sanitized, 50));
             }
             utf8_bytes
         } else {
@@ -1380,6 +893,10 @@ impl ClipboardOrchestrator {
                     .write()
                     .await
                     .insert(requested_mime.clone(), portal_data);
+
+                if provider.wants_every_offered_format() {
+                    return Ok(());
+                }
 
                 // Cancel unfulfilled requests (apps send multiple MIME requests per paste)
                 let mut pending = pending_portal_requests.write().await;
@@ -1444,7 +961,16 @@ impl ClipboardOrchestrator {
                         .complete_transfer(*serial, mime_type, vec![], false)
                         .await
                     {
-                        warn!("Failed to notify provider of transfer failure: {:#}", e);
+                        // A client that answers after the compositor gave up on
+                        // the transfer (a refused 1 MB paste can take 20 s) finds
+                        // the serial already gone. Mutter only says so in the
+                        // D-Bus error text; nothing is left to fail.
+                        let e = format!("{e:#}");
+                        if e.contains("doesn't match any transfer request") {
+                            debug!("Transfer {serial} already abandoned by the compositor: {e}");
+                        } else {
+                            warn!("Failed to notify provider of transfer failure: {e}");
+                        }
                     }
                 }
             }
@@ -1458,83 +984,456 @@ impl ClipboardOrchestrator {
     }
 }
 
-/// Outcome of decoding an eagerly-fetched image for the data-control clipboard source.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum EagerImageDecode {
-    /// Decoded successfully and within `max_data_size` — publish under `mime`.
-    Publish { mime: &'static str, bytes: Vec<u8> },
-    /// Decoded successfully but exceeds `max_data_size` — deliberately not published.
-    TooLarge { size: usize },
-    /// Unrecognized format ID, or the source bytes failed to decode.
-    Unsupported,
+/// Truncate `s` to its first `max_chars` Unicode scalar values for a debug-log preview.
+///
+/// Must truncate by char count, not byte offset: pasted text routinely contains
+/// multi-byte UTF-8 (accented letters, curly quotes, em-dashes from Windows-side
+/// autocorrect). A fixed byte-offset slice (`&s[..N]`) panics with "byte index N
+/// is not a char boundary" whenever that offset lands mid-character. That panic
+/// previously killed the clipboard event-processor task outright (bare
+/// `tokio::spawn`, no panic hook, no stored `JoinHandle`), permanently breaking
+/// clipboard for the rest of the session: the task's `event_rx` was dropped, so
+/// every later provider event forwarded into it failed with "channel closed".
+fn char_preview(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
 }
 
-/// Decode an eagerly-fetched RDP image format into what the data-control source should
-/// publish, applying the `max_data_size` cap. Pure function, no I/O, so the size-cap
-/// behavior is directly testable without the full clipboard orchestrator.
-fn decode_eager_image(format_id: u32, data: &[u8], max_data_size: usize) -> EagerImageDecode {
-    let converted = match format_id {
-        CF_DIB => dib_to_png(data).ok(),
-        CF_DIBV5 => dibv5_to_png(data).ok(),
-        CF_PNG | CF_JPEG | CF_GIF => Some(data.to_vec()),
-        _ => None,
-    };
+/// The richest image type the local selection offers, for a CF_DIB/CF_DIBV5
+/// request. `None` when it offers no image type we can convert.
+fn image_source_mime(offered: &[String]) -> Option<&str> {
+    const PREFERENCE: [&str; 5] = [
+        "image/png",
+        "image/jpeg",
+        "image/bmp",
+        "image/x-bmp",
+        "image/gif",
+    ];
+    PREFERENCE
+        .into_iter()
+        .find_map(|wanted| offered.iter().find(|m| m.as_str() == wanted))
+        .map(String::as_str)
+}
 
-    match converted {
-        Some(bytes) if bytes.len() <= max_data_size => {
-            let mime = match format_id {
-                CF_JPEG => "image/jpeg",
-                CF_GIF => "image/gif",
-                _ => "image/png",
-            };
-            EagerImageDecode::Publish { mime, bytes }
+/// Convert Linux clipboard bytes to the RDP format the remote asked for.
+fn convert_for_rdp(
+    format_id: u32,
+    mime_type: &str,
+    portal_data: Vec<u8>,
+    converter: &FormatConverter,
+) -> Result<Vec<u8>> {
+    let rdp_data = if mime_type.starts_with("text/html") {
+        // "HTML Format" is a registered format with a session-assigned id,
+        // so match on the MIME. Clients parse the CF_HTML header offsets
+        // and reject bare HTML.
+        wrap_cf_html(converter, portal_data)?
+    } else if format_id == 13 {
+        // CF_UNICODETEXT - Convert UTF-8 to UTF-16LE with line ending conversion
+        let text = String::from_utf8_lossy(&portal_data);
+        // Sanitize text for Windows: LF → CRLF, remove null bytes
+        let sanitized = sanitize_text_for_windows(&text);
+        let utf16: Vec<u16> = sanitized.encode_utf16().collect();
+        let mut bytes = Vec::with_capacity(utf16.len() * 2 + 2);
+        for c in utf16 {
+            bytes.extend_from_slice(&c.to_le_bytes());
         }
-        Some(bytes) => EagerImageDecode::TooLarge { size: bytes.len() },
-        None => EagerImageDecode::Unsupported,
+        bytes.extend_from_slice(&[0, 0]); // Null terminator
+        debug!(
+            "Converted UTF-8 ({} bytes) to UTF-16LE ({} bytes) with CRLF line endings",
+            portal_data.len(),
+            bytes.len()
+        );
+        bytes
+    } else if format_id == 8 {
+        // CF_DIB - Windows wants DIB, Portal has image format
+        if mime_type.starts_with("image/png") {
+            trace!(" Converting PNG to DIB for Windows");
+            lamco_clipboard_core::image::png_to_dib(&portal_data).map_err(ClipboardError::Core)?
+        } else if mime_type.starts_with("image/jpeg") {
+            trace!(" Converting JPEG to DIB for Windows");
+            lamco_clipboard_core::image::jpeg_to_dib(&portal_data).map_err(ClipboardError::Core)?
+        } else if mime_type.starts_with("image/bmp") || mime_type.starts_with("image/x-bmp") {
+            trace!(" Converting BMP to DIB for Windows");
+            lamco_clipboard_core::image::bmp_to_dib(&portal_data).map_err(ClipboardError::Core)?
+        } else {
+            debug!("Image MIME {mime_type} has no dedicated DIB path, detecting from content");
+            lamco_clipboard_core::image::any_to_dib(&portal_data).map_err(ClipboardError::Core)?
+        }
+    } else if format_id == 17 {
+        // CF_DIBV5 - Windows wants DIBV5 with alpha channel support
+        if mime_type.starts_with("image/png") {
+            trace!(" Converting PNG to DIBV5 for Windows (with alpha)");
+            lamco_clipboard_core::image::png_to_dibv5(&portal_data).map_err(ClipboardError::Core)?
+        } else if mime_type.starts_with("image/jpeg") {
+            trace!(" Converting JPEG to DIBV5 for Windows");
+            lamco_clipboard_core::image::jpeg_to_dibv5(&portal_data)
+                .map_err(ClipboardError::Core)?
+        } else {
+            debug!("Image MIME {mime_type} has no dedicated DIBV5 path, detecting from content");
+            lamco_clipboard_core::image::any_to_dibv5(&portal_data).map_err(ClipboardError::Core)?
+        }
+    } else if format_id == 0xD011 {
+        // CF_PNG - Windows wants PNG
+        if mime_type.starts_with("image/png") {
+            debug!("PNG to PNG - pass through");
+            portal_data
+        } else {
+            debug!("Unsupported conversion to PNG from {}", mime_type);
+            portal_data
+        }
+    } else {
+        debug!(
+            "Format {} - pass through {} bytes",
+            format_id,
+            portal_data.len()
+        );
+        portal_data
+    };
+    Ok(rdp_data)
+}
+
+/// Wraps Linux `text/html` in the CF_HTML header Windows clipboard readers
+/// expect. Data that already carries the header passes through unchanged.
+fn wrap_cf_html(converter: &FormatConverter, html: Vec<u8>) -> Result<Vec<u8>> {
+    if html.starts_with(b"Version:") {
+        return Ok(html);
+    }
+    let text = String::from_utf8_lossy(&html);
+    converter
+        .html_to_cf_html(&text)
+        .map_err(ClipboardError::Core)
+}
+
+#[cfg(test)]
+mod char_preview_tests {
+    use super::char_preview;
+
+    #[test]
+    fn truncates_by_char_count() {
+        assert_eq!(char_preview("hello world", 5), "hello");
+    }
+
+    #[test]
+    fn shorter_than_limit_is_returned_whole() {
+        assert_eq!(char_preview("hi", 50), "hi");
+    }
+
+    #[test]
+    fn multibyte_char_straddling_the_old_byte_offset_does_not_panic() {
+        // 49 ASCII bytes, then a 3-byte char (an em-dash) whose byte range is
+        // 49..52 -- straddling the old fixed byte-offset-50 slice exactly the
+        // way live Windows-clipboard text did. The old `&s[..s.len().min(50)]`
+        // panicked here with "byte index 50 is not a char boundary".
+        let s = format!("{}—{}", "a".repeat(49), "more text after the dash");
+        let preview = char_preview(&s, 50);
+        assert_eq!(preview.chars().count(), 50);
+        assert!(preview.starts_with(&"a".repeat(49)));
     }
 }
 
 #[cfg(test)]
-mod eager_fetch_tests {
-    use super::{CF_DIB, CF_GIF, CF_JPEG, CF_PNG, EagerImageDecode, decode_eager_image};
+mod cf_html_tests {
+    use lamco_clipboard_core::FormatConverter;
+
+    use super::wrap_cf_html;
 
     #[test]
-    fn passthrough_formats_publish_under_cap() {
-        let data = vec![0xFFu8; 10];
-        for (format_id, mime) in [
-            (CF_PNG, "image/png"),
-            (CF_JPEG, "image/jpeg"),
-            (CF_GIF, "image/gif"),
-        ] {
-            let decoded = decode_eager_image(format_id, &data, 1024);
-            assert_eq!(
-                decoded,
-                EagerImageDecode::Publish {
-                    mime,
-                    bytes: data.clone()
+    fn bare_html_gets_a_header_whose_fragment_is_the_original() {
+        let converter = FormatConverter::new();
+        let html = b"<b>MARK</b> text".to_vec();
+        let wrapped = wrap_cf_html(&converter, html.clone()).unwrap();
+        assert!(wrapped.starts_with(b"Version:0.9\r\nStartHTML:"));
+        let fragment = converter.cf_html_to_html(&wrapped).unwrap();
+        assert_eq!(fragment.as_bytes(), html.as_slice());
+    }
+
+    #[test]
+    fn existing_cf_html_is_not_wrapped_twice() {
+        let converter = FormatConverter::new();
+        let once = converter.html_to_cf_html("<i>x</i>").unwrap();
+        assert_eq!(wrap_cf_html(&converter, once.clone()).unwrap(), once);
+    }
+}
+
+/// Answer a paste of the client's files with their local paths, and every
+/// other pending file-MIME request with the same data.
+///
+/// GNOME announces both text/uri-list and x-special/gnome-copied-files and its
+/// clipboard-manager poll loop fires SelectionTransfers that race the user's
+/// actual paste. Answering only the serial that triggered the RDP fetch left
+/// the paste's serial unanswered, so Files pasted nothing. Both variants are
+/// cached for GNOME's later requests. The FUSE backend's paths come straight
+/// from `prepare_files`; the staging backend's come with its FilesReady event
+/// once the files are downloaded.
+pub(super) async fn answer_file_paste(
+    paths: &[std::path::PathBuf],
+    serial: u32,
+    requested_mime: &str,
+    provider_opt: Option<&Arc<dyn crate::clipboard::provider::ClipboardProvider>>,
+    pending_portal_requests: &PendingPortalRequests,
+    transfer_data_cache: &Arc<RwLock<HashMap<String, Vec<u8>>>>,
+) -> Result<()> {
+    use crate::clipboard::file_transfer::{
+        generate_gnome_copied_files_content, generate_uri_list_content,
+    };
+    let gnome_bytes = generate_gnome_copied_files_content(paths).into_bytes();
+    let urilist_bytes = generate_uri_list_content(paths).into_bytes();
+    let content_for = |mime: &str| match mime {
+        "text/uri-list" => Some(urilist_bytes.clone()),
+        "x-special/gnome-copied-files" => Some(gnome_bytes.clone()),
+        _ => None,
+    };
+
+    if let Some(provider) = provider_opt {
+        let first = content_for(requested_mime).unwrap_or_else(|| gnome_bytes.clone());
+        provider
+            .complete_transfer(serial, requested_mime, first, true)
+            .await?;
+
+        let others: Vec<(u32, String)> = {
+            let mut pending = pending_portal_requests.write().await;
+            let drained = pending
+                .iter()
+                .filter(|(s, _, _)| *s != serial)
+                .map(|(s, m, _)| (*s, m.clone()))
+                .collect();
+            pending.clear();
+            drained
+        };
+        for (other_serial, other_mime) in others {
+            let result = match content_for(&other_mime) {
+                Some(bytes) => {
+                    provider
+                        .complete_transfer(other_serial, &other_mime, bytes, true)
+                        .await
                 }
-            );
+                None => {
+                    provider
+                        .complete_transfer(other_serial, &other_mime, vec![], false)
+                        .await
+                }
+            };
+            if let Err(e) = result {
+                warn!("Failed to answer pending serial {other_serial}: {e}");
+            }
         }
     }
 
-    #[test]
-    fn passthrough_over_cap_is_not_published() {
-        let data = vec![0xFFu8; 100];
-        let decoded = decode_eager_image(CF_PNG, &data, 10);
-        assert_eq!(decoded, EagerImageDecode::TooLarge { size: 100 });
+    let mut cache = transfer_data_cache.write().await;
+    cache.insert("x-special/gnome-copied-files".to_string(), gnome_bytes);
+    cache.insert("text/uri-list".to_string(), urilist_bytes);
+    Ok(())
+}
+
+/// Stage a remote file list for local paste (FUSE or staging backend) and
+/// answer every pending file-MIME request from it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "orchestrator dispatches with shared state refs"
+)]
+async fn stage_remote_files(
+    transfer_descriptors: Vec<crate::clipboard::file_transfer::TransferFileDescriptor>,
+    serial: u32,
+    requested_mime: &str,
+    provider_opt: Option<&Arc<dyn crate::clipboard::provider::ClipboardProvider>>,
+    pending_portal_requests: &PendingPortalRequests,
+    file_transfer_backend: &Arc<
+        tokio::sync::RwLock<Box<dyn crate::clipboard::file_transfer::FileTransferBackend>>,
+    >,
+    server_event_sender: &ServerEventSender,
+    transfer_data_cache: &Arc<RwLock<HashMap<String, Vec<u8>>>>,
+) -> Result<()> {
+    use crate::clipboard::file_transfer::PrepareResult;
+
+    let sender = match server_event_sender.read().await.as_ref() {
+        Some(s) => s.clone(),
+        None => {
+            error!("ServerEvent sender not available");
+            if let Some(provider) = provider_opt {
+                let _ = provider
+                    .complete_transfer(serial, requested_mime, vec![], false)
+                    .await;
+            }
+            return Ok(());
+        }
+    };
+
+    let backend = file_transfer_backend.read().await;
+    match backend
+        .prepare_files(&transfer_descriptors, serial, &sender)
+        .await?
+    {
+        PrepareResult::Ready(paths) => {
+            answer_file_paste(
+                &paths,
+                serial,
+                requested_mime,
+                provider_opt,
+                pending_portal_requests,
+                transfer_data_cache,
+            )
+            .await?;
+        }
+        PrepareResult::Pending => {
+            // The staging backend downloads in the background and reports the
+            // result as a FileTransfer event, which answers this paste; it needs
+            // the MIME type the paste asked for to do so.
+            backend.note_requested_mime(serial, requested_mime);
+        }
+        PrepareResult::Failed(reason) => {
+            error!("File transfer backend failed: {}", reason);
+            if let Some(provider) = provider_opt {
+                let _ = provider
+                    .complete_transfer(serial, requested_mime, vec![], false)
+                    .await;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod image_source_tests {
+    use super::image_source_mime;
+
+    fn offer(types: &[&str]) -> Vec<String> {
+        types.iter().map(|t| (*t).to_string()).collect()
     }
 
     #[test]
-    fn unknown_format_id_is_unsupported() {
-        let data = vec![0xFFu8; 10];
-        let decoded = decode_eager_image(0xDEAD_u32, &data, 1024);
-        assert_eq!(decoded, EagerImageDecode::Unsupported);
+    fn prefers_png_when_several_image_types_are_offered() {
+        let offered = offer(&["text/plain", "image/jpeg", "image/png"]);
+        assert_eq!(image_source_mime(&offered), Some("image/png"));
     }
 
     #[test]
-    fn invalid_dib_bytes_are_unsupported_not_a_panic() {
-        // Too short to be a valid DIB header — must fail decode cleanly, not panic.
-        let decoded = decode_eager_image(CF_DIB, &[0x01, 0x02], 1024);
-        assert_eq!(decoded, EagerImageDecode::Unsupported);
+    fn jpeg_only_selection_is_read_as_jpeg() {
+        assert_eq!(
+            image_source_mime(&offer(&["image/jpeg"])),
+            Some("image/jpeg")
+        );
+    }
+
+    #[test]
+    fn bmp_only_selection_is_read_as_bmp() {
+        assert_eq!(image_source_mime(&offer(&["image/bmp"])), Some("image/bmp"));
+    }
+
+    #[test]
+    fn no_image_type_offered() {
+        assert_eq!(
+            image_source_mime(&offer(&["text/plain", "image/webp"])),
+            None
+        );
+    }
+}
+
+/// The image a client sent for a paste, in the form the desktop asked for.
+///
+/// A client answers with a device-independent bitmap (CF_DIB or CF_DIBV5) or, where it
+/// registered "image/png" or "image/jpeg" as formats of its own (FreeRDP and Remmina do), with
+/// the encoded file itself. Which of them arrived is read from the data: Taking a JPEG file
+/// for a bitmap because JPEG was asked for failed with "DIB header larger than data" (GitHub
+/// issue #85).
+///
+/// Only a 124-byte header goes to the DIBV5 parser. Every other size is a plain bitmap header
+/// with fields added after the first 40 bytes (Remmina sends the 108-byte BITMAPV4HEADER), which
+/// the DIB parser reads and the DIBV5 parser refused.
+fn client_image_as(
+    requested_mime: &str,
+    data: &[u8],
+) -> std::result::Result<Vec<u8>, lamco_clipboard_core::ClipboardError> {
+    use lamco_clipboard_core::image as bitmap;
+
+    const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    const JPEG_SIGNATURE: &[u8] = &[0xFF, 0xD8, 0xFF];
+    const DIBV5_HEADER_SIZE: u32 = 124;
+
+    let wants_png = requested_mime.starts_with("image/png");
+    let wants_jpeg = requested_mime.starts_with("image/jpeg");
+    let sent_png = data.starts_with(PNG_SIGNATURE);
+    let sent_jpeg = data.starts_with(JPEG_SIGNATURE);
+
+    if (sent_png && wants_png) || (sent_jpeg && wants_jpeg) {
+        return Ok(data.to_vec());
+    }
+    if sent_png || sent_jpeg {
+        let dib = bitmap::any_to_dib(data)?;
+        return if wants_png {
+            bitmap::dib_to_png(&dib)
+        } else if wants_jpeg {
+            bitmap::dib_to_jpeg(&dib)
+        } else {
+            bitmap::dib_to_bmp(&dib)
+        };
+    }
+
+    let Some(header_size) = data.first_chunk::<4>().map(|b| u32::from_le_bytes(*b)) else {
+        return Err(lamco_clipboard_core::ClipboardError::ImageDecode(
+            "Data too small for bitmap".to_string(),
+        ));
+    };
+    match (wants_png, wants_jpeg, header_size) {
+        (true, _, DIBV5_HEADER_SIZE) => bitmap::dibv5_to_png(data),
+        (true, _, _) => bitmap::dib_to_png(data),
+        (_, true, DIBV5_HEADER_SIZE) => bitmap::dibv5_to_jpeg(data),
+        (_, true, _) => bitmap::dib_to_jpeg(data),
+        _ => bitmap::dib_to_bmp(data),
+    }
+}
+
+#[cfg(test)]
+mod client_image_tests {
+    use super::client_image_as;
+
+    const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+    fn two_by_two_png() -> Vec<u8> {
+        let pixels = image::RgbaImage::from_fn(2, 2, |x, y| {
+            image::Rgba([(x * 200) as u8, (y * 200) as u8, 40, 255])
+        });
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(pixels)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("encode test PNG");
+        png
+    }
+
+    /// A bitmap as Remmina sends it: the 40-byte header's fields, then 68 more header bytes.
+    fn dib_with_v4_header() -> Vec<u8> {
+        let dib = lamco_clipboard_core::image::png_to_dib(&two_by_two_png()).expect("PNG to DIB");
+        assert_eq!(u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]), 40);
+        let mut v4 = Vec::with_capacity(dib.len() + 68);
+        v4.extend_from_slice(&108u32.to_le_bytes());
+        v4.extend_from_slice(&dib[4..40]);
+        v4.extend_from_slice(&[0u8; 68]);
+        v4.extend_from_slice(&dib[40..]);
+        v4
+    }
+
+    #[test]
+    fn a_bitmap_with_a_108_byte_header_becomes_a_png() {
+        let png = client_image_as("image/png", &dib_with_v4_header()).expect("V4 DIB to PNG");
+        assert!(png.starts_with(PNG_SIGNATURE));
+        let decoded = image::load_from_memory(&png).expect("decode").to_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 2));
+        assert_eq!(decoded.get_pixel(1, 1).0[..3], [200, 200, 40]);
+    }
+
+    #[test]
+    fn a_png_file_asked_for_as_png_is_passed_on_unchanged() {
+        let png = two_by_two_png();
+        assert_eq!(client_image_as("image/png", &png).expect("pass on"), png);
+    }
+
+    #[test]
+    fn a_jpeg_file_asked_for_as_jpeg_is_not_taken_for_a_bitmap() {
+        let jpeg = client_image_as("image/jpeg", &two_by_two_png()).expect("PNG to JPEG");
+        assert!(jpeg.starts_with(&[0xFF, 0xD8, 0xFF]));
+        assert_eq!(client_image_as("image/jpeg", &jpeg).expect("pass on"), jpeg);
+    }
+
+    #[test]
+    fn fewer_than_four_bytes_is_an_error_not_a_panic() {
+        assert!(client_image_as("image/png", &[40, 0]).is_err());
     }
 }

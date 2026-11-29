@@ -191,6 +191,19 @@ impl Default for DamageConfig {
 }
 
 impl DamageConfig {
+    /// Every changed pixel marks its tile dirty, and no region is too small to
+    /// report. For sources without capture noise, such as QEMU's framebuffer,
+    /// where the capture-tuned thresholds would drop a single typed character.
+    pub fn exact(tile_size: usize) -> Self {
+        Self {
+            tile_size,
+            diff_threshold: 0.0,
+            pixel_threshold: 0,
+            merge_distance: 32,
+            min_region_area: 1,
+        }
+    }
+
     pub fn low_bandwidth() -> Self {
         Self {
             tile_size: 32,        // Finer granularity
@@ -253,7 +266,7 @@ fn count_different_pixels_scalar(prev: &[u8], curr: &[u8], threshold: u8) -> u32
     let mut count = 0u32;
 
     // Process 4 bytes at a time (BGRA pixels)
-    for (p, c) in prev.chunks_exact(4).zip(curr.chunks_exact(4)) {
+    for (p, c) in prev.as_chunks::<4>().0.iter().zip(curr.as_chunks::<4>().0) {
         // Check if any channel differs by more than threshold
         let diff_b = (p[0] as i16 - c[0] as i16).unsigned_abs() as u8;
         let diff_g = (p[1] as i16 - c[1] as i16).unsigned_abs() as u8;
@@ -651,9 +664,7 @@ impl DamageDetector {
         let tile_pixels = (tile_size * tile_size) as u32;
         let diff_threshold_count = (tile_pixels as f32 * self.config.diff_threshold) as u32;
 
-        for flag in &mut self.tile_dirty {
-            *flag = false;
-        }
+        self.tile_dirty.fill(false);
 
         for ty in 0..self.tiles_y {
             for tx in 0..self.tiles_x {
@@ -741,7 +752,7 @@ mod tests {
 
     fn create_solid_frame(width: usize, height: usize, color: [u8; 4]) -> Vec<u8> {
         let mut data = vec![0u8; width * height * 4];
-        for pixel in data.chunks_exact_mut(4) {
+        for pixel in data.as_chunks_mut::<4>().0 {
             pixel.copy_from_slice(&color);
         }
         data

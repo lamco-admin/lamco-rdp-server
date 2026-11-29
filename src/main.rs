@@ -6,12 +6,27 @@ use anyhow::Result;
 use clap::Parser;
 use lamco_rdp_server::{config::Config, server::LamcoRdpServer};
 use tracing::{error, info, warn};
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{Layer as _, layer::SubscriberExt, util::SubscriberInitExt};
 
 /// Command-line arguments for lamco-rdp-server
 #[derive(Parser, Debug)]
 #[command(name = "lamco-rdp-server")]
-#[command(version, about = "Wayland Remote Desktop Server", long_about = None)]
+#[command(
+    version,
+    long_version = concat!(
+        env!("CARGO_PKG_VERSION"),
+        "\nCommit ",
+        env!("LAMCO_BUILD_COMMIT"),
+        ", uncommitted changes: ",
+        env!("LAMCO_BUILD_DIRTY"),
+        "\nDescribe ",
+        env!("LAMCO_BUILD_DESCRIBE"),
+        "\nBuilt ",
+        env!("LAMCO_BUILD_TIME"),
+    ),
+    about = "Wayland Remote Desktop Server",
+    long_about = None
+)]
 pub struct Args {
     /// Configuration file path
     #[arg(short, long)]
@@ -48,6 +63,18 @@ pub struct Args {
     /// Clear all stored session tokens
     #[arg(long)]
     pub clear_tokens: bool,
+
+    /// Store the NLA (CredSSP) password in the secret store and exit
+    ///
+    /// Reads the password from the terminal without echo, or from stdin when
+    /// it is not a terminal. The username stays in
+    /// [security].credssp_credentials in config.toml.
+    #[arg(long)]
+    pub set_nla_password: bool,
+
+    /// Remove the stored NLA password and exit
+    #[arg(long)]
+    pub clear_nla_password: bool,
 
     /// Show session persistence status and exit
     ///
@@ -115,19 +142,14 @@ pub struct Args {
 )]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    // Taken before anything else reads the environment: The LISTEN_* variables are cleared here.
+    let activated_fds = lamco_rdp_server::transport::ActivatedFds::from_env()
+        .map_err(|e| anyhow::anyhow!("Couldn't read the sockets systemd passed in: {e}"))?;
 
     // Generate default config and exit (no logging, no config loading)
     if args.generate_config {
-        match Config::generate_default_toml() {
-            Ok(toml) => {
-                print!("{toml}");
-                return Ok(());
-            }
-            Err(e) => {
-                eprintln!("Error generating config: {e}");
-                std::process::exit(1);
-            }
-        }
+        print!("{}", Config::commented_default_toml());
+        return Ok(());
     }
 
     // Print third-party license notices and exit
@@ -156,7 +178,7 @@ async fn main() -> Result<()> {
     // masks user mistakes (a typo in `[security]` would discard every
     // value the user wrote without any visible error). So treat Err as
     // fatal and surface the real error.
-    let mut config = Config::load(&config_path).unwrap_or_else(|e| {
+    let (mut config, config_notes) = Config::load_with_notes(&config_path).unwrap_or_else(|e| {
         eprintln!("ERROR: Failed to load config from '{config_path}': {e:#}");
         eprintln!();
         eprintln!("The file exists but its contents could not be parsed against the config schema.");
@@ -172,20 +194,22 @@ async fn main() -> Result<()> {
     // Initialize logging (uses config.logging, CLI args override). The returned
     // guard must live for the whole process: dropping it flushes and stops the
     // non-blocking log writer thread, so it is held here in main until exit.
-    let _log_guard = init_logging(&args, &config.logging, quiet_mode)?;
+    let log_guard = init_logging(&args, &config.logging, quiet_mode)?;
+    for note in &config_notes {
+        match note {
+            lamco_rdp_server::config::LoadNote::Info(note) => info!("Config: {note}"),
+            lamco_rdp_server::config::LoadNote::Warning(note) => warn!("Config: {note}"),
+        }
+    }
 
     if !quiet_mode {
         info!("════════════════════════════════════════════════════════");
-        info!("  lamco-rdp-server v{}", env!("CARGO_PKG_VERSION"));
-        info!(
-            "  Built: {} {}",
-            option_env!("BUILD_DATE").unwrap_or("unknown"),
-            option_env!("BUILD_TIME").unwrap_or("")
-        );
-        info!(
-            "  Commit: {}",
-            option_env!("GIT_HASH").unwrap_or("vendored")
-        );
+        let build = lamco_rdp_server::build_info::BuildInfo::current();
+        info!("  lamco-rdp-server {}", build.summary());
+        info!("  Built: {}, installed as: {}", build.built, build.package);
+        if let Some(edition) = &build.edition {
+            info!("  {edition}");
+        }
         info!(
             "  Profile: {}",
             if cfg!(debug_assertions) {
@@ -213,8 +237,18 @@ async fn main() -> Result<()> {
         return clear_tokens().await;
     }
 
+    if args.set_nla_password {
+        return set_nla_password().await;
+    }
+
+    if args.clear_nla_password {
+        lamco_rdp_server::security::nla_password::clear().await?;
+        println!("NLA password removed from the secret store");
+        return Ok(());
+    }
+
     if args.grant_permission {
-        return grant_permission_flow().await;
+        return Box::pin(grant_permission_flow()).await;
     }
 
     // Ensure TLS certificate material exists (self-generating a self-signed
@@ -225,6 +259,10 @@ async fn main() -> Result<()> {
 
     lamco_rdp_server::runtime::log_startup_diagnostics();
 
+    // Present a real application ID to the portals before the first portal call
+    // (the portal fixes a connection's identity on its first request).
+    lamco_rdp_server::session::portal_identity::register().await;
+
     // Initialize capability system (GPU, encoding, input, etc.)
     // Used by the display handler for buffer transform decisions and
     // by the D-Bus interface for capability queries.
@@ -232,26 +270,101 @@ async fn main() -> Result<()> {
         warn!("Capability probing failed: {e} — proceeding with defaults");
     }
 
+    // Auto-mitigate known-risky capability combinations. Read-only probing
+    // already happened above; this is the one place capability state is
+    // allowed to have a side effect, so it doesn't leak into reprobe() or
+    // any other probe consumer.
+    if config.capabilities.auto_mitigate_gpu_mismatch
+        && lamco_rdp_server::capabilities::Capabilities::is_initialized()
+    {
+        let has_gpu_mismatch = lamco_rdp_server::capabilities::Capabilities::global()
+            .read()
+            .await
+            .state
+            .degradations
+            .iter()
+            .any(|d| {
+                d.subsystem == lamco_rdp_server::capabilities::Subsystem::Encoding
+                    && d.feature == "Hardware encoding GPU"
+            });
+        if has_gpu_mismatch {
+            lamco_rdp_server::capabilities::mitigations::apply_gsk_renderer_workaround();
+        }
+    }
+
     // Apply CLI overrides to config (config already loaded above for logging)
-    let config = config.with_overrides(args.listen.clone(), args.port);
+    let mut config = config.with_overrides(args.listen.clone(), args.port);
+
+    if lamco_rdp_server::capabilities::Capabilities::is_initialized() {
+        resolve_vaapi_device(&mut config.hardware_encoding).await;
+    }
 
     // Bridge config.toml protocol preferences → env vars for portal-generic
     config.export_protocol_env_vars();
 
     info!("Configuration loaded successfully");
+
+    // Started by app-io.lamco.rdp-server.socket: systemd already listens, and the unit's
+    // ListenStream= is the address. The process starts when a client connects, so "at-start"
+    // would raise the permission dialog for any connection, a port scan included; the desktop
+    // session waits for a sign-in instead, and the on-connect safety check below applies.
+    let socket_activated = activated_fds.provides_tcp_listener();
+    if socket_activated {
+        lamco_rdp_server::transport::socket_activation::note_started_by_socket();
+        if let Some(addr) = activated_fds.tcp_listener_addr() {
+            if config.server.listen_addr != addr.to_string() {
+                info!(
+                    "Listening on {addr}, the socket systemd holds; server.listen_addr ({}) is \
+                     used only when the server opens the port itself",
+                    config.server.listen_addr
+                );
+            }
+            config.server.listen_addr = addr.to_string();
+        }
+        if config.server.desktop_session == "at-start" {
+            info!(
+                "Started by a client connecting to the socket systemd holds: The desktop session is \
+                 requested once a client has signed in, as with server.desktop_session = \
+                 \"on-connect\""
+            );
+            config.server.desktop_session = "on-connect".to_string();
+        }
+    }
     tracing::debug!("Config: {:?}", config);
 
+    // One server per user. A second start would otherwise build a capture session (and raise
+    // the permission dialog) before failing to bind, then remove the first server's PID file.
+    let pid_path = lamco_rdp_server::runtime::pidfile::path();
+    if let Some(pid) = lamco_rdp_server::runtime::pidfile::running_server(&pid_path) {
+        anyhow::bail!(
+            "lamco-rdp-server is already running (PID {pid}, from {}); stop it before starting another",
+            pid_path.display()
+        );
+    }
+    if !socket_activated
+        && let Ok(addr) = config.server.listen_addr.parse::<std::net::SocketAddr>()
+        && let Err(e) = lamco_rdp_server::transport::listener::probe_bind(addr)
+    {
+        anyhow::bail!(
+            "Can't listen on {addr}: {e}. Another program holds the port, or server.listen_addr needs changing"
+        );
+    }
+
+    // One state for the D-Bus manager and the signal relay that keeps it current.
+    let dbus_state = lamco_rdp_server::dbus::new_shared_state();
+    let mut dbus_commands = None;
     let _dbus_connection = if args.dbus_service {
         info!("Starting D-Bus management interface");
-        let state = lamco_rdp_server::dbus::new_shared_state();
-
         {
-            let mut s = state.write().await;
+            let mut s = dbus_state.write().await;
             s.config_path.clone_from(&config_path);
+            s.listen_address = Some(config.server.listen_addr.clone());
         }
 
-        match lamco_rdp_server::dbus::start_service(args.system, state).await {
-            Ok(conn) => {
+        match lamco_rdp_server::dbus::start_service(args.system, dbus_state.clone()).await {
+            Ok((conn, commands)) => {
+                dbus_commands = Some(commands);
+                lamco_rdp_server::startup_notice::register_dbus(conn.clone());
                 info!(
                     "D-Bus service registered: {}",
                     if args.system {
@@ -279,24 +392,58 @@ async fn main() -> Result<()> {
     };
 
     info!("Initializing server");
-    let mut server = match LamcoRdpServer::new(config).await {
+    let metrics_endpoint = config
+        .monitoring
+        .metrics_endpoint
+        .then(|| config.monitoring.metrics_bind.clone());
+    let mut server = match Box::pin(LamcoRdpServer::new(config)).await {
         Ok(s) => s,
         Err(e) => {
-            error!("Server initialization failed: {e:#}");
+            error!("{}{e:#}", lamco_rdp_server::server::START_FAILED);
             eprintln!("{}", lamco_rdp_server::runtime::format_user_error(&e));
+            if e.is::<lamco_rdp_server::server::ConfigRefused>() {
+                drop(log_guard);
+                std::process::exit(lamco_rdp_server::server::EXIT_CONFIG_REFUSED);
+            }
             return Err(e);
         }
     };
+    if !activated_fds.is_empty() {
+        server.use_activated_fds(activated_fds);
+    }
 
     // Wire D-Bus signal relay if D-Bus service is active
     if let (Some(dbus_conn), Some(event_rx)) = (&_dbus_connection, server.take_event_receiver()) {
-        let dbus_state = lamco_rdp_server::dbus::new_shared_state();
         let _relay_handle = lamco_rdp_server::dbus::events::start_signal_relay(
             dbus_conn.clone(),
             event_rx,
-            dbus_state,
+            dbus_state.clone(),
         );
         info!("D-Bus signal relay started");
+
+        // DisconnectClient: this server has one session, so closing its client is a Quit to the
+        // RDP server, which then waits for the next connection. The manager sends only for a
+        // client it has listed.
+        if let Some(mut commands) = dbus_commands.take() {
+            let handle = server.rdp_handle();
+            tokio::spawn(async move {
+                while let Some(command) = commands.recv().await {
+                    match command {
+                        lamco_rdp_server::dbus::ServerCommand::DisconnectClient {
+                            client_id,
+                            reason,
+                        } => {
+                            info!(
+                                "Disconnecting client {client_id} at the management interface's request: {reason}"
+                            );
+                            if handle.quit(reason).is_err() {
+                                warn!("The server is gone; client {client_id} not disconnected");
+                            }
+                        }
+                    }
+                }
+            });
+        }
 
         // Wire health monitoring sources into D-Bus manager
         if let Some(health_sub) = server.health_subscriber()
@@ -313,12 +460,18 @@ async fn main() -> Result<()> {
 
     info!("Starting server");
 
+    // Held until the process exits; dropping it stops the endpoint.
+    let _metrics_server = start_metrics_endpoint(metrics_endpoint.as_deref(), &server);
+
+    // Kept past run(), which consumes the server, to tell a stop from a lost
+    // capture session at exit.
+    let session_health = server.health_subscriber();
+
     // Publish PID file so the GUI (and any other supervisor) can detect us
     // even when we were launched outside the GUI's process tree (systemd,
     // SSH+nohup, etc.). Without this the GUI's check_pid_file() returns
     // None and the GUI shows "Start Server" while a server is already
     // listening. Best-effort: a failure here logs but doesn't abort startup.
-    let pid_path = lamco_rdp_server::runtime::pidfile::path();
     if let Err(e) = lamco_rdp_server::runtime::pidfile::write(&pid_path) {
         warn!("PID file write failed at {:?}: {e:#}", pid_path);
     } else {
@@ -347,9 +500,7 @@ async fn main() -> Result<()> {
                 _ = sigterm.recv() => "SIGTERM",
             };
 
-            warn!("═══════════════════════════════════════════════════════════");
-            warn!("  {signal_name} received - Initiating graceful shutdown");
-            warn!("═══════════════════════════════════════════════════════════");
+            info!("{signal_name} received, initiating graceful shutdown");
             let _ = shutdown_sender.send(ironrdp_server::ServerEvent::Quit(format!(
                 "{signal_name} received"
             )));
@@ -359,7 +510,7 @@ async fn main() -> Result<()> {
         #[cfg(not(unix))]
         {
             if let Ok(()) = tokio::signal::ctrl_c().await {
-                warn!("Ctrl-C received - Initiating graceful shutdown");
+                info!("Ctrl-C received, initiating graceful shutdown");
                 let _ = shutdown_sender.send(ironrdp_server::ServerEvent::Quit(
                     "Ctrl-C received".to_string(),
                 ));
@@ -368,18 +519,62 @@ async fn main() -> Result<()> {
         }
     });
 
-    let run_result = server.run().await;
+    // IronRDP spawns the UDP multitransport accept with `spawn_local`, which
+    // panics outside a `LocalSet` the moment a client takes the UDP offer.
+    let run_result = Box::pin(tokio::task::LocalSet::new().run_until(server.run())).await;
 
-    // Remove the PID file regardless of how the server exited (graceful or
-    // error). A stale PID file is mostly harmless — the GUI's
-    // check_pid_file() does kill(pid, 0) liveness verification — but we
-    // clean up on the happy path to avoid noise.
+    // Remove the PID file however the server exited, as long as it is still ours.
     lamco_rdp_server::runtime::pidfile::remove(&pid_path);
+
+    // The desktop session is created once the server listens, so a Cancel in its permission
+    // dialog ends run(). The packaged units don't restart on this status, so the dialog isn't put
+    // back on a desktop that just declined it.
+    if let Err(e) = &run_result
+        && lamco_rdp_server::server::permission_declined(e)
+    {
+        warn!(
+            "{e:#}; stopping. Start the server again to be asked again (exiting with status {})",
+            lamco_rdp_server::server::EXIT_PERMISSION_DECLINED
+        );
+        eprintln!("The remote desktop permission was declined on the desktop; stopping.");
+        drop(log_guard);
+        std::process::exit(lamco_rdp_server::server::EXIT_PERMISSION_DECLINED);
+    }
+
+    // A desktop with nothing to capture through stays that way, so the packaged units don't
+    // start the server again on this status: Three more tries would say the same thing.
+    if let Err(e) = &run_result
+        && lamco_rdp_server::server::desktop_not_shareable(e)
+    {
+        error!(
+            "{e:#}; stopping (exiting with status {})",
+            lamco_rdp_server::server::EXIT_DESKTOP_NOT_SHAREABLE
+        );
+        eprintln!("{}", lamco_rdp_server::runtime::format_user_error(e));
+        drop(log_guard);
+        std::process::exit(lamco_rdp_server::server::EXIT_DESKTOP_NOT_SHAREABLE);
+    }
 
     if let Err(e) = run_result {
         error!("Server exited with error: {e:#}");
         eprintln!("{}", lamco_rdp_server::runtime::format_user_error(&e));
         return Err(e);
+    }
+
+    // Before the runtime and the process wind down: a live Vulkan instance makes the NVIDIA
+    // driver's exit-time teardown hang.
+    #[cfg(feature = "vulkan-video")]
+    lamco_rdp_server::egfx::hardware::release_shared_instance();
+
+    if session_health.is_some_and(|h| h.current().session.is_failed()) {
+        warn!(
+            "Server stopped because the capture session was lost; exiting with status {} so it \
+             is started again",
+            lamco_rdp_server::server::EXIT_SESSION_LOST
+        );
+        // exit() skips destructors; flush the log writer first.
+        drop(log_guard);
+        std::process::exit(lamco_rdp_server::server::EXIT_SESSION_LOST);
     }
 
     info!("Server shut down");
@@ -388,16 +583,32 @@ async fn main() -> Result<()> {
 
 /// Show detected capabilities
 async fn show_capabilities(format: &str) -> Result<()> {
-    let caps = lamco_rdp_server::compositor::probe_capabilities()
-        .await
-        .unwrap_or_else(|e| {
-            eprintln!("Failed to probe capabilities: {e}");
-            std::process::exit(1);
-        });
-
-    let deployment = lamco_rdp_server::session::detect_deployment_context();
-    let (storage_method, encryption, accessible) =
-        lamco_rdp_server::session::detect_credential_storage(&deployment).await;
+    // The probe asks the portal, the Secret Service and clipboard managers over
+    // D-Bus, and those calls have no timeout. In a login with a session bus but
+    // no graphical session the portal is activated and never answers, so a
+    // diagnostic command would wait forever. The server's own start isn't
+    // bounded this way: a slow portal there must not read as an absent one.
+    const PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+    let probe = async {
+        let caps = lamco_rdp_server::compositor::probe_capabilities().await;
+        let deployment = lamco_rdp_server::session::detect_deployment_context();
+        let storage = lamco_rdp_server::session::detect_credential_storage(&deployment).await;
+        (caps, deployment, storage)
+    };
+    let Ok((caps, deployment, (storage_method, encryption, accessible))) =
+        tokio::time::timeout(PROBE_LIMIT, probe).await
+    else {
+        eprintln!(
+            "The capability probe didn't finish within {} s: a D-Bus service (usually the portal) \
+             didn't answer. Is a graphical session running for this user?",
+            PROBE_LIMIT.as_secs()
+        );
+        std::process::exit(2);
+    };
+    let caps = caps.unwrap_or_else(|e| {
+        eprintln!("Failed to probe capabilities: {e}");
+        std::process::exit(1);
+    });
 
     let os_release = lamco_rdp_server::compositor::detect_os_release();
 
@@ -506,6 +717,7 @@ fn output_capabilities_json(
     let (deployment_str, linger) = match deployment {
         lamco_rdp_server::session::DeploymentContext::Native => ("native", None),
         lamco_rdp_server::session::DeploymentContext::Flatpak => ("flatpak", None),
+        lamco_rdp_server::session::DeploymentContext::Snap => ("snap", None),
         lamco_rdp_server::session::DeploymentContext::SystemdUser { linger_enabled } => {
             ("systemd-user", Some(*linger_enabled))
         }
@@ -634,7 +846,8 @@ async fn show_persistence_status() -> Result<()> {
 
     let token_manager = lamco_rdp_server::session::Tokens::new(storage_method).await?;
 
-    let has_token = token_manager.load_token("default").await?.is_some();
+    let stored = token_manager.stored_restore_tokens().await?;
+    let has_token = !stored.is_empty();
 
     println!("Deployment: {deployment}");
     println!("Storage: {storage_method} ({encryption})");
@@ -646,6 +859,13 @@ async fn show_persistence_status() -> Result<()> {
             "❌ Not found"
         }
     );
+    if has_token {
+        println!("Stored under: {}", stored.join(", "));
+    }
+    let in_file = token_manager.restore_tokens_in_file();
+    if !in_file.is_empty() {
+        println!("In the encrypted file: {}", in_file.join(", "));
+    }
     println!();
 
     if has_token {
@@ -668,12 +888,60 @@ async fn clear_tokens() -> Result<()> {
 
     let token_manager = lamco_rdp_server::session::Tokens::new(storage_method).await?;
 
-    token_manager.delete_token("default").await?;
+    let cleared = token_manager.clear_restore_tokens().await?;
 
-    println!("✅ All tokens cleared");
+    if cleared.is_empty() {
+        println!("No stored tokens found");
+        return Ok(());
+    }
+    println!("✅ Cleared: {}", cleared.join(", "));
     println!("   Server will show permission dialog on next start");
 
     Ok(())
+}
+
+async fn set_nla_password() -> Result<()> {
+    let password = read_secret("NLA password: ")?;
+    if password.is_empty() {
+        anyhow::bail!("Empty password; nothing stored");
+    }
+    lamco_rdp_server::security::nla_password::save(&password).await?;
+    println!("NLA password stored in the secret store");
+    println!("Remove any password line from [security].credssp_credentials in config.toml");
+    Ok(())
+}
+
+/// Read one line from stdin, without echo when stdin is a terminal.
+fn read_secret(prompt: &str) -> Result<zeroize::Zeroizing<String>> {
+    use std::io::{BufRead, IsTerminal, Write};
+
+    use nix::sys::termios::{self, LocalFlags, SetArg};
+
+    let stdin = std::io::stdin();
+    let saved = if stdin.is_terminal() {
+        print!("{prompt}");
+        std::io::stdout().flush()?;
+        let saved = termios::tcgetattr(&stdin)?;
+        let mut silent = saved.clone();
+        silent.local_flags.remove(LocalFlags::ECHO);
+        termios::tcsetattr(&stdin, SetArg::TCSANOW, &silent)?;
+        Some(saved)
+    } else {
+        None
+    };
+
+    let mut line = zeroize::Zeroizing::new(String::new());
+    let read = stdin.lock().read_line(&mut line);
+
+    if let Some(saved) = saved {
+        termios::tcsetattr(&stdin, SetArg::TCSANOW, &saved)?;
+        println!();
+    }
+    read?;
+
+    let trimmed = line.trim_end_matches(['\r', '\n']).len();
+    line.truncate(trimmed);
+    Ok(line)
 }
 
 /// Grant permission flow (interactive)
@@ -694,7 +962,8 @@ async fn grant_permission_flow() -> Result<()> {
     let config = Config::default_config()?;
 
     info!("Creating server to obtain permission...");
-    let _server = LamcoRdpServer::new(config).await?;
+    let mut server = Box::pin(LamcoRdpServer::new(config)).await?;
+    Box::pin(server.attach_desktop_now()).await?;
 
     println!();
     println!("✅ Permission granted and token stored!");
@@ -770,7 +1039,7 @@ async fn run_diagnostics() -> Result<()> {
     // Test 7: Token availability
     print!("[  ] Restore token... ");
     let token_manager = lamco_rdp_server::session::Tokens::new(method).await?;
-    if token_manager.load_token("default").await?.is_some() {
+    if !token_manager.stored_restore_tokens().await?.is_empty() {
         println!("✅ Available");
     } else {
         println!("❌ Not found");
@@ -794,11 +1063,47 @@ async fn run_diagnostics() -> Result<()> {
     Ok(())
 }
 
+/// Point `vaapi_device = "auto"` at the render node the startup probe found
+/// with H.264 encode; with a virtual display GPU that is rarely renderD128.
+/// An explicit device is kept, but if encoding is on and the probe found
+/// the encoder elsewhere, say so now rather than at the first connection.
+async fn resolve_vaapi_device(hw: &mut lamco_rdp_server::config::types::HardwareEncodingConfig) {
+    use lamco_rdp_server::capabilities::{Capabilities, probes::EncoderBackendType};
+
+    let probed = Capabilities::global()
+        .read()
+        .await
+        .state
+        .encoding
+        .backends
+        .iter()
+        .find(|b| matches!(b.backend_type, EncoderBackendType::VaApi { .. }))
+        .and_then(|b| b.device.clone());
+
+    match probed {
+        Some(device) if hw.vaapi_device_is_auto() => {
+            info!("VA-API device: auto -> {device}");
+            hw.vaapi_device = std::path::PathBuf::from(device);
+        }
+        Some(device) if hw.enabled && hw.vaapi_device != std::path::Path::new(&device) => {
+            warn!(
+                "hardware_encoding.vaapi_device is {} but VA-API H.264 encode was found on {device}; \
+                 set vaapi_device = \"auto\" or \"{device}\" to use it",
+                hw.vaapi_device.display()
+            );
+        }
+        None if hw.vaapi_device_is_auto() && hw.enabled => {
+            info!("VA-API device: auto, but the startup probe found no VA-API H.264 encoder");
+        }
+        _ => {}
+    }
+}
+
 fn init_logging(
     args: &Args,
     logging_config: &lamco_rdp_server::config::types::LoggingConfig,
     quiet_mode: bool,
-) -> Result<Option<tracing_appender::non_blocking::WorkerGuard>> {
+) -> Result<Vec<tracing_appender::non_blocking::WorkerGuard>> {
     use std::fs::{self, File};
 
     // Quiet mode: suppress all logs so stdout stays clean for machine-readable output
@@ -818,17 +1123,8 @@ fn init_logging(
     };
 
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        // Logging levels by crate:
-        // - lamco_* crates: User-controlled via -v flag or config
-        // - ironrdp_cliprdr/egfx/dvc/server: Same as lamco (channel troubleshooting)
-        // - ironrdp (main): Forced to info (debug logs raw packets - very verbose!)
-        // - ashpd: Same as lamco for portal debugging
-        // - zbus: info level for D-Bus troubleshooting without flooding
-        // - Everything else: warn
-        tracing_subscriber::EnvFilter::new(format!(
-            "lamco={log_level},lamco_portal={log_level},lamco_rdp={log_level},lamco_video={log_level},\
-             ironrdp_cliprdr={log_level},ironrdp_egfx={log_level},ironrdp_dvc={log_level},ironrdp_server={log_level},\
-             ironrdp=info,xdg_desktop_portal_generic={log_level},ashpd={log_level},zbus=info,warn"
+        tracing_subscriber::EnvFilter::new(lamco_rdp_server::config::log_filter_directives(
+            log_level,
         ))
     });
 
@@ -893,79 +1189,98 @@ fn init_logging(
     // blocks on log I/O. At trace volume on a slow disk, the kernel's periodic
     // dirty-page writeback would otherwise stall every thread mid-write(),
     // freezing capture and dispatch together for hundreds of milliseconds.
-    let log_guard;
+    //
+    // The console copy beside the file gets the same treatment. Its stdout can
+    // be a file on that disk (the test harness), a pipe the GUI reads, or the
+    // journal, and a blocked write there stalls every thread just as a blocked
+    // file write does. The file is the complete log, so the copy may drop lines
+    // under a flood. Without a log file, stdout is the log and stays synchronous.
+    // Each output takes the configured filter itself rather than the whole subscriber: The UDP
+    // report beside them reads IronRDP's UDP events at debug level whatever that filter allows,
+    // and says what they mean at INFO (runtime::udp_report).
+    let log_guards;
     if let Some((file, ref log_file_path)) = log_file {
         let (file_writer, guard) = tracing_appender::non_blocking(file);
-        log_guard = Some(guard);
+        let (stdout_writer, stdout_guard) = tracing_appender::non_blocking(std::io::stdout());
+        log_guards = vec![guard, stdout_guard];
         match args.log_format.as_str() {
             "json" => {
-                tracing_subscriber::registry()
-                    .with(env_filter)
-                    .with(
-                        tracing_subscriber::fmt::layer()
-                            .json()
-                            .with_writer(std::io::stdout),
-                    )
-                    .with(
+                let outputs = tracing_subscriber::fmt::layer()
+                    .json()
+                    .with_writer(stdout_writer)
+                    .and_then(
                         tracing_subscriber::fmt::layer()
                             .json()
                             .with_writer(file_writer.clone())
                             .with_ansi(false),
-                    )
+                    );
+                tracing_subscriber::registry()
+                    .with(outputs.with_filter(env_filter))
+                    .with(lamco_rdp_server::runtime::udp_report::layer())
                     .init();
             }
             "compact" => {
-                tracing_subscriber::registry()
-                    .with(env_filter)
-                    .with(
-                        tracing_subscriber::fmt::layer()
-                            .compact()
-                            .with_writer(std::io::stdout),
-                    )
-                    .with(
+                let outputs = tracing_subscriber::fmt::layer()
+                    .compact()
+                    .with_writer(stdout_writer)
+                    .and_then(
                         tracing_subscriber::fmt::layer()
                             .compact()
                             .with_writer(file_writer.clone())
                             .with_ansi(false),
-                    )
+                    );
+                tracing_subscriber::registry()
+                    .with(outputs.with_filter(env_filter))
+                    .with(lamco_rdp_server::runtime::udp_report::layer())
                     .init();
             }
             _ => {
-                tracing_subscriber::registry()
-                    .with(env_filter)
-                    .with(
-                        tracing_subscriber::fmt::layer()
-                            .pretty()
-                            .with_writer(std::io::stdout),
-                    )
-                    .with(
+                let outputs = tracing_subscriber::fmt::layer()
+                    .pretty()
+                    .with_writer(stdout_writer)
+                    .and_then(
                         tracing_subscriber::fmt::layer()
                             .with_writer(file_writer.clone())
                             .with_ansi(false),
-                    )
+                    );
+                tracing_subscriber::registry()
+                    .with(outputs.with_filter(env_filter))
+                    .with(lamco_rdp_server::runtime::udp_report::layer())
                     .init();
             }
         }
         info!("Logging to file: {}", log_file_path);
     } else {
-        log_guard = None;
+        log_guards = Vec::new();
         match args.log_format.as_str() {
             "json" => {
                 tracing_subscriber::registry()
-                    .with(env_filter)
-                    .with(tracing_subscriber::fmt::layer().json())
+                    .with(
+                        tracing_subscriber::fmt::layer()
+                            .json()
+                            .with_filter(env_filter),
+                    )
+                    .with(lamco_rdp_server::runtime::udp_report::layer())
                     .init();
             }
             "compact" => {
                 tracing_subscriber::registry()
-                    .with(env_filter)
-                    .with(tracing_subscriber::fmt::layer().compact())
+                    .with(
+                        tracing_subscriber::fmt::layer()
+                            .compact()
+                            .with_filter(env_filter),
+                    )
+                    .with(lamco_rdp_server::runtime::udp_report::layer())
                     .init();
             }
             _ => {
                 tracing_subscriber::registry()
-                    .with(env_filter)
-                    .with(tracing_subscriber::fmt::layer().pretty())
+                    .with(
+                        tracing_subscriber::fmt::layer()
+                            .pretty()
+                            .with_filter(env_filter),
+                    )
+                    .with(lamco_rdp_server::runtime::udp_report::layer())
                     .init();
             }
         }
@@ -977,5 +1292,42 @@ fn init_logging(
         warn!("{msg}");
     }
 
-    Ok(log_guard)
+    Ok(log_guards)
+}
+
+/// The HTTP metrics endpoint, when `monitoring.metrics_endpoint` asks for it. A bind failure is
+/// logged and the server runs without it.
+#[cfg(feature = "metrics-server")]
+fn start_metrics_endpoint(
+    bind: Option<&str>,
+    server: &LamcoRdpServer,
+) -> Option<lamco_rdp_server::metrics_server::MetricsServer> {
+    let bind = bind?;
+    let Some(health) = server.health_subscriber() else {
+        warn!("Metrics endpoint not started: this session has no health monitor");
+        return None;
+    };
+    match lamco_rdp_server::metrics_server::MetricsServer::start(
+        bind,
+        server.metrics(),
+        server.snapshot_collector(),
+        health.watch(),
+    ) {
+        Ok(endpoint) => Some(endpoint),
+        Err(e) => {
+            warn!("Metrics endpoint not started on {bind}: {e}");
+            None
+        }
+    }
+}
+
+#[cfg(not(feature = "metrics-server"))]
+fn start_metrics_endpoint(bind: Option<&str>, _server: &LamcoRdpServer) -> Option<()> {
+    if let Some(bind) = bind {
+        warn!(
+            "monitoring.metrics_endpoint is on, but this build has no metrics endpoint \
+             (the metrics-server feature); nothing listens on {bind}"
+        );
+    }
+    None
 }

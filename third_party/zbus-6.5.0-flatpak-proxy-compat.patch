@@ -1,0 +1,207 @@
+From 1b66a62701e886eb6f639008366c953011b03b2f Mon Sep 17 00:00:00 2001
+From: lamco-office <office@lamco.io>
+Date: Sat, 22 Nov 2026 01:30:00 +0000
+Subject: [PATCH] zb: Restore the xdg-dbus-proxy compatibility in a Flatpak
+
+xdg-dbus-proxy before 0.1.6 drops a client that sends BEGIN before the
+bus has answered every earlier handshake command, and one whose message
+serials arrive out of order. zbus 6.0 dropped the Flatpak-only handling
+of both (#781) and pipelines the whole handshake, so a zbus 6 app in a
+Flatpak can't reach the session bus on hosts that ship such a proxy,
+among them Ubuntu 22.04 and 24.04, Debian 12 and RHEL 8, 9 and 10.
+
+In a Flatpak (FLATPAK_ID set or /.flatpak-info present) the client now
+sends each handshake command alone and reads its answer, then BEGIN and
+Hello, and message creation and sending are serialized again at the
+five call sites zbus 5 covered. Outside a Flatpak nothing changes.
+
+Measured with a multi-threaded Tokio client (32 tasks of 200 calls)
+through xdg-dbus-proxy 0.1.2, 0.1.3, 0.1.4 and 0.1.5, every connection
+and all 6400 calls succeed, where unpatched zbus 6.2.1 can't connect.
+0.1.6 passes either way.
+---
+ zbus/src/connection/handshake/client.rs | 57 ++++++++++++++++++++++---
+ zbus/src/connection/mod.rs              | 22 ++++++++++
+ zbus/src/runtime/locks.rs               |  4 +-
+ zbus/src/utils.rs                       | 10 +++++
+ 4 files changed, 86 insertions(+), 7 deletions(-)
+
+diff --git a/zbus/src/connection/handshake/client.rs b/zbus/src/connection/handshake/client.rs
+index d7e126c8..4bcfb549 100644
+--- a/zbus/src/connection/handshake/client.rs
++++ b/zbus/src/connection/handshake/client.rs
+@@ -126,6 +126,49 @@ impl Client {
+         Ok(commands.len() - 2)
+     }
+ 
++    /// The handshake one step at a time, for xdg-dbus-proxy before 0.1.6: each command goes alone
++    /// and its answer is read before the next, and `BEGIN` goes only once every answer is in, with
++    /// the `Hello` call after it.
++    ///
++    /// Those proxies stop treating the client's bytes as handshake text the moment they read
++    /// `BEGIN`, so an answer from the bus still on its way is then parsed as a message header and
++    /// the connection is dropped ("Invalid message header read"); 0.1.2 and 0.1.3 also lose a second
++    /// command that arrives in the same read as the first
++    /// (https://github.com/flatpak/xdg-dbus-proxy/issues/21). Measured from 0.1.2 to 0.1.6, only
++    /// this order passes on all of them. Ubuntu 22.04 and 24.04, Debian 12 and RHEL 8 to 10 ship
++    /// such a proxy. It costs a round trip per command, once per connection.
++    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self), level = "trace"))]
++    async fn handshake_lock_step(&mut self) -> Result<()> {
++        let mechanism = self.common.mechanism();
++        trace!("Trying {mechanism} mechanism, one command at a time");
++        let user_id = self.user_id.clone();
++        let auth_cmd = match mechanism {
++            AuthMechanism::Anonymous => Command::Auth(Some(mechanism), Some("zbus".into())),
++            AuthMechanism::External => Command::Auth(Some(mechanism), Some(user_id?.into_bytes())),
++        };
++        self.common.write_commands(&[auth_cmd], None).await?;
++        self.receive_auth_response().await?;
++
++        if self.common.socket_mut().read_mut().can_pass_unix_fd() {
++            self.common
++                .write_commands(&[Command::NegotiateUnixFD], None)
++                .await?;
++            self.receive_secondary_responses(1).await?;
++        }
++
++        let hello_method = if self.bus {
++            Some(create_hello_method_call())
++        } else {
++            None
++        };
++        self.common
++            .write_commands(
++                &[Command::Begin],
++                hello_method.as_ref().map(|m| &**m.data()),
++            )
++            .await
++    }
++
+     /// Reads the server's answer to `AUTH`.
+     #[cfg_attr(feature = "tracing", tracing::instrument(skip(self), level = "trace"))]
+     async fn receive_auth_response(&mut self) -> Result<()> {
+@@ -182,12 +225,16 @@ impl Handshake for Client {
+         #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+         self.send_zero_byte().await?;
+ 
+-        let expected_n_responses = self.send_commands().await?;
+-        self.receive_auth_response().await?;
++        if crate::utils::is_flatpak() {
++            self.handshake_lock_step().await?;
++        } else {
++            let expected_n_responses = self.send_commands().await?;
++            self.receive_auth_response().await?;
+ 
+-        if expected_n_responses > 0 {
+-            self.receive_secondary_responses(expected_n_responses)
+-                .await?;
++            if expected_n_responses > 0 {
++                self.receive_secondary_responses(expected_n_responses)
++                    .await?;
++            }
+         }
+ 
+         trace!("Handshake done");
+diff --git a/zbus/src/connection/mod.rs b/zbus/src/connection/mod.rs
+index c0529e29..c97da77b 100644
+--- a/zbus/src/connection/mod.rs
++++ b/zbus/src/connection/mod.rs
+@@ -545,6 +545,7 @@ impl Connection {
+         M::Error: Into<Error>,
+         B: serde::ser::Serialize + crate::DynamicType,
+     {
++        let _serial_order = flatpak_serial_order().await;
+         let destination = destination
+             .map(TryInto::try_into)
+             .transpose()
+@@ -633,6 +634,7 @@ impl Connection {
+         M::Error: Into<Error>,
+         B: serde::ser::Serialize + crate::DynamicType,
+     {
++        let _serial_order = flatpak_serial_order().await;
+         let destination = destination
+             .map(TryInto::try_into)
+             .transpose()
+@@ -676,6 +678,7 @@ impl Connection {
+     where
+         B: serde::ser::Serialize + crate::DynamicType,
+     {
++        let _serial_order = flatpak_serial_order().await;
+         let m = self.reply_message(Message::method_return(call), &mut |b| b.build(body))?;
+         self.send(&m).await
+     }
+@@ -695,6 +698,7 @@ impl Connection {
+         E: TryInto<ErrorName<'e>>,
+         E::Error: Into<Error>,
+     {
++        let _serial_order = flatpak_serial_order().await;
+         let m = self.reply_message(Message::error(call, error_name), &mut |b| b.build(body))?;
+         self.send(&m).await
+     }
+@@ -723,6 +727,7 @@ impl Connection {
+         call: &zbus::message::Header<'_>,
+         err: impl DBusError,
+     ) -> Result<()> {
++        let _serial_order = flatpak_serial_order().await;
+         let m = err.create_reply(call)?;
+         self.send(&m).await
+     }
+@@ -1798,6 +1803,23 @@ enum NameStatus {
+     Queued(#[allow(unused)] Task<()>),
+ }
+ 
++/// Builds a message and hands it to the socket in one step, one at a time, inside a Flatpak.
++///
++/// xdg-dbus-proxy before 0.1.6, the proxy Flatpak runs between an app and the bus, drops a client
++/// whose message serials arrive out of order (https://github.com/flatpak/xdg-dbus-proxy/issues/46),
++/// which concurrent sends produce: a serial is taken when a message is built and the message reaches
++/// the socket later. Ubuntu 22.04 and 24.04, Debian 12 and RHEL 8 to 10 ship such a proxy for years
++/// to come. zbus 5 held this lock in a Flatpak; zbus 6 dropped it (#781), and lamco-rdp-server
++/// restores it in a patched build. Outside a Flatpak there is no proxy and no lock.
++async fn flatpak_serial_order() -> Option<crate::runtime::locks::MutexGuard<'static, ()>> {
++    static SERIAL_ORDER: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
++    if crate::utils::is_flatpak() {
++        Some(SERIAL_ORDER.get_or_init(|| Mutex::new(())).lock().await)
++    } else {
++        None
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     #[cfg(all(feature = "service", any(feature = "default-rt", feature = "tokio")))]
+diff --git a/zbus/src/runtime/locks.rs b/zbus/src/runtime/locks.rs
+index cc983676..a95c70b0 100644
+--- a/zbus/src/runtime/locks.rs
++++ b/zbus/src/runtime/locks.rs
+@@ -6,10 +6,10 @@
+ //! with the `service` feature.
+ 
+ #[cfg(feature = "tokio")]
+-pub(crate) use tokio::sync::Mutex;
++pub(crate) use tokio::sync::{Mutex, MutexGuard};
+ #[cfg(all(feature = "tokio", feature = "service"))]
+ pub(crate) use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+ #[cfg(not(feature = "tokio"))]
+-pub(crate) use zruntime::lock::Mutex;
++pub(crate) use zruntime::lock::{Mutex, MutexGuard};
+ #[cfg(all(not(feature = "tokio"), feature = "service"))]
+ pub(crate) use zruntime::lock::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+diff --git a/zbus/src/utils.rs b/zbus/src/utils.rs
+index 2cbaaf72..00d2c5c8 100644
+--- a/zbus/src/utils.rs
++++ b/zbus/src/utils.rs
+@@ -250,3 +250,13 @@ mod tests {
+         }));
+     }
+ }
++
++/// Whether this process runs in a Flatpak sandbox, and so reaches the session bus through
++/// xdg-dbus-proxy. `flatpak run` sets `FLATPAK_ID`; `/.flatpak-info` is there even when the variable
++/// isn't passed on (a child started with a cleared environment).
++pub(crate) fn is_flatpak() -> bool {
++    static IN_FLATPAK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *IN_FLATPAK.get_or_init(|| {
++        std::env::var_os("FLATPAK_ID").is_some() || std::path::Path::new("/.flatpak-info").exists()
++    })
++}

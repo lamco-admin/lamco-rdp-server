@@ -58,23 +58,6 @@ pub enum Quirk {
     /// Known affected compositors:
     /// - Hyprland 0.54+ (advertises ext-capture, doesn't send constraints)
     ExtCaptureIncomplete,
-
-    /// Portal clipboard operations crash xdg-desktop-portal-kde
-    ///
-    /// This quirk is set for KDE Plasma when Klipper is active. The portal's
-    /// clipboard handling crashes in QMimeData::data() during Wayland callbacks,
-    /// likely due to race conditions with Klipper's aggressive ownership takeover.
-    ///
-    /// When this quirk is present, clipboard is disabled until Klipper cooperation
-    /// mode is implemented (v1.3.0+). The crash occurs in portal-kde, not our code,
-    /// but our SetSelection operations trigger it.
-    ///
-    /// Known affected platforms:
-    /// - KDE Plasma 6.x with Klipper enabled
-    /// - KDE Plasma 5.x with Klipper enabled
-    ///
-    /// See: docs/analysis/KDE-PORTAL-CLIPBOARD-CRASH-ANALYSIS.md
-    KdePortalClipboardUnstable,
 }
 
 impl Quirk {
@@ -94,9 +77,6 @@ impl Quirk {
             Self::ColorSpaceQuirk => "Color space may be incorrect",
             Self::ExtCaptureIncomplete => {
                 "ext-capture handshake incomplete (prefer wlr-screencopy)"
-            }
-            Self::KdePortalClipboardUnstable => {
-                "Portal clipboard crashes on KDE (Klipper cooperation pending)"
             }
         }
     }
@@ -162,6 +142,12 @@ impl CompositorProfile {
             CompositorType::Sway { version } => Self::sway_profile(version.as_deref()),
             CompositorType::Hyprland { version } => Self::hyprland_profile(version.as_deref()),
             CompositorType::Weston => Self::weston_profile(),
+            // Cinnamon's Wayland session has no capture path either, so it gets the same
+            // conservative defaults, under its own name.
+            CompositorType::Cinnamon => Self {
+                compositor: CompositorType::Cinnamon,
+                ..Self::weston_profile()
+            },
             CompositorType::Cosmic => Self::cosmic_profile(),
             CompositorType::Niri { version } => Self::niri_profile(version.as_deref()),
             CompositorType::Smithay { name } => Self::smithay_profile(name),
@@ -224,15 +210,9 @@ impl CompositorProfile {
             vec![Quirk::MultiMonitorPositionQuirk]
         };
 
-        // v1.3.0: Klipper cooperation mode implemented - clipboard enabled
-        // Cooperation strategy works WITH Klipper via bidirectional D-Bus sync
-        // instead of fighting for ownership. See docs/decisions/CLIPBOARD-KDE-STRATEGIC-DECISION.md
-        //
-        // Old behavior (v1.2.11): Clipboard disabled due to crashes
-        // New behavior (v1.3.0): Cooperation mode handles Klipper interaction
-        //
-        // quirks.push(Quirk::KdePortalClipboardUnstable);  // REMOVED - cooperation handles this
-
+        // No clipboard quirk: clipboard stays on for KDE, and ClipboardIntegrationMode::select
+        // picks how to live with Klipper and KDE bug 515465 (data-control where it's usable,
+        // Klipper cooperation otherwise). See docs/decisions/CLIPBOARD-KDE-STRATEGIC-DECISION.md.
         tracing::info!(
             "KDE Plasma {} detected - clipboard enabled with cooperation mode",
             version.unwrap_or("unknown")

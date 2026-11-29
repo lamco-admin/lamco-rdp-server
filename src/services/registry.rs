@@ -50,6 +50,19 @@ impl ServiceRegistry {
         }
     }
 
+    /// Marks a service unavailable because the configuration turned it off, so whatever consults the
+    /// registry (the portal session's device and clipboard requests among them) leaves it alone.
+    #[must_use]
+    pub fn disabled_by_config(mut self, id: ServiceId, note: &str) -> Self {
+        let service = AdvertisedService::unavailable(id).with_note(note);
+        self.services.insert(id, service.clone());
+        match self.services_list.iter_mut().find(|s| s.id == id) {
+            Some(existing) => *existing = service,
+            None => self.services_list.push(service),
+        }
+        self
+    }
+
     pub fn has_service(&self, id: ServiceId) -> bool {
         self.services
             .get(&id)
@@ -301,6 +314,25 @@ mod tests {
 
         assert!(!registry.all_services().is_empty());
         assert!(registry.compositor_name().contains("GNOME"));
+    }
+
+    #[test]
+    fn test_disabled_by_config() {
+        let registry = ServiceRegistry::from_compositor(make_test_caps());
+        assert!(registry.service_level(ServiceId::Clipboard).is_usable());
+
+        let registry = registry.disabled_by_config(ServiceId::Clipboard, "off");
+        assert_eq!(
+            registry.service_level(ServiceId::Clipboard),
+            ServiceLevel::Unavailable
+        );
+        let listed: Vec<_> = registry
+            .all_services()
+            .iter()
+            .filter(|s| s.id == ServiceId::Clipboard)
+            .collect();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].level, ServiceLevel::Unavailable);
     }
 
     #[test]
