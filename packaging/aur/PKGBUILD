@@ -43,7 +43,7 @@ backup=('etc/dbus-1/system.d/io.lamco.RdpServer.System.conf'
         'etc/pam.d/lamco-rdp-server')
 install=lamco-rdp-server.install
 source=("$pkgname-$pkgver.tar.xz::https://github.com/lamco-admin/$pkgname/releases/download/v$pkgver/$pkgname-$pkgver.tar.xz")
-sha256sums=('67ef5a65b296f6dfe24feef60925f39f41502f100e1bbe796be053668b341b42')
+sha256sums=('cfd616713a2577c44e530fee3fb76ba4663bb4585e55021efd7aebc5795c6d6c')
 
 build() {
     cd "$pkgname-$pkgver"

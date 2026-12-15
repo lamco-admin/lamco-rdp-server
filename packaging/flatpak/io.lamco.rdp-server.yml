@@ -83,4 +83,4 @@ modules:
     sources:
       - type: archive
         url: https://github.com/lamco-admin/lamco-rdp-server/releases/download/v1.4.6/lamco-rdp-server-1.4.6.tar.xz
-        sha256: 67ef5a65b296f6dfe24feef60925f39f41502f100e1bbe796be053668b341b42
+        sha256: cfd616713a2577c44e530fee3fb76ba4663bb4585e55021efd7aebc5795c6d6c
