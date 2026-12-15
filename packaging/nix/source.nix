@@ -3,5 +3,5 @@
 # directory changes from one release to the next.
 {
   version = "1.4.6";
-  hash = "sha256-Z+9aZbKW9t/iT+72CSXzn0FQLxAOG755a+BTZos0G0I=";
+  hash = "sha256-z9YWcTold8ROUw/uP7drpGY7tFheVQIe/XrrxXlcbWw=";
 }
