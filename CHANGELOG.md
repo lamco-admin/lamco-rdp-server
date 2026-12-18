@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed a deadlock that could freeze an RDP session and leave new connections
+  waiting when a graphics update overlapped a performance snapshot.
+
 ## [1.4.6] - 2026-11-29
 
 This release makes the server safe to leave running: Sign-in is on by default, the server

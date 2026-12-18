@@ -68,14 +68,20 @@ impl SnapshotCollector {
     /// Produce a point-in-time snapshot from all data sources.
     pub fn snapshot(&self) -> PerformanceSnapshot {
         let metrics_snap = self.metrics.snapshot();
+        // Release each read guard before snapshot_all reads the same state.
+        // A queued writer can otherwise block the second read indefinitely.
+        let fps = self.fps_state.read().clone();
+        let latency = self.latency_state.read().clone();
+        let egfx = self.egfx_state.read().clone();
+        let encoder = self.encoder_state.read().clone();
 
         PerformanceSnapshot {
             timestamp: SystemTime::now(),
             uptime: self.start_time.elapsed(),
-            fps: self.fps_state.read().clone(),
-            latency: self.latency_state.read().clone(),
-            egfx: self.egfx_state.read().clone(),
-            encoder: self.encoder_state.read().clone(),
+            fps,
+            latency,
+            egfx,
+            encoder,
             metrics: MetricsSnapshot {
                 active_connections: metrics_snap
                     .counters
@@ -146,6 +152,60 @@ impl SnapshotCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::health::sensors::{
+        HealthSensor, ProtocolLayer, SensorSnapshot, SignalDescriptor, egfx::EgfxSensor,
+    };
+
+    #[test]
+    fn snapshot_releases_state_locks_before_polling_sensors() {
+        struct Probe {
+            sensor: EgfxSensor,
+            egfx: Arc<RwLock<EgfxSnapshot>>,
+            encoder: Arc<RwLock<Option<EncoderSnapshot>>>,
+        }
+
+        impl HealthSensor for Probe {
+            fn layer(&self) -> ProtocolLayer {
+                self.sensor.layer()
+            }
+
+            fn version(&self) -> &str {
+                self.sensor.version()
+            }
+
+            fn available_signals(&self) -> &[SignalDescriptor] {
+                self.sensor.available_signals()
+            }
+
+            fn snapshot(&self) -> SensorSnapshot {
+                // A waiting writer would block a nested read. Probe without
+                // blocking so a regression fails immediately instead of hanging.
+                assert!(
+                    self.egfx.try_write().is_some(),
+                    "EGFX read guard still held"
+                );
+                assert!(
+                    self.encoder.try_write().is_some(),
+                    "encoder read guard still held"
+                );
+                self.sensor.snapshot()
+            }
+        }
+
+        let registry = Arc::new(SensorRegistry::new());
+        let collector =
+            SnapshotCollector::new(Arc::new(MetricsCollector::new()), Arc::clone(&registry));
+        collector.egfx_state().write().queue_depth = 3;
+        registry.register(Arc::new(Probe {
+            sensor: EgfxSensor::new("V10.5", collector.egfx_state()),
+            egfx: collector.egfx_state(),
+            encoder: collector.encoder_state(),
+        }));
+
+        let snap = collector.snapshot();
+        assert_eq!(snap.egfx.queue_depth, 3);
+        assert_eq!(snap.sensor_snapshots[0].values["egfx_queue_depth"], 3.0);
+    }
 
     #[test]
     fn snapshot_returns_defaults_when_no_sources_set() {
