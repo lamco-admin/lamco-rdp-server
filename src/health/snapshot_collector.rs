@@ -159,21 +159,22 @@ mod tests {
     #[test]
     fn snapshot_releases_state_locks_before_polling_sensors() {
         struct Probe {
+            sensor: EgfxSensor,
             egfx: Arc<RwLock<EgfxSnapshot>>,
             encoder: Arc<RwLock<Option<EncoderSnapshot>>>,
         }
 
         impl HealthSensor for Probe {
             fn layer(&self) -> ProtocolLayer {
-                ProtocolLayer::Egfx
+                self.sensor.layer()
             }
 
             fn version(&self) -> &str {
-                "V10.5"
+                self.sensor.version()
             }
 
             fn available_signals(&self) -> &[SignalDescriptor] {
-                &[]
+                self.sensor.available_signals()
             }
 
             fn snapshot(&self) -> SensorSnapshot {
@@ -187,7 +188,7 @@ mod tests {
                     self.encoder.try_write().is_some(),
                     "encoder read guard still held"
                 );
-                EgfxSensor::new(self.version(), Arc::clone(&self.egfx)).snapshot()
+                self.sensor.snapshot()
             }
         }
 
@@ -196,6 +197,7 @@ mod tests {
             SnapshotCollector::new(Arc::new(MetricsCollector::new()), Arc::clone(&registry));
         collector.egfx_state().write().queue_depth = 3;
         registry.register(Arc::new(Probe {
+            sensor: EgfxSensor::new("V10.5", collector.egfx_state()),
             egfx: collector.egfx_state(),
             encoder: collector.encoder_state(),
         }));
