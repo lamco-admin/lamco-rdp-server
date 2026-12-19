@@ -649,19 +649,45 @@ impl VaapiEncoder {
         )
         .map_err(|e| HardwareEncoderError::EncodeFailed(format!("Failed to create image: {e}")))?;
 
+        // The driver decides where each plane starts and how long its rows
+        // are (iHD aligns the surface height, so the UV plane does not start
+        // at width * height). nv12_data is tightly packed, so copy it plane by
+        // plane and row by row into the layout the VAImage describes.
+        let offsets = image.image().offsets;
+        let pitches = image.image().pitches;
+        let w = width as usize;
+        let h = height as usize;
+        let uv_rows = h.div_ceil(2);
         let image_data = image.as_mut();
-        // image_data is routinely larger than nv12_data (VA-API row-stride
-        // padding) -- only the reverse is an actual truncation risk.
-        if nv12_data.len() > image_data.len() {
+        let y_end = offsets[0] as usize + (h.saturating_sub(1)) * pitches[0] as usize + w;
+        let uv_end = offsets[1] as usize + (uv_rows.saturating_sub(1)) * pitches[1] as usize + w;
+        if nv12_data.len() < w * h + w * uv_rows
+            || (pitches[0] as usize) < w
+            || (pitches[1] as usize) < w
+            || y_end > image_data.len()
+            || uv_end > image_data.len()
+        {
             warn!(
                 frame_count = self.frame_count,
                 nv12_len = nv12_data.len(),
                 image_len = image_data.len(),
-                "vaapi diag: NV12 upload truncated -- source frame larger than VA image buffer"
+                ?offsets,
+                ?pitches,
+                "vaapi diag: NV12 frame does not fit the VA image layout, frame skipped"
             );
+            return Err(HardwareEncoderError::EncodeFailed(
+                "NV12 frame does not fit the VA image layout".to_string(),
+            ));
         }
-        let copy_len = nv12_data.len().min(image_data.len());
-        image_data[..copy_len].copy_from_slice(&nv12_data[..copy_len]);
+        let (y_src, uv_src) = nv12_data.split_at(w * h);
+        for row in 0..h {
+            let d = offsets[0] as usize + row * pitches[0] as usize;
+            image_data[d..d + w].copy_from_slice(&y_src[row * w..row * w + w]);
+        }
+        for row in 0..uv_rows {
+            let d = offsets[1] as usize + row * pitches[1] as usize;
+            image_data[d..d + w].copy_from_slice(&uv_src[row * w..row * w + w]);
+        }
         // Image dropped here, which triggers vaPutImage to upload to surface
         Ok(())
     }
