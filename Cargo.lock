@@ -3978,13 +3978,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "lamco-pipewire"
-version = "0.10.3"
+name = "lamco-frame-orientation"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "021ce12e833f037d381a71c25596e4e00abd2c436abede9a3c636573c1e95a0f"
+checksum = "3df9ce7cdf2c4f68199dc18dec0c9e08645077a58f535f412e4787e3d732ec3c"
+
+[[package]]
+name = "lamco-pipewire"
+version = "0.11.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6094579e6902cb9cf495c4e94264073db10a396ee109de302d1897fe35e1fd19"
 dependencies = [
  "anyhow",
  "futures",
+ "lamco-frame-orientation",
  "libc",
  "libspa",
  "libspa-sys",
@@ -4133,9 +4140,9 @@ dependencies = [
 
 [[package]]
 name = "lamco-video"
-version = "0.6.2"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c1e9b43a21f80568db53c93db26691a7345c8c902442bca8fccd4f01254d559"
+checksum = "0fce1fbab9881cff513f082bd973699c40f5898c793d77d8cc6b20eeddf3767d"
 dependencies = [
  "lamco-pipewire",
  "parking_lot 0.13.0",

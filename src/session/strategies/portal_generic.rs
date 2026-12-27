@@ -50,7 +50,7 @@ use xdg_desktop_portal_generic::{
         clipboard::{ClipboardPreference, create_clipboard_backend},
         input::{InputBackendConfig, create_input_backend},
     },
-    types::{CursorMode, DeviceTypes, SourceType},
+    types::{CursorMode, DamageRect, DeviceTypes, SourceType},
     wayland::WaylandConnection,
 };
 
@@ -90,6 +90,34 @@ fn swap_rb_in_place(data: &mut [u8]) {
     for pixel in data.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
+}
+
+/// A partial list would leave changed pixels outside the reported damage.
+/// An empty list lets the consumer compare the full picture instead.
+fn frame_damage(
+    rects: &[DamageRect],
+    width: u32,
+    height: u32,
+) -> Vec<lamco_pipewire::meta::DamageRect> {
+    let mut damage = Vec::with_capacity(rects.len());
+    for rect in rects {
+        if rect.x < 0
+            || rect.y < 0
+            || rect.width <= 0
+            || rect.height <= 0
+            || rect.x as u32 + rect.width as u32 > width
+            || rect.y as u32 + rect.height as u32 > height
+        {
+            return Vec::new();
+        }
+        damage.push(lamco_pipewire::meta::DamageRect {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width as u32,
+            height: rect.height as u32,
+        });
+    }
+    damage
 }
 
 /// Session strategy using embedded portal-generic backends.
@@ -1000,14 +1028,13 @@ impl SessionHandle for PortalGenericSessionHandle {
                         other => other,
                     };
 
-                    let converted = lamco_pipewire::frame::RawFrameData {
-                        data,
-                        width: Some(raw.width),
-                        height: Some(raw.height),
-                        stride: Some(raw.stride),
-                        format,
-                        monitor_index: Some(raw.node_id),
-                    };
+                    let mut converted = lamco_pipewire::frame::RawFrameData::new(data);
+                    converted.width = Some(raw.width);
+                    converted.height = Some(raw.height);
+                    converted.stride = Some(raw.stride);
+                    converted.format = format;
+                    converted.monitor_index = Some(raw.node_id);
+                    converted.damage = frame_damage(&raw.damage_regions, raw.width, raw.height);
                     if tx.send(converted).is_err() {
                         break;
                     }
@@ -1237,6 +1264,34 @@ impl SessionHandle for PortalGenericSessionHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_damage_must_fit_the_buffer_in_full() {
+        let rect = DamageRect {
+            x: 2,
+            y: 3,
+            width: 6,
+            height: 1,
+        };
+        let damage = frame_damage(&[rect], 8, 4);
+        assert_eq!(damage.len(), 1);
+        let d = &damage[0];
+        assert_eq!((d.x, d.y, d.width, d.height), (2, 3, 6, 1));
+
+        assert!(frame_damage(&[], 8, 4).is_empty());
+        for bad in [
+            DamageRect { x: -1, ..rect },
+            DamageRect { height: 0, ..rect },
+            DamageRect { width: -1, ..rect },
+            DamageRect {
+                width: i32::MAX,
+                ..rect
+            },
+            DamageRect { y: 4, ..rect },
+        ] {
+            assert!(frame_damage(&[rect, bad], 8, 4).is_empty());
+        }
+    }
 
     fn stream(node_id: u32, x: i32, width: u32) -> StreamInfo {
         StreamInfo {
