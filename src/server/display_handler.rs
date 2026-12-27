@@ -7827,6 +7827,7 @@ impl RdpServerDisplay for LamcoDisplayHandler {
         if let Some(ref state) = self.gfx_handler_state
             && let Ok(mut fc) = state.flow_controller.lock()
         {
+            fc.set_stream_fps(Self::stream_fps(&self.config));
             fc.set_autodetect_rtt_handle(Arc::clone(&ctx.autodetect.rtt));
         }
 
