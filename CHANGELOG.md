@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- With `portal-generic` and `wlr-virtual-pointer`, the server no longer drops
+  AINPUT wheel movements smaller than one RDP wheel unit.
+
 ## [1.4.6] - 2026-11-29
 
 This release makes the server safe to leave running: Sign-in is on by default, the server
