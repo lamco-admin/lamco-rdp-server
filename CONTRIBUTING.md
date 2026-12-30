@@ -11,7 +11,7 @@ Please note that lamco-rdp-server is licensed under the **Business Source Licens
 - The code is **source-available** but not fully open source
 - Free use is granted for single-server deployments and non-profits (see LICENSE for details)
 - Commercial use by larger organizations requires a license
-- The code will automatically convert to **Apache License 2.0** on **December 31, 2028**
+- Each released version converts to **Apache License 2.0** on its own Change Date, about three years after that version was first published; a version's `LICENSE` file gives its date
 
 **By contributing, you agree that your contributions will be licensed under the same terms.**
 
