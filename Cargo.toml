@@ -54,8 +54,8 @@ lamco-encoder-engine = { path = "crates/lamco-encoder-engine" }
 # requires ironrdp-cliprdr 0.9, which the patch supplies), so there is no
 # trait-diamond conflict.
 lamco-portal = { version = "0.5.4", features = ["dbus-clipboard"] }
-lamco-pipewire = { version = "0.10.3", features = ["audio", "damage"] }
-lamco-video = "0.6.1"
+lamco-pipewire = { version = "0.11.2", features = ["audio", "damage"] }
+lamco-video = "0.7.1"
 lamco-rdp-input = "0.2.2"
 lamco-clipboard-core = { version = "0.6.3", features = ["image"] }
 lamco-rdp-clipboard = "0.7.0"

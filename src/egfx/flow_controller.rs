@@ -204,6 +204,11 @@ impl FlowController {
         }
     }
 
+    /// Use the capture rate to estimate how many frames fit in one round trip.
+    pub(crate) fn set_stream_fps(&mut self, fps: u32) {
+        self.config.refresh_rate = fps;
+    }
+
     /// Wire a shared NetworkAutoDetect RTT handle. The server writes the latest
     /// measured RTT into it; the controller reads it as a freshness floor (see
     /// `effective_rtt`).
@@ -622,6 +627,20 @@ mod tests {
         // delayed_frames = 100000us * 30 / 1000000 = 3
         // activate_th = max(2, min(3+2, 30)) = 5
         assert_eq!(fc.adaptive_threshold(), 5);
+    }
+
+    #[test]
+    fn two_outstanding_frames_at_22_ms_do_not_throttle_a_60_fps_stream() {
+        let mut fc = FlowController::new(cfg());
+        fc.set_autodetect_rtt_handle(Arc::new(AtomicU32::new(22)));
+        assert_eq!(fc.adaptive_threshold(), 2);
+
+        fc.set_stream_fps(60);
+        fc.unack_frame(1, 1);
+        fc.unack_frame(2, 1);
+        assert!(!fc.should_throttle());
+        fc.unack_frame(3, 1);
+        assert!(fc.should_throttle());
     }
 
     #[test]

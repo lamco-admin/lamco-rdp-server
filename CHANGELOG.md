@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Direct Wayland capture skips queued pictures when the encoder falls behind and passes the
+  compositor's damage rectangles to the encoder on consecutive frames.
+- EGFX uses the configured stream rate when estimating how many frames fit in a round trip.
+
 ## [1.4.6] - 2026-11-29
 
 This release makes the server safe to leave running: Sign-in is on by default, the server

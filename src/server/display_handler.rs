@@ -3484,6 +3484,7 @@ impl LamcoDisplayHandler {
         let mut capture_delivered = false;
         // A frame the idle wait below received, handed to the next iteration.
         let mut pending_frame: Option<VideoFrame> = None;
+        let mut last_avc_frame = None;
         let mut seen_capture_generation = handler
             .capture_generation
             .load(std::sync::atomic::Ordering::Acquire);
@@ -4243,6 +4244,7 @@ impl LamcoDisplayHandler {
                 // The stream that delivered is gone; the replacement has to
                 // show it works before the never-started watchdog stands down.
                 seen_capture_generation = capture_generation;
+                last_avc_frame = None;
                 capture_delivered = false;
             }
 
@@ -4405,7 +4407,11 @@ impl LamcoDisplayHandler {
                 // (damage regions in particular are stale slot contents rather
                 // than a fresh claim), so encoding it puts garbage on the wire.
                 // Drop it here and let the None path handle the resulting gap.
-                let frame = pending_frame.take().or_else(|| frame_rx.try_recv().ok());
+                let mut frame = pending_frame.take().or_else(|| frame_rx.try_recv().ok());
+                if handler.direct_channel_mode() {
+                    frame = frame
+                        .map(|first| latest_direct_frame(first, &mut frame_rx, last_avc_frame));
+                }
                 // A compositor attaches the cursor bitmap only when the shape changes, and
                 // the frame it rides on may never reach process_cursor_update: Frames taken
                 // before a client connects, corrupted ones and paced ones are dropped below.
@@ -5560,6 +5566,10 @@ impl LamcoDisplayHandler {
                 v
             });
             if transform_value != 0 {
+                if handler.direct_channel_mode() {
+                    // The rectangles are in the original buffer's coordinates.
+                    frame.damage_regions.clear();
+                }
                 let pixel_data = match &frame.buffer {
                     lamco_pipewire::FrameBuffer::Memory(data) => data,
                     lamco_pipewire::FrameBuffer::DmaBuf(_) => {
@@ -6441,6 +6451,13 @@ impl LamcoDisplayHandler {
                     let mut compositor_vs_pixel_diff: Option<f32> = None;
 
                     let mut damage_regions = if force_full_frame {
+                        // A gap after an IDR must compare against the IDR, even
+                        // when the picture has reverted to its pre-IDR contents.
+                        if handler.direct_channel_mode()
+                            && let Some(detector) = &mut damage_detector_opt
+                        {
+                            detector.update_reference(&pixel_data);
+                        }
                         // Force full frame - either periodic IDR or first frame after init
                         if periodic_idr_due {
                             debug!(
@@ -6926,6 +6943,7 @@ impl LamcoDisplayHandler {
                         {
                             Ok(frame_id) => {
                                 engine.committed(&plan, h264.is_some(), now);
+                                last_avc_frame = Some(frame.frame_id);
                                 egfx_frames_sent += 1;
                                 if let Some(ref s) = handler.gfx_handler_state
                                     && let Ok(mut fc) = s.flow_controller.lock()
@@ -7040,6 +7058,7 @@ impl LamcoDisplayHandler {
 
                             match send_result {
                                 Ok(_frame_id) => {
+                                    last_avc_frame = Some(frame.frame_id);
                                     egfx_frames_sent += 1;
                                     if encoder.aux_refresh_pending()
                                         || encoder.chroma_refresh_pending()
@@ -7233,6 +7252,11 @@ impl LamcoDisplayHandler {
                 }
             }
 
+            if handler.direct_channel_mode() {
+                // The bitmap converter sends only the listed rectangles. Its
+                // client need not have the last picture submitted over AVC.
+                frame.damage_regions.clear();
+            }
             let frame_monitor_index = frame.monitor_index;
             let convert_start = std::time::Instant::now();
             let bitmap_update = match handler.convert_to_bitmap(frame).await {
@@ -7803,6 +7827,7 @@ impl RdpServerDisplay for LamcoDisplayHandler {
         if let Some(ref state) = self.gfx_handler_state
             && let Ok(mut fc) = state.flow_controller.lock()
         {
+            fc.set_stream_fps(Self::stream_fps(&self.config));
             fc.set_autodetect_rtt_handle(Arc::clone(&ctx.autodetect.rtt));
         }
 
@@ -8224,6 +8249,28 @@ fn into_bgr_order(mut frame: VideoFrame) -> VideoFrame {
     frame
 }
 
+/// Direct capture sends complete pictures. PipeWire can also queue cursor-only
+/// updates and one-off cursor bitmaps, so leave its queue in order.
+fn latest_direct_frame(
+    mut frame: VideoFrame,
+    rx: &mut mpsc::Receiver<VideoFrame>,
+    last_avc_frame: Option<u64>,
+) -> VideoFrame {
+    // Bound the work even if the producer refills the queue as we drain it.
+    for _ in 0..rx.len() {
+        let Ok(next) = rx.try_recv() else { break };
+        frame = next;
+    }
+
+    // The direct adapter numbers frames before enqueueing them. Damage is
+    // relative to the preceding capture, even if it was dropped upstream,
+    // paced out or skipped above. On a gap let the detector compare pixels.
+    if last_avc_frame.is_none_or(|id| id.checked_add(1) != Some(frame.frame_id)) {
+        frame.damage_regions.clear();
+    }
+    frame
+}
+
 /// Apply a buffer transform to pixel data.
 ///
 /// Implements all 8 values from the SPA/wl_output transform spec using
@@ -8631,6 +8678,38 @@ mod tests {
 
     fn frame_from(stream_id: u32) -> VideoFrame {
         VideoFrame::new(1, 4, 4, 16, lamco_pipewire::PixelFormat::BGRx, stream_id)
+    }
+
+    fn direct_frame(id: u64) -> VideoFrame {
+        let mut frame = frame_from(73);
+        frame.frame_id = id;
+        frame
+            .damage_regions
+            .push(lamco_pipewire::ffi::DamageRegion::new(1, 1, 2, 2));
+        frame
+    }
+
+    #[test]
+    fn direct_capture_keeps_damage_only_for_consecutive_pictures() {
+        let (_tx, mut rx) = mpsc::channel(4);
+        let next = latest_direct_frame(direct_frame(4), &mut rx, Some(3));
+        assert_eq!(next.damage_regions.len(), 1);
+        for previous in [None, Some(2), Some(4)] {
+            let frame = latest_direct_frame(direct_frame(4), &mut rx, previous);
+            assert!(frame.damage_regions.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_queued_picture_supersedes_the_one_received_during_the_idle_wait() {
+        let (tx, mut rx) = mpsc::channel(4);
+        tx.try_send(direct_frame(3)).unwrap();
+        tx.try_send(direct_frame(4)).unwrap();
+
+        let frame = latest_direct_frame(direct_frame(2), &mut rx, Some(1));
+        assert_eq!(frame.frame_id, 4);
+        assert!(frame.damage_regions.is_empty());
+        assert!(rx.is_empty());
     }
 
     #[test]
