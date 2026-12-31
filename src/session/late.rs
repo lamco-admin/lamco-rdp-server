@@ -200,6 +200,13 @@ impl SessionHandle for LateSession {
         }
     }
 
+    async fn stage_pointer_axis_fractional(&self, dx_120: f64, dy_120: f64) -> Result<()> {
+        match self.input() {
+            Some(session) => session.stage_pointer_axis_fractional(dx_120, dy_120).await,
+            None => Ok(()),
+        }
+    }
+
     async fn commit_input_batch(&self) -> Result<()> {
         match self.input() {
             Some(session) => session.commit_input_batch().await,

@@ -94,7 +94,7 @@ use crate::input::{
 };
 
 /// AINPUT wheel values are RDP wheel units scaled by this (16.16 fixed point).
-const AINPUT_WHEEL_SCALE: i32 = 0x10000;
+const AINPUT_WHEEL_SCALE: f64 = 65536.0;
 
 /// Map a Unicode code point to an evdev keycode and whether Shift is needed.
 /// Covers printable ASCII (0x20-0x7E) on US QWERTY layout.
@@ -1192,12 +1192,12 @@ impl LamcoInputHandler {
                 // 16.16 fixed point (client/common/client.c); unscaled, one
                 // notch replays as 65536 detents. Same sign convention as the
                 // RDP wheel, so the vertical axis flips as above.
-                let dx = x / AINPUT_WHEEL_SCALE;
-                let dy = -(y / AINPUT_WHEEL_SCALE);
+                let dx = f64::from(x) / AINPUT_WHEEL_SCALE;
+                let dy = -f64::from(y) / AINPUT_WHEEL_SCALE;
                 trace!(x, y, dx, dy, "AINPUT wheel");
-                mouse.handle_scroll(dx, dy)?;
+                mouse.handle_scroll(dx as i32, dy as i32)?;
                 session_handle
-                    .stage_pointer_axis_discrete(dx, dy)
+                    .stage_pointer_axis_fractional(dx, dy)
                     .await
                     .map_err(input_injection_err)?;
             }

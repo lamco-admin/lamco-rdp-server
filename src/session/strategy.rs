@@ -341,6 +341,13 @@ pub trait SessionHandle: Send + Sync {
         self.notify_pointer_axis_discrete(dx_120, dy_120).await
     }
 
+    /// AINPUT can send fractions of a 120th of a notch. Keep the discrete
+    /// path for backends that only accept whole wheel units.
+    async fn stage_pointer_axis_fractional(&self, dx_120: f64, dy_120: f64) -> Result<()> {
+        self.stage_pointer_axis_discrete(dx_120 as i32, dy_120 as i32)
+            .await
+    }
+
     /// Commit every pointer-device event staged since the last commit as one
     /// atomic unit. Default: no-op, matching the `stage_*` defaults above
     /// (which already commit immediately via the existing `notify_pointer_*`

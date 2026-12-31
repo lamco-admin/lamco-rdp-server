@@ -48,7 +48,7 @@ use xdg_desktop_portal_generic::{
     services::{
         capture::{CapturePreference, create_capture_backend},
         clipboard::{ClipboardPreference, create_clipboard_backend},
-        input::{InputBackendConfig, create_input_backend},
+        input::{InputBackendConfig, InputProtocol, create_input_backend},
     },
     types::{CursorMode, DeviceTypes, SourceType},
     wayland::WaylandConnection,
@@ -318,7 +318,7 @@ impl SessionStrategy for PortalGenericStrategy {
                 let mut cfg = InputBackendConfig::from_env();
                 // Only override if env didn't explicitly set a preference
                 if std::env::var("XDP_GENERIC_INPUT_PROTOCOL").is_err() {
-                    cfg.preferred = xdg_desktop_portal_generic::services::input::InputProtocol::WlrVirtualInput;
+                    cfg.preferred = InputProtocol::WlrVirtualInput;
                 }
                 cfg
             };
@@ -449,6 +449,10 @@ impl SessionStrategy for PortalGenericStrategy {
 
             let handle = PortalGenericSessionHandle {
                 session_id,
+                wheel: WlrWheel::for_pointer(
+                    protocols.wlr_virtual_pointer,
+                    input_backend.protocol_type(),
+                ),
                 input_backend: Arc::new(Mutex::new(input_backend)),
                 uinput_pointer,
                 pointer_backend,
@@ -805,8 +809,64 @@ impl SessionHandle for PortalGenericSessionWithStop {
         self.handle.notify_pointer_axis(dx, dy).await
     }
 
+    async fn stage_pointer_axis_fractional(&self, dx_120: f64, dy_120: f64) -> Result<()> {
+        let Some(wheel) = &self.handle.wheel else {
+            return self
+                .handle
+                .stage_pointer_axis_fractional(dx_120, dy_120)
+                .await;
+        };
+        let delta = wheel.lock().sample(dx_120, dy_120);
+        if let Some((dx, dy)) = delta {
+            self.handle.notify_pointer_axis(dx, dy).await?;
+        }
+        Ok(())
+    }
+
+    async fn activate_input(&self) -> Result<()> {
+        if let Some(wheel) = &self.handle.wheel {
+            *wheel.lock() = WlrWheel::default();
+        }
+        Ok(())
+    }
+
     fn clipboard_source(&self) -> crate::session::strategy::ClipboardSource {
         self.handle.clipboard_source()
+    }
+}
+
+#[derive(Default)]
+struct WlrWheel {
+    x: f64,
+    y: f64,
+}
+
+impl WlrWheel {
+    fn for_pointer(
+        has_wlr_pointer: bool,
+        protocol: InputProtocol,
+    ) -> Option<parking_lot::Mutex<Self>> {
+        (has_wlr_pointer && protocol == InputProtocol::WlrVirtualInput).then(Default::default)
+    }
+
+    fn sample(&mut self, dx: f64, dy: f64) -> Option<(f64, f64)> {
+        // One notch is 120 wheel units or 15 axis units. Wayland's
+        // wl_fixed_t can carry only multiples of 1/256 of an axis unit.
+        fn axis(delta: f64, remainder: &mut f64) -> f64 {
+            let fixed = delta * (15.0 * 256.0 / 120.0) + *remainder;
+            *remainder = fixed.fract();
+            fixed.trunc() / 256.0
+        }
+
+        // The wlr backend treats (0, 0) as axis_stop. Only send it when
+        // the client actually sent zero, never as a result of rounding.
+        if dx == 0.0 && dy == 0.0 {
+            *self = Self::default();
+            return Some((0.0, 0.0));
+        }
+        let x = axis(dx, &mut self.x);
+        let y = axis(dy, &mut self.y);
+        (x != 0.0 || y != 0.0).then_some((x, y))
     }
 }
 
@@ -816,6 +876,7 @@ impl SessionHandle for PortalGenericSessionWithStop {
 /// expected by the RDP server's session management layer.
 pub struct PortalGenericSessionHandle {
     session_id: String,
+    wheel: Option<parking_lot::Mutex<WlrWheel>>,
     input_backend: Arc<Mutex<Box<dyn InputBackend>>>,
     /// Application-owned `/dev/uinput` pointer, used only on compositors that
     /// expose a virtual keyboard but no `wlr-virtual-pointer` (COSMIC). When
@@ -1237,6 +1298,42 @@ impl SessionHandle for PortalGenericSessionHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fractional_wheel_requires_a_wlr_pointer() {
+        // A virtual keyboard alone can still select WlrVirtualInput.
+        // The uinput fallback treats any nonzero delta as a full notch.
+        assert!(WlrWheel::for_pointer(false, InputProtocol::WlrVirtualInput).is_none());
+        assert!(WlrWheel::for_pointer(true, InputProtocol::Eis).is_none());
+        assert!(WlrWheel::for_pointer(true, InputProtocol::WlrVirtualInput).is_some());
+    }
+
+    #[test]
+    fn small_wheel_samples_travel_as_far_as_one_notch() {
+        let mut wheel = WlrWheel::default();
+        let mut distance = (0.0, 0.0);
+        for _ in 0..240 {
+            let (x, y) = wheel.sample(-0.5, 0.5).unwrap();
+            distance.0 += x;
+            distance.1 += y;
+        }
+        assert_eq!(distance, (-15.0, 15.0));
+        assert_eq!(wheel.sample(-120.0, 120.0), Some(distance));
+    }
+
+    #[test]
+    fn subpixel_scroll_accumulates_without_sending_axis_stop() {
+        let mut wheel = WlrWheel::default();
+        let half_step = 1.0 / 64.0;
+        assert_eq!(wheel.sample(half_step, -half_step), None);
+        assert_eq!(wheel.sample(half_step, 0.0), Some((1.0 / 256.0, 0.0)));
+        assert_eq!(wheel.sample(0.0, -half_step), Some((0.0, -1.0 / 256.0)));
+
+        assert_eq!(wheel.sample(half_step, 0.0), None);
+        assert_eq!(wheel.sample(0.0, 0.0), Some((0.0, 0.0)));
+        assert_eq!(wheel.sample(half_step, 0.0), None);
+        assert_eq!(wheel.sample(-half_step, 0.0), None);
+    }
 
     fn stream(node_id: u32, x: i32, width: u32) -> StreamInfo {
         StreamInfo {
