@@ -20,7 +20,7 @@
 //! │  │           PipeWireAudioHandler (handler.rs)                ││
 //! │  │  - Format negotiation                                       ││
 //! │  │  - Capture start and stop                                   ││
-//! │  │  - Wave PDUs through ServerEvent::Rdpsnd                    ││
+//! │  │  - Wave PDUs through ServerEvent::RdpsndWithValidity        ││
 //! │  └─────────────────────────────────────────────────────────────┘│
 //! └─────────────────────────────────────────────────────────────────┘
 //!          │

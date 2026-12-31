@@ -16,7 +16,7 @@
 //!       │
 //!       └── build_backend() → PipeWireAudioHandler
 //!                                    │
-//!                                    └── sends ServerEvent::Rdpsnd(Wave)
+//!                                    └── sends ServerEvent::RdpsndWithValidity
 //!                                              │
 //!                                              ▼
 //!                                    RdpServer event loop

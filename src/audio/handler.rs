@@ -8,22 +8,24 @@
 //! 1. `get_formats()` - Server advertises supported audio formats to client
 //! 2. Client responds with its supported formats
 //! 3. `start()` - Handler selects best matching format and starts capture
-//! 4. Audio frames sent via `ServerEvent::Rdpsnd(Wave)` → server calls `rdpsnd.wave()`
+//! 4. Audio frames sent via `ServerEvent::RdpsndWithValidity` → server calls `rdpsnd.wave()`
 //! 5. `stop()` - Handler stops capture on session end
 //!
 //! # Event Flow
 //!
 //! Audio data flows through the server event channel:
 //! ```text
-//! PipeWire capture → encode → ServerEvent::Rdpsnd(Wave) → RdpServer → client
+//! PipeWire capture → encode → ServerEvent::RdpsndWithValidity → RdpServer → client
 //! ```
+
+use std::{ops::ControlFlow, sync::Arc};
 
 use ironrdp_rdpsnd::{
     pdu::{AudioFormat, WaveFormat},
     server::{NegotiatedFormat, RdpsndError, RdpsndServerHandler, RdpsndServerMessage},
 };
 use ironrdp_server::ServerEvent;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc, oneshot};
 use tracing::{debug, error, info, warn};
 
 use crate::{
@@ -38,6 +40,10 @@ use crate::{
     },
     config::AudioConfig,
 };
+
+/// The most audio the server may hold before writing it to the client. The server's event channel
+/// has no limit, so without this, waves pile up in memory for a session that stopped taking events.
+const UNSENT_AUDIO_MAX_MS: u32 = 2000;
 
 #[derive(Debug, Clone)]
 struct FormatSpec {
@@ -75,6 +81,8 @@ pub struct PipeWireAudioHandler {
     active: bool,
     capture_stop: Option<oneshot::Sender<()>>,
     pump: Option<tokio::task::JoinHandle<()>>,
+    /// Limits unsent audio waves; closing it makes the server drop this capture's queued waves.
+    unsent: Option<Arc<Semaphore>>,
     /// The client's play-out queue, and the audio the pump is to leave out to shorten it.
     catch_up: Option<(PlayoutQueue, LeaveOut)>,
 }
@@ -216,6 +224,7 @@ impl PipeWireAudioHandler {
             active: false,
             capture_stop: None,
             pump: None,
+            unsent: None,
             catch_up: None,
         }
     }
@@ -225,25 +234,6 @@ impl PipeWireAudioHandler {
     pub fn with_route(mut self, route: AudioRoute) -> Self {
         self.route = route;
         self
-    }
-
-    /// Returns `true` if sent, `false` if no event channel.
-    pub fn send_audio(&self, data: Vec<u8>, timestamp: u32) -> bool {
-        // Desktop audio is not played to a client before login.
-        if !crate::login::gate().is_open() {
-            return true;
-        }
-        if let Some(sender) = &self.event_sender {
-            let msg = ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(data, timestamp));
-            if let Err(e) = sender.send(msg) {
-                error!("Failed to send audio event: {}", e);
-                return false;
-            }
-            true
-        } else {
-            warn!("No event sender available, audio not sent");
-            false
-        }
     }
 
     pub fn can_send_audio(&self) -> bool {
@@ -416,6 +406,12 @@ impl RdpsndServerHandler for PipeWireAudioHandler {
         let leave_out = LeaveOut::new(frame_ms);
         self.catch_up = Some((PlayoutQueue::new(frame_ms), leave_out.clone()));
 
+        let unsent_waves = (UNSENT_AUDIO_MAX_MS / frame_ms).max(1) as usize;
+        let unsent = Arc::new(Semaphore::new(unsent_waves));
+        if let Some(previous) = self.unsent.replace(Arc::clone(&unsent)) {
+            previous.close();
+        }
+
         let (stop_tx, stop_rx) = oneshot::channel();
         let pump = tokio::spawn(audio_pump(
             handle,
@@ -425,6 +421,7 @@ impl RdpsndServerHandler for PipeWireAudioHandler {
             frame_len,
             own_sink_fallback,
             leave_out,
+            unsent,
         ));
         self.capture_stop = Some(stop_tx);
         self.pump = Some(pump);
@@ -485,6 +482,9 @@ impl RdpsndServerHandler for PipeWireAudioHandler {
         if let Some(stop_tx) = self.capture_stop.take() {
             let _ = stop_tx.send(());
         }
+        if let Some(unsent) = self.unsent.take() {
+            unsent.close();
+        }
         self.pump.take();
         self.catch_up = None;
         self.active = false;
@@ -508,13 +508,52 @@ fn own_sink_capture(
         .ok()
 }
 
+/// Send (`Some(permit)`), drop (`None`), or stop (`Break`); drops last until half are free.
+fn wave_permit(
+    unsent: &Arc<Semaphore>,
+    permits: usize,
+    dropped: &mut Option<u64>,
+) -> ControlFlow<(), Option<OwnedSemaphorePermit>> {
+    if unsent.is_closed() {
+        return ControlFlow::Break(());
+    }
+    if let Some(count) = dropped {
+        if unsent.available_permits() < permits.div_ceil(2) {
+            *count += 1;
+            return ControlFlow::Continue(None);
+        }
+        info!("The server took the waiting audio; resuming audio after dropping {count} waves");
+        *dropped = None;
+    }
+    match Arc::clone(unsent).try_acquire_owned() {
+        Ok(permit) => ControlFlow::Continue(Some(permit)),
+        Err(TryAcquireError::Closed) => ControlFlow::Break(()),
+        Err(TryAcquireError::NoPermits) => {
+            if dropped.is_none() {
+                warn!(
+                    "{permits} waves of audio are waiting to be written to the client; dropping \
+                     new audio until the server takes them"
+                );
+            }
+            *dropped.get_or_insert(0) += 1;
+            ControlFlow::Continue(None)
+        }
+    }
+}
+
 /// Drains captured PCM into `frame_len`-sample chunks, encodes each, and hands
 /// the result to the server event loop as an RDPSND wave. Runs until the client
 /// stops audio (`stop_rx`), the capture stream ends, or the event channel closes.
 ///
 /// With `own_sink_fallback`, a capture that ends before delivering anything is
 /// replaced, once, by a capture of the server's own sink. Waves `leave_out` asks for
-/// are encoded and dropped, so the client's queue shortens by that much.
+/// are encoded and dropped, so the client's queue shortens by that much. Each wave
+/// holds a permit from `unsent` until the server writes or discards it; `wave_permit`
+/// says when waves are dropped instead, and a closed `unsent` stops the pump.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate value the spawned pump task owns"
+)]
 async fn audio_pump(
     mut handle: AudioCaptureHandle,
     mut stop_rx: oneshot::Receiver<()>,
@@ -523,10 +562,13 @@ async fn audio_pump(
     frame_len: usize,
     mut own_sink_fallback: Option<(AudioRoute, CaptureConfig)>,
     leave_out: LeaveOut,
+    unsent: Arc<Semaphore>,
 ) {
     let start = std::time::Instant::now();
     let mut pending: Vec<i16> = Vec::with_capacity(frame_len * 4);
     let mut delivered = false;
+    let mut dropped: Option<u64> = None;
+    let permits = unsent.available_permits();
 
     loop {
         tokio::select! {
@@ -563,8 +605,24 @@ async fn audio_pump(
                             if leave_out.drop_wave() {
                                 continue;
                             }
-                            let wave = RdpsndServerMessage::Wave(data, timestamp);
-                            if sender.send(ServerEvent::Rdpsnd(wave)).is_err() {
+                            let ControlFlow::Continue(permit) =
+                                wave_permit(&unsent, permits, &mut dropped)
+                            else {
+                                handle.stop();
+                                return;
+                            };
+                            let Some(permit) = permit else {
+                                continue;
+                            };
+                            let wave = ServerEvent::RdpsndWithValidity {
+                                message: RdpsndServerMessage::Wave(data, timestamp),
+                                permit: Some(permit),
+                                is_current: {
+                                    let unsent = Arc::clone(&unsent);
+                                    Box::new(move || !unsent.is_closed())
+                                },
+                            };
+                            if sender.send(wave).is_err() {
                                 handle.stop();
                                 return;
                             }
@@ -584,6 +642,9 @@ impl Drop for PipeWireAudioHandler {
     fn drop(&mut self) {
         if let Some(stop_tx) = self.capture_stop.take() {
             let _ = stop_tx.send(());
+        }
+        if let Some(unsent) = self.unsent.take() {
+            unsent.close();
         }
     }
 }
@@ -620,6 +681,72 @@ mod tests {
         assert!(!handler.is_active());
         assert!(!handler.can_send_audio());
         assert_eq!(handler.node_id(), Some(42));
+    }
+
+    #[test]
+    fn stop_closes_the_wave_permits() {
+        let mut handler = PipeWireAudioHandler::new(AudioConfig::default(), None, None);
+        let unsent = Arc::new(Semaphore::new(1));
+        handler.unsent = Some(Arc::clone(&unsent));
+        handler.active = true;
+        handler.stop();
+        assert!(unsent.is_closed());
+        assert!(handler.unsent.is_none());
+    }
+
+    #[test]
+    fn dropping_the_handler_closes_the_wave_permits() {
+        let mut handler = PipeWireAudioHandler::new(AudioConfig::default(), None, None);
+        let unsent = Arc::new(Semaphore::new(1));
+        handler.unsent = Some(Arc::clone(&unsent));
+        drop(handler);
+        assert!(unsent.is_closed());
+    }
+
+    #[test]
+    fn waves_are_dropped_until_half_the_permits_are_free_again() {
+        let unsent = Arc::new(Semaphore::new(4));
+        let mut dropped = None;
+        let mut sent: Vec<_> = (0..4)
+            .map(|_| match wave_permit(&unsent, 4, &mut dropped) {
+                ControlFlow::Continue(Some(permit)) => permit,
+                other => panic!("expected a permit, got {other:?}"),
+            })
+            .collect();
+        assert!(matches!(
+            wave_permit(&unsent, 4, &mut dropped),
+            ControlFlow::Continue(None)
+        ));
+        assert_eq!(dropped, Some(1));
+        // One permit free is not half of four: still dropping.
+        sent.pop();
+        assert!(matches!(
+            wave_permit(&unsent, 4, &mut dropped),
+            ControlFlow::Continue(None)
+        ));
+        assert_eq!(dropped, Some(2));
+        sent.pop();
+        assert!(matches!(
+            wave_permit(&unsent, 4, &mut dropped),
+            ControlFlow::Continue(Some(_))
+        ));
+        assert_eq!(dropped, None);
+    }
+
+    #[test]
+    fn a_closed_semaphore_stops_the_pump_even_while_dropping() {
+        let unsent = Arc::new(Semaphore::new(1));
+        let mut dropped = Some(3);
+        unsent.close();
+        assert!(matches!(
+            wave_permit(&unsent, 1, &mut dropped),
+            ControlFlow::Break(())
+        ));
+        let mut dropped = None;
+        assert!(matches!(
+            wave_permit(&unsent, 1, &mut dropped),
+            ControlFlow::Break(())
+        ));
     }
 
     #[test]
