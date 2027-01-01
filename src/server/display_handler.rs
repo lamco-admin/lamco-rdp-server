@@ -1796,9 +1796,15 @@ impl LamcoDisplayHandler {
         *self.health_reporter.write().await = Some(reporter);
     }
 
-    /// Tell the health monitor a served client has gone, so the degradations
-    /// its own channel teardown produced do not outlive it.
+    async fn disconnect_input(&self) {
+        if let Some(input) = self.input_handler.read().await.as_ref() {
+            input.notify_disconnect().await;
+        }
+    }
+
+    /// Finish the client's input and clear any health degradations from teardown.
     pub async fn report_client_disconnected(&self) {
+        self.disconnect_input().await;
         if let Some(ref reporter) = *self.health_reporter.read().await {
             reporter.report(crate::health::HealthEvent::ClientDisconnected);
         }
@@ -7780,6 +7786,11 @@ impl RdpServerDisplay for LamcoDisplayHandler {
             .as_ref()
             .is_none_or(|held| !Arc::ptr_eq(held, &ctx.autodetect.bandwidth_generation));
         if new_link {
+            // A short connection can be mistaken for a handshake probe and
+            // skip disconnect cleanup. A resize reuses the same link.
+            if self.client_active.load(std::sync::atomic::Ordering::SeqCst) {
+                self.disconnect_input().await;
+            }
             self.link_generation
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }

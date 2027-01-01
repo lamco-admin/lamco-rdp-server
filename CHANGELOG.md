@@ -10,7 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Holding Win, Ctrl, Alt or Shift until the client repeats it no longer leaves
-  the modifier stuck on the wlr virtual keyboard after release (#100).
+  the modifier stuck on the wlr virtual keyboard after release. Disconnecting
+  also releases held letters and modifiers before the next client types (#100).
 
 ## [1.4.6] - 2026-11-29
 

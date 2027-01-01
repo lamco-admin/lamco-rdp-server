@@ -340,6 +340,8 @@ pub enum InputEvent {
     /// unlike a mouse Move, a touch frame can carry a DOWN or UP transition
     /// whose loss would desync the per-contact state machine.
     Touch(TouchEventPdu),
+    /// Finish this client's batch before taking input from the next one.
+    Disconnect,
 }
 
 // The wlr virtual keyboard counts each modifier down, even for auto-repeat.
@@ -347,6 +349,7 @@ pub enum InputEvent {
 // also resets on display reactivation and never sees Unicode input.
 #[derive(Default)]
 struct HeldKeys {
+    letters: BTreeSet<u32>,
     // A scancode (None) and shifted Unicode keys (Some(keycode)) can hold
     // the same Shift. Only the last release should reach the keyboard.
     modifiers: BTreeMap<u32, BTreeSet<Option<u32>>>,
@@ -361,31 +364,37 @@ impl HeldKeys {
 
     fn record(&mut self, code: u32, pressed: bool, shift_for: Option<u32>) {
         use lamco_rdp_input::keycodes::{
-            KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTMETA,
-            KEY_RIGHTSHIFT,
+            KEY_A, KEY_L, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_M, KEY_P, KEY_Q,
+            KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTMETA, KEY_RIGHTSHIFT, KEY_Z,
         };
 
-        if !matches!(
-            code,
-            KEY_LEFTSHIFT
-                | KEY_RIGHTSHIFT
-                | KEY_LEFTCTRL
-                | KEY_RIGHTCTRL
-                | KEY_LEFTALT
-                | KEY_RIGHTALT
-                | KEY_LEFTMETA
-                | KEY_RIGHTMETA
-        ) {
-            return;
-        }
-        if pressed {
-            self.modifiers.entry(code).or_default().insert(shift_for);
-        } else if let Some(sources) = self.modifiers.get_mut(&code) {
-            sources.remove(&shift_for);
-            if sources.is_empty() {
-                self.modifiers.remove(&code);
+        match code {
+            KEY_Q..=KEY_P | KEY_A..=KEY_L | KEY_Z..=KEY_M => {
+                if pressed {
+                    self.letters.insert(code);
+                } else {
+                    self.letters.remove(&code);
+                }
             }
+            KEY_LEFTSHIFT | KEY_RIGHTSHIFT | KEY_LEFTCTRL | KEY_RIGHTCTRL | KEY_LEFTALT
+            | KEY_RIGHTALT | KEY_LEFTMETA | KEY_RIGHTMETA => {
+                if pressed {
+                    self.modifiers.entry(code).or_default().insert(shift_for);
+                } else if let Some(sources) = self.modifiers.get_mut(&code) {
+                    sources.remove(&shift_for);
+                    if sources.is_empty() {
+                        self.modifiers.remove(&code);
+                    }
+                }
+            }
+            // Don't complete an action bound to releasing Space or Enter.
+            _ => {}
         }
+    }
+
+    // Stop a repeating letter before lifting its modifiers.
+    fn into_releases(self) -> impl Iterator<Item = u32> {
+        self.letters.into_iter().chain(self.modifiers.into_keys())
     }
 }
 
@@ -523,6 +532,7 @@ impl LamcoInputHandler {
         tokio::spawn(async move {
             let mut keyboard_batch = Vec::with_capacity(16);
             let mut held = HeldKeys::default();
+            let mut disconnecting = false;
             let mut mouse_batch = Vec::with_capacity(16);
             let mut touch_batch = Vec::with_capacity(16);
             let mut last_flush = Instant::now();
@@ -565,7 +575,7 @@ impl LamcoInputHandler {
 
             loop {
                 tokio::select! {
-                    Some(event) = input_rx.recv() => {
+                    Some(event) = input_rx.recv(), if !disconnecting => {
                         // Whatever the client just did is about to change the screen:
                         // take every captured frame again, so the first change isn't
                         // waiting on an idle sample.
@@ -583,19 +593,22 @@ impl LamcoInputHandler {
                                 trace!("📥 Input queue: received touch frame");
                                 touch_batch.push(pdu);
                             }
+                            InputEvent::Disconnect => disconnecting = true,
                         }
                     }
 
                     // Armed only while something is queued: an always-on 10 ms tick
                     // woke the server 100 times a second with nothing to flush.
                     () = tokio::time::sleep_until(tokio::time::Instant::from_std(last_flush + batch_interval)),
-                        if !(keyboard_batch.is_empty() && mouse_batch.is_empty() && touch_batch.is_empty()) => {
+                        if disconnecting || !(keyboard_batch.is_empty() && mouse_batch.is_empty() && touch_batch.is_empty()) => {
+                        let disconnected = std::mem::take(&mut disconnecting);
                         // Discard a queued batch instead of attempting it against a
                         // session the compositor has already torn down (PerConnection
                         // backends re-establish per client; there's a window between
                         // teardown and the next client's establish where input can
                         // still be queued here).
                         if !session_handle_clone.is_session_valid() {
+                            held = HeldKeys::default();
                             let discarded = keyboard_batch.len() + mouse_batch.len() + touch_batch.len();
                             if discarded > 0 {
                                 trace!(
@@ -612,6 +625,7 @@ impl LamcoInputHandler {
                         // The desktop's permission has no input device: The portal would
                         // refuse each of these, and each refusal was a warning.
                         if session_handle_clone.input_granted() == Some(false) {
+                            held = HeldKeys::default();
                             keyboard_batch.clear();
                             mouse_batch.clear();
                             touch_batch.clear();
@@ -719,6 +733,15 @@ impl LamcoInputHandler {
                             }
                         }
 
+                        // A final Ctrl+click must land before Ctrl is released.
+                        if disconnected {
+                            keyboard_clone.lock().await.reset();
+                            for code in std::mem::take(&mut held).into_releases() {
+                                if let Err(e) = session_handle_clone.notify_keyboard_keycode(code as i32, false).await {
+                                    warn!("Could not release a held key: {e}");
+                                }
+                            }
+                        }
                         last_flush = Instant::now();
                     }
 
@@ -760,6 +783,12 @@ impl LamcoInputHandler {
     /// (currently used by the RDPEI DVC handler for touch frames).
     pub fn input_sender(&self) -> mpsc::Sender<InputEvent> {
         self.input_tx.clone()
+    }
+
+    pub(super) async fn notify_disconnect(&self) {
+        if self.session_handle.session_type() == crate::session::SessionType::PortalGeneric {
+            let _ = self.input_tx.send(InputEvent::Disconnect).await;
+        }
     }
 
     /// Activate the input subsystem (deferred EIS creation).
@@ -1514,16 +1543,33 @@ mod tests {
     }
 
     #[test]
-    fn unicode_shift_does_not_release_a_held_shift() {
-        use lamco_rdp_input::keycodes::{KEY_A, KEY_LEFTSHIFT};
+    fn only_the_last_user_of_shift_releases_it() {
+        use lamco_rdp_input::keycodes::{KEY_A, KEY_B, KEY_LEFTSHIFT};
 
         let mut held = super::HeldKeys::default();
         held.record(KEY_LEFTSHIFT, true, None);
-        assert!(!held.should_send(KEY_LEFTSHIFT, true, Some(KEY_A)));
+        for source in [Some(KEY_A), Some(KEY_B)] {
+            assert!(!held.should_send(KEY_LEFTSHIFT, true, source));
+            held.record(KEY_LEFTSHIFT, true, source);
+        }
+        for source in [Some(KEY_A), None] {
+            assert!(!held.should_send(KEY_LEFTSHIFT, false, source));
+            held.record(KEY_LEFTSHIFT, false, source);
+        }
+        assert!(held.should_send(KEY_LEFTSHIFT, false, Some(KEY_B)));
+    }
+
+    #[test]
+    fn disconnect_stops_letters_before_releasing_modifiers() {
+        use lamco_rdp_input::keycodes::{KEY_A, KEY_B, KEY_ENTER, KEY_LEFTSHIFT, KEY_SPACE};
+
+        let mut held = super::HeldKeys::default();
+        for key in [KEY_LEFTSHIFT, KEY_A, KEY_A, KEY_B, KEY_SPACE, KEY_ENTER] {
+            held.record(key, true, None);
+        }
+        held.record(KEY_B, false, None);
         held.record(KEY_LEFTSHIFT, true, Some(KEY_A));
-        assert!(!held.should_send(KEY_LEFTSHIFT, false, Some(KEY_A)));
-        held.record(KEY_LEFTSHIFT, false, Some(KEY_A));
-        assert!(held.should_send(KEY_LEFTSHIFT, false, None));
+        assert!(held.into_releases().eq([KEY_A, KEY_LEFTSHIFT]));
     }
 
     fn output(node_id: u32, x: u32, width: u32, primary: bool) -> MonitorInfo {
