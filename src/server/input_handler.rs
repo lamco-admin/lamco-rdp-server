@@ -72,6 +72,7 @@
 //! ```
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -84,6 +85,7 @@ use ironrdp_server::{
     MouseEvent as IronMouseEvent, RdpServerInputHandler, TouchContactFlags as IronTouchFlags,
     TouchEventPdu,
 };
+use lamco_rdp_input::keycodes::KEY_LEFTSHIFT;
 use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, error, info, trace, warn};
 
@@ -338,6 +340,62 @@ pub enum InputEvent {
     /// unlike a mouse Move, a touch frame can carry a DOWN or UP transition
     /// whose loss would desync the per-contact state machine.
     Touch(TouchEventPdu),
+    /// Finish this client's batch before taking input from the next one.
+    Disconnect,
+}
+
+// The wlr virtual keyboard counts each modifier down, even for auto-repeat.
+// Track successful injections separately from the scancode translator, which
+// also resets on display reactivation and never sees Unicode input.
+#[derive(Default)]
+struct HeldKeys {
+    letters: BTreeSet<u32>,
+    // A scancode (None) and shifted Unicode keys (Some(keycode)) can hold
+    // the same Shift. Only the last release should reach the keyboard.
+    modifiers: BTreeMap<u32, BTreeSet<Option<u32>>>,
+}
+
+impl HeldKeys {
+    fn should_send(&self, code: u32, pressed: bool, shift_for: Option<u32>) -> bool {
+        self.modifiers
+            .get(&code)
+            .is_none_or(|sources| !pressed && sources.len() == 1 && sources.contains(&shift_for))
+    }
+
+    fn record(&mut self, code: u32, pressed: bool, shift_for: Option<u32>) {
+        use lamco_rdp_input::keycodes::{
+            KEY_A, KEY_L, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_M, KEY_P, KEY_Q,
+            KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTMETA, KEY_RIGHTSHIFT, KEY_Z,
+        };
+
+        match code {
+            KEY_Q..=KEY_P | KEY_A..=KEY_L | KEY_Z..=KEY_M => {
+                if pressed {
+                    self.letters.insert(code);
+                } else {
+                    self.letters.remove(&code);
+                }
+            }
+            KEY_LEFTSHIFT | KEY_RIGHTSHIFT | KEY_LEFTCTRL | KEY_RIGHTCTRL | KEY_LEFTALT
+            | KEY_RIGHTALT | KEY_LEFTMETA | KEY_RIGHTMETA => {
+                if pressed {
+                    self.modifiers.entry(code).or_default().insert(shift_for);
+                } else if let Some(sources) = self.modifiers.get_mut(&code) {
+                    sources.remove(&shift_for);
+                    if sources.is_empty() {
+                        self.modifiers.remove(&code);
+                    }
+                }
+            }
+            // Don't complete an action bound to releasing Space or Enter.
+            _ => {}
+        }
+    }
+
+    // Stop a repeating letter before lifting its modifiers.
+    fn into_releases(self) -> impl Iterator<Item = u32> {
+        self.letters.into_iter().chain(self.modifiers.into_keys())
+    }
 }
 
 /// Coalesce consecutive Move and RelMove events in a mouse-event batch.
@@ -473,6 +531,8 @@ impl LamcoInputHandler {
 
         tokio::spawn(async move {
             let mut keyboard_batch = Vec::with_capacity(16);
+            let mut held = HeldKeys::default();
+            let mut disconnecting = false;
             let mut mouse_batch = Vec::with_capacity(16);
             let mut touch_batch = Vec::with_capacity(16);
             let mut last_flush = Instant::now();
@@ -515,7 +575,7 @@ impl LamcoInputHandler {
 
             loop {
                 tokio::select! {
-                    Some(event) = input_rx.recv() => {
+                    Some(event) = input_rx.recv(), if !disconnecting => {
                         // Whatever the client just did is about to change the screen:
                         // take every captured frame again, so the first change isn't
                         // waiting on an idle sample.
@@ -533,19 +593,22 @@ impl LamcoInputHandler {
                                 trace!("📥 Input queue: received touch frame");
                                 touch_batch.push(pdu);
                             }
+                            InputEvent::Disconnect => disconnecting = true,
                         }
                     }
 
                     // Armed only while something is queued: an always-on 10 ms tick
                     // woke the server 100 times a second with nothing to flush.
                     () = tokio::time::sleep_until(tokio::time::Instant::from_std(last_flush + batch_interval)),
-                        if !(keyboard_batch.is_empty() && mouse_batch.is_empty() && touch_batch.is_empty()) => {
+                        if disconnecting || !(keyboard_batch.is_empty() && mouse_batch.is_empty() && touch_batch.is_empty()) => {
+                        let disconnected = std::mem::take(&mut disconnecting);
                         // Discard a queued batch instead of attempting it against a
                         // session the compositor has already torn down (PerConnection
                         // backends re-establish per client; there's a window between
                         // teardown and the next client's establish where input can
                         // still be queued here).
                         if !session_handle_clone.is_session_valid() {
+                            held = HeldKeys::default();
                             let discarded = keyboard_batch.len() + mouse_batch.len() + touch_batch.len();
                             if discarded > 0 {
                                 trace!(
@@ -562,6 +625,7 @@ impl LamcoInputHandler {
                         // The desktop's permission has no input device: The portal would
                         // refuse each of these, and each refusal was a warning.
                         if session_handle_clone.input_granted() == Some(false) {
+                            held = HeldKeys::default();
                             keyboard_batch.clear();
                             mouse_batch.clear();
                             touch_batch.clear();
@@ -577,6 +641,7 @@ impl LamcoInputHandler {
                             if let Err(e) = Self::handle_keyboard_event_impl(
                                 &session_handle_clone,
                                 &keyboard_clone,
+                                &mut held,
                                 kbd_event
                             ).await {
                                 let count = consecutive_kbd_errors.fetch_add(1, Ordering::Relaxed) + 1;
@@ -668,6 +733,15 @@ impl LamcoInputHandler {
                             }
                         }
 
+                        // A final Ctrl+click must land before Ctrl is released.
+                        if disconnected {
+                            keyboard_clone.lock().await.reset();
+                            for code in std::mem::take(&mut held).into_releases() {
+                                if let Err(e) = session_handle_clone.notify_keyboard_keycode(code as i32, false).await {
+                                    warn!("Could not release a held key: {e}");
+                                }
+                            }
+                        }
                         last_flush = Instant::now();
                     }
 
@@ -709,6 +783,12 @@ impl LamcoInputHandler {
     /// (currently used by the RDPEI DVC handler for touch frames).
     pub fn input_sender(&self) -> mpsc::Sender<InputEvent> {
         self.input_tx.clone()
+    }
+
+    pub(super) async fn notify_disconnect(&self) {
+        if self.session_handle.session_type() == crate::session::SessionType::PortalGeneric {
+            let _ = self.input_tx.send(InputEvent::Disconnect).await;
+        }
     }
 
     /// Activate the input subsystem (deferred EIS creation).
@@ -812,9 +892,23 @@ impl LamcoInputHandler {
     async fn handle_keyboard_event_impl(
         session_handle: &Arc<dyn crate::session::SessionHandle>,
         keyboard_handler: &Arc<Mutex<KeyboardHandler>>,
+        held: &mut HeldKeys,
         event: IronKeyboardEvent,
     ) -> Result<(), InputError> {
         let mut keyboard = keyboard_handler.lock().await;
+        let track = session_handle.session_type() == crate::session::SessionType::PortalGeneric;
+        let mut inject = async |code: u32, pressed: bool, shift_for: Option<u32>| {
+            if !track || held.should_send(code, pressed, shift_for) {
+                session_handle
+                    .notify_keyboard_keycode(code as i32, pressed)
+                    .await
+                    .map_err(input_injection_err)?;
+            }
+            if track {
+                held.record(code, pressed, shift_for);
+            }
+            Ok::<(), InputError>(())
+        };
 
         match event {
             IronKeyboardEvent::Pressed { code, extended } => {
@@ -862,10 +956,7 @@ impl LamcoInputHandler {
                     );
                 }
 
-                session_handle
-                    .notify_keyboard_keycode(keycode as i32, true)
-                    .await
-                    .map_err(input_injection_err)?;
+                inject(keycode, true, None).await?;
             }
 
             IronKeyboardEvent::Released { code, extended } => {
@@ -899,10 +990,7 @@ impl LamcoInputHandler {
                     );
                 }
 
-                session_handle
-                    .notify_keyboard_keycode(keycode as i32, false)
-                    .await
-                    .map_err(input_injection_err)?;
+                inject(keycode, false, None).await?;
             }
 
             IronKeyboardEvent::UnicodePressed(unicode) => {
@@ -912,17 +1000,10 @@ impl LamcoInputHandler {
                         "Unicode press 0x{:04X} -> evdev {} (shift={})",
                         unicode, keycode, needs_shift
                     );
-                    // KEY_LEFTSHIFT = 42
                     if needs_shift {
-                        session_handle
-                            .notify_keyboard_keycode(42, true)
-                            .await
-                            .map_err(input_injection_err)?;
+                        inject(KEY_LEFTSHIFT, true, Some(keycode)).await?;
                     }
-                    session_handle
-                        .notify_keyboard_keycode(keycode as i32, true)
-                        .await
-                        .map_err(input_injection_err)?;
+                    inject(keycode, true, None).await?;
                 } else {
                     // Keysym path: CJK, accented, and other non-ASCII characters.
                     // XKB Unicode keysyms: 0x01000000 + Unicode code point.
@@ -941,15 +1022,9 @@ impl LamcoInputHandler {
                         "Unicode release 0x{:04X} -> evdev {} (shift={})",
                         unicode, keycode, needs_shift
                     );
-                    session_handle
-                        .notify_keyboard_keycode(keycode as i32, false)
-                        .await
-                        .map_err(input_injection_err)?;
+                    inject(keycode, false, None).await?;
                     if needs_shift {
-                        session_handle
-                            .notify_keyboard_keycode(42, false)
-                            .await
-                            .map_err(input_injection_err)?;
+                        inject(KEY_LEFTSHIFT, false, Some(keycode)).await?;
                     }
                 } else {
                     let keysym = 0x0100_0000_u32 + u32::from(unicode);
@@ -1446,6 +1521,56 @@ impl ironrdp_server::ConnectionHandler for KeyboardLayoutConnectionHandler {
 #[cfg(test)]
 mod tests {
     use super::{CoordinateTransformer, MonitorInfo, locate_on_output};
+
+    #[test]
+    fn one_up_balances_repeated_modifier_downs() {
+        use lamco_rdp_input::keycodes::{KEY_A, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_RIGHTCTRL};
+
+        for code in [KEY_LEFTMETA, KEY_LEFTCTRL] {
+            let mut held = super::HeldKeys::default();
+            for i in 0..16 {
+                assert_eq!(held.should_send(code, true, None), i == 0);
+                held.record(code, true, None);
+                assert!(held.should_send(KEY_A, true, None));
+                held.record(KEY_A, true, None);
+            }
+            assert!(held.should_send(KEY_RIGHTCTRL, true, None));
+            assert!(held.should_send(code, false, None));
+            held.record(code, false, None);
+            assert!(held.should_send(code, true, None));
+            assert!(held.should_send(code, false, None));
+        }
+    }
+
+    #[test]
+    fn only_the_last_user_of_shift_releases_it() {
+        use lamco_rdp_input::keycodes::{KEY_A, KEY_B, KEY_LEFTSHIFT};
+
+        let mut held = super::HeldKeys::default();
+        held.record(KEY_LEFTSHIFT, true, None);
+        for source in [Some(KEY_A), Some(KEY_B)] {
+            assert!(!held.should_send(KEY_LEFTSHIFT, true, source));
+            held.record(KEY_LEFTSHIFT, true, source);
+        }
+        for source in [Some(KEY_A), None] {
+            assert!(!held.should_send(KEY_LEFTSHIFT, false, source));
+            held.record(KEY_LEFTSHIFT, false, source);
+        }
+        assert!(held.should_send(KEY_LEFTSHIFT, false, Some(KEY_B)));
+    }
+
+    #[test]
+    fn disconnect_stops_letters_before_releasing_modifiers() {
+        use lamco_rdp_input::keycodes::{KEY_A, KEY_B, KEY_ENTER, KEY_LEFTSHIFT, KEY_SPACE};
+
+        let mut held = super::HeldKeys::default();
+        for key in [KEY_LEFTSHIFT, KEY_A, KEY_A, KEY_B, KEY_SPACE, KEY_ENTER] {
+            held.record(key, true, None);
+        }
+        held.record(KEY_B, false, None);
+        held.record(KEY_LEFTSHIFT, true, Some(KEY_A));
+        assert!(held.into_releases().eq([KEY_A, KEY_LEFTSHIFT]));
+    }
 
     fn output(node_id: u32, x: u32, width: u32, primary: bool) -> MonitorInfo {
         MonitorInfo {
