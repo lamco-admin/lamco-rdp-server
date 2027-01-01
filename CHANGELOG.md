@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Holding Win, Ctrl, Alt or Shift until the client repeats it no longer leaves
+  the modifier stuck on the wlr virtual keyboard after release (#100).
+
 ## [1.4.6] - 2026-11-29
 
 This release makes the server safe to leave running: Sign-in is on by default, the server

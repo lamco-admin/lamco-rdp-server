@@ -72,6 +72,7 @@
 //! ```
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -84,6 +85,7 @@ use ironrdp_server::{
     MouseEvent as IronMouseEvent, RdpServerInputHandler, TouchContactFlags as IronTouchFlags,
     TouchEventPdu,
 };
+use lamco_rdp_input::keycodes::KEY_LEFTSHIFT;
 use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, error, info, trace, warn};
 
@@ -340,6 +342,53 @@ pub enum InputEvent {
     Touch(TouchEventPdu),
 }
 
+// The wlr virtual keyboard counts each modifier down, even for auto-repeat.
+// Track successful injections separately from the scancode translator, which
+// also resets on display reactivation and never sees Unicode input.
+#[derive(Default)]
+struct HeldKeys {
+    // A scancode (None) and shifted Unicode keys (Some(keycode)) can hold
+    // the same Shift. Only the last release should reach the keyboard.
+    modifiers: BTreeMap<u32, BTreeSet<Option<u32>>>,
+}
+
+impl HeldKeys {
+    fn should_send(&self, code: u32, pressed: bool, shift_for: Option<u32>) -> bool {
+        self.modifiers
+            .get(&code)
+            .is_none_or(|sources| !pressed && sources.len() == 1 && sources.contains(&shift_for))
+    }
+
+    fn record(&mut self, code: u32, pressed: bool, shift_for: Option<u32>) {
+        use lamco_rdp_input::keycodes::{
+            KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTMETA,
+            KEY_RIGHTSHIFT,
+        };
+
+        if !matches!(
+            code,
+            KEY_LEFTSHIFT
+                | KEY_RIGHTSHIFT
+                | KEY_LEFTCTRL
+                | KEY_RIGHTCTRL
+                | KEY_LEFTALT
+                | KEY_RIGHTALT
+                | KEY_LEFTMETA
+                | KEY_RIGHTMETA
+        ) {
+            return;
+        }
+        if pressed {
+            self.modifiers.entry(code).or_default().insert(shift_for);
+        } else if let Some(sources) = self.modifiers.get_mut(&code) {
+            sources.remove(&shift_for);
+            if sources.is_empty() {
+                self.modifiers.remove(&code);
+            }
+        }
+    }
+}
+
 /// Coalesce consecutive Move and RelMove events in a mouse-event batch.
 ///
 /// Remote-desktop clients (notably mstsc) stream hundreds of mouse-move
@@ -473,6 +522,7 @@ impl LamcoInputHandler {
 
         tokio::spawn(async move {
             let mut keyboard_batch = Vec::with_capacity(16);
+            let mut held = HeldKeys::default();
             let mut mouse_batch = Vec::with_capacity(16);
             let mut touch_batch = Vec::with_capacity(16);
             let mut last_flush = Instant::now();
@@ -577,6 +627,7 @@ impl LamcoInputHandler {
                             if let Err(e) = Self::handle_keyboard_event_impl(
                                 &session_handle_clone,
                                 &keyboard_clone,
+                                &mut held,
                                 kbd_event
                             ).await {
                                 let count = consecutive_kbd_errors.fetch_add(1, Ordering::Relaxed) + 1;
@@ -812,9 +863,23 @@ impl LamcoInputHandler {
     async fn handle_keyboard_event_impl(
         session_handle: &Arc<dyn crate::session::SessionHandle>,
         keyboard_handler: &Arc<Mutex<KeyboardHandler>>,
+        held: &mut HeldKeys,
         event: IronKeyboardEvent,
     ) -> Result<(), InputError> {
         let mut keyboard = keyboard_handler.lock().await;
+        let track = session_handle.session_type() == crate::session::SessionType::PortalGeneric;
+        let mut inject = async |code: u32, pressed: bool, shift_for: Option<u32>| {
+            if !track || held.should_send(code, pressed, shift_for) {
+                session_handle
+                    .notify_keyboard_keycode(code as i32, pressed)
+                    .await
+                    .map_err(input_injection_err)?;
+            }
+            if track {
+                held.record(code, pressed, shift_for);
+            }
+            Ok::<(), InputError>(())
+        };
 
         match event {
             IronKeyboardEvent::Pressed { code, extended } => {
@@ -862,10 +927,7 @@ impl LamcoInputHandler {
                     );
                 }
 
-                session_handle
-                    .notify_keyboard_keycode(keycode as i32, true)
-                    .await
-                    .map_err(input_injection_err)?;
+                inject(keycode, true, None).await?;
             }
 
             IronKeyboardEvent::Released { code, extended } => {
@@ -899,10 +961,7 @@ impl LamcoInputHandler {
                     );
                 }
 
-                session_handle
-                    .notify_keyboard_keycode(keycode as i32, false)
-                    .await
-                    .map_err(input_injection_err)?;
+                inject(keycode, false, None).await?;
             }
 
             IronKeyboardEvent::UnicodePressed(unicode) => {
@@ -912,17 +971,10 @@ impl LamcoInputHandler {
                         "Unicode press 0x{:04X} -> evdev {} (shift={})",
                         unicode, keycode, needs_shift
                     );
-                    // KEY_LEFTSHIFT = 42
                     if needs_shift {
-                        session_handle
-                            .notify_keyboard_keycode(42, true)
-                            .await
-                            .map_err(input_injection_err)?;
+                        inject(KEY_LEFTSHIFT, true, Some(keycode)).await?;
                     }
-                    session_handle
-                        .notify_keyboard_keycode(keycode as i32, true)
-                        .await
-                        .map_err(input_injection_err)?;
+                    inject(keycode, true, None).await?;
                 } else {
                     // Keysym path: CJK, accented, and other non-ASCII characters.
                     // XKB Unicode keysyms: 0x01000000 + Unicode code point.
@@ -941,15 +993,9 @@ impl LamcoInputHandler {
                         "Unicode release 0x{:04X} -> evdev {} (shift={})",
                         unicode, keycode, needs_shift
                     );
-                    session_handle
-                        .notify_keyboard_keycode(keycode as i32, false)
-                        .await
-                        .map_err(input_injection_err)?;
+                    inject(keycode, false, None).await?;
                     if needs_shift {
-                        session_handle
-                            .notify_keyboard_keycode(42, false)
-                            .await
-                            .map_err(input_injection_err)?;
+                        inject(KEY_LEFTSHIFT, false, Some(keycode)).await?;
                     }
                 } else {
                     let keysym = 0x0100_0000_u32 + u32::from(unicode);
@@ -1446,6 +1492,39 @@ impl ironrdp_server::ConnectionHandler for KeyboardLayoutConnectionHandler {
 #[cfg(test)]
 mod tests {
     use super::{CoordinateTransformer, MonitorInfo, locate_on_output};
+
+    #[test]
+    fn one_up_balances_repeated_modifier_downs() {
+        use lamco_rdp_input::keycodes::{KEY_A, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_RIGHTCTRL};
+
+        for code in [KEY_LEFTMETA, KEY_LEFTCTRL] {
+            let mut held = super::HeldKeys::default();
+            for i in 0..16 {
+                assert_eq!(held.should_send(code, true, None), i == 0);
+                held.record(code, true, None);
+                assert!(held.should_send(KEY_A, true, None));
+                held.record(KEY_A, true, None);
+            }
+            assert!(held.should_send(KEY_RIGHTCTRL, true, None));
+            assert!(held.should_send(code, false, None));
+            held.record(code, false, None);
+            assert!(held.should_send(code, true, None));
+            assert!(held.should_send(code, false, None));
+        }
+    }
+
+    #[test]
+    fn unicode_shift_does_not_release_a_held_shift() {
+        use lamco_rdp_input::keycodes::{KEY_A, KEY_LEFTSHIFT};
+
+        let mut held = super::HeldKeys::default();
+        held.record(KEY_LEFTSHIFT, true, None);
+        assert!(!held.should_send(KEY_LEFTSHIFT, true, Some(KEY_A)));
+        held.record(KEY_LEFTSHIFT, true, Some(KEY_A));
+        assert!(!held.should_send(KEY_LEFTSHIFT, false, Some(KEY_A)));
+        held.record(KEY_LEFTSHIFT, false, Some(KEY_A));
+        assert!(held.should_send(KEY_LEFTSHIFT, false, None));
+    }
 
     fn output(node_id: u32, x: u32, width: u32, primary: bool) -> MonitorInfo {
         MonitorInfo {
